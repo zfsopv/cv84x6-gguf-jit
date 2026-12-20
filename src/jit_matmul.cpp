@@ -48,7 +48,7 @@ struct LmemPlan {
     uint32_t w_hi_addr[2] = {0, 0};    // Ping-pong Plane 1 W_hi1 (W5) or W_hi2 (W6)
     uint32_t u8_q_addr = 0;            // Unpacked UINT8/INT8 [1, tn, 1, tk] scratch for W5/W6
     uint32_t q_addr[2] = {0, 0};       // Ping-pong scale_zp (or single preloaded q_addr[0])
-    uint32_t dq_addr = 0;              // Dequantized BF16 weight [1, tn, 1, tk] (also aliases u8_h/u8_tmp)
+    uint32_t dq_addr = 0;              // Dequantized BF16 weight [1, tn, 1, tk] (also aliases u8_h)
     uint32_t total_bytes = 0;
 };
 
@@ -521,7 +521,7 @@ void emit_expand_sym_scale_2b_lmem(CoreCmdStream& st, uint32_t tn, uint32_t ng,
 }
 
 // Emit LMEM online bit-unpack + dequant for W4/W5/W6/W8 into BF16 dq_lmem [1, tn, 1, tk].
-// For W5/W6, u8_h and u8_tmp temporarily alias dq_lmem (2 * w_lanes * tk bytes) with zero extra LMEM!
+// For W5/W6, u8_h temporarily aliases the first half of dq_lmem.
 void emit_dequant_weight_tile(CoreCmdStream& st, uint32_t tn, uint32_t tk,
                               uint32_t group_size, uint32_t weight_bits, bool weight_signed,
                               uint32_t w_lo_lmem, uint32_t w_hi_lmem,
@@ -537,9 +537,7 @@ void emit_dequant_weight_tile(CoreCmdStream& st, uint32_t tn, uint32_t tk,
     }
 
     assert((tk % 256u) == 0);
-    const uint32_t w_lanes = div_up(tn, kNpuNum);
     const uint32_t u8_h_lmem = dq_lmem;
-    const uint32_t u8_tmp_lmem = dq_lmem + align64(w_lanes * tk);
 
     auto emit_u8_const_strided = [&](ArEuType op, uint32_t h, uint32_t w,
                                      uint32_t dst, uint32_t r_cstr, uint32_t r_hstr,
@@ -578,101 +576,34 @@ void emit_dequant_weight_tile(CoreCmdStream& st, uint32_t tn, uint32_t tk,
         st.emit_ar(a);
     };
 
-    if (weight_bits == 5u) {
-        // 1. Unpack low 4 bits from W_lo4 [tn, tk/64, 32] -> U8_Q [tn, tk/64, 64]
-        const uint32_t h_lo = tk / 64u;
-        emit_u8_const_strided(ArEuType::And, h_lo, 32u,
-                              u8_q_lmem, tk, 64u,
-                              w_lo_lmem, tk / 2u, 32u,
-                              0x0Fu, /*opd1_signed=*/false);
-        emit_u8_const_strided(ArEuType::LogicShift, h_lo, 32u,
-                              u8_q_lmem + 32u, tk, 64u,
-                              w_lo_lmem, tk / 2u, 32u,
-                              static_cast<uint8_t>(static_cast<int8_t>(-4)), /*opd1_signed=*/true);
+    const uint32_t hi_bits = weight_bits - 4u;
+    const uint32_t slices = 8u / hi_bits;
+    const uint32_t block = 32u * slices;
+    const uint32_t lo_width = weight_bits == 5u ? 32u : 64u;
+    const uint32_t lo_h = tk / (lo_width * 2u);
+    // Low nibbles retain GGUF's interleave (32 bytes for Q5_K, 64 for Q6_K).
+    emit_u8_const_strided(ArEuType::And, lo_h, lo_width,
+                          u8_q_lmem, tk, lo_width * 2u,
+                          w_lo_lmem, tk / 2u, lo_width, 0x0fu, false);
+    emit_u8_const_strided(ArEuType::LogicShift, lo_h, lo_width,
+                          u8_q_lmem + lo_width, tk, lo_width * 2u,
+                          w_lo_lmem, tk / 2u, lo_width, static_cast<uint8_t>(-4), true);
 
-        // 2. Unpack 8 high-bit slices from W_hi1 [tn, tk/256, 32] -> U8_H [tn, tk/256, 256]
-        const uint32_t h_hi = tk / 256u;
-        const uint32_t hi_cstr = tk / 8u;
-        for (uint32_t b = 0; b < 8u; ++b) {
-            int8_t sh = static_cast<int8_t>(4 - static_cast<int>(b));
-            if (sh == 0) {
-                emit_u8_const_strided(ArEuType::And, h_hi, 32u,
-                                      u8_h_lmem + b * 32u, tk, 256u,
-                                      w_hi_lmem, hi_cstr, 32u,
-                                      0x10u, false);
-            } else {
-                emit_u8_const_strided(ArEuType::LogicShift, h_hi, 32u,
-                                      u8_tmp_lmem, hi_cstr, 32u,
-                                      w_hi_lmem, hi_cstr, 32u,
-                                      static_cast<uint8_t>(sh), true);
-                emit_u8_const_strided(ArEuType::And, h_hi, 32u,
-                                      u8_h_lmem + b * 32u, tk, 256u,
-                                      u8_tmp_lmem, hi_cstr, 32u,
-                                      0x10u, false);
-            }
-        }
-
-        // 3. Combine 5-bit unsigned [0..31] in U8_Q: U8_Q |= U8_H
-        {
-            ArDesc a;
-            a.tsk_eu_typ = ArEuType::Or;
-            a.tsk_opd_num = 2;
-            a.opt_res0_prec = TiuPrec::Int8;
-            a.opt_opd0_prec = TiuPrec::Int8;
-            a.opt_opd1_prec = TiuPrec::Int8;
-            a.opt_res0_sign = 0;
-            a.opt_opd0_sign = 0;
-            a.opt_opd1_sign = 0;
-            a.res0_n = 1;
-            a.res0_c = static_cast<uint16_t>(tn);
-            a.res0_h = 1;
-            a.res0_w = static_cast<uint16_t>(tk);
-            a.res0_addr = u8_q_lmem;
-            a.opd0_addr = u8_q_lmem;
-            a.opd1_addr = u8_h_lmem;
-            st.emit_ar(a);
-        }
-
-        // 4. Hardware dq2(UINT8 -> BF16, g=32) into dq_lmem (u8_h/u8_tmp are dead now!)
-        st.emit_rq_dq(make_dq2_op(tn, tk, group_size, /*weight_bits=*/8u,
-                                  /*weight_signed=*/false, u8_q_lmem, q_lmem, dq_lmem));
-        return;
+    // Write each high slice straight to its final position. All slices use
+    // the same mask after shifting, so one contiguous pass removes stray bits
+    // instead of serializing a temporary copy and an AND per 32-byte slice.
+    const uint8_t mask = weight_bits == 5u ? 0x10u : 0x30u;
+    for (uint32_t b = 0; b < slices; ++b) {
+        const int sh = 4 - static_cast<int>(b * hi_bits);
+        emit_u8_const_strided(sh ? ArEuType::LogicShift : ArEuType::And, tk / block, 32u,
+                              u8_h_lmem + b * 32u, tk, block,
+                              w_hi_lmem, tk / slices, 32u,
+                              sh ? static_cast<uint8_t>(sh) : mask, sh != 0);
     }
+    emit_u8_const_strided(ArEuType::And, 1u, tk, u8_h_lmem, tk, tk,
+                          u8_h_lmem, tk, tk, mask, false);
 
-    // weight_bits == 6 (Q6_K compact split-plane: W_lo4 + W_hi2 + native g16 BF16 scales)
-    const uint32_t h_lo = tk / 128u;
-    const uint32_t hi_cstr = tk / 4u;
-    // 1. Unpack low 4 bits from W_lo4 [tn, tk/128, 64] -> U8_Q [tn, tk/128, 128]
-    emit_u8_const_strided(ArEuType::And, h_lo, 64u,
-                          u8_q_lmem, tk, 128u,
-                          w_lo_lmem, tk / 2u, 64u,
-                          0x0Fu, false);
-    emit_u8_const_strided(ArEuType::LogicShift, h_lo, 64u,
-                          u8_q_lmem + 64u, tk, 128u,
-                          w_lo_lmem, tk / 2u, 64u,
-                          static_cast<uint8_t>(static_cast<int8_t>(-4)), true);
-
-    // 2. Unpack 4 high-2-bit slices from W_hi2 [tn, tk/128, 32] -> U8_H [tn, tk/128, 128]
-    for (uint32_t b = 0; b < 4u; ++b) {
-        int8_t sh = static_cast<int8_t>(4 - 2 * static_cast<int>(b));
-        if (sh == 0) {
-            emit_u8_const_strided(ArEuType::And, h_lo, 32u,
-                                  u8_h_lmem + b * 32u, tk, 128u,
-                                  w_hi_lmem, hi_cstr, 32u,
-                                  0x30u, false);
-        } else {
-            emit_u8_const_strided(ArEuType::LogicShift, h_lo, 32u,
-                                  u8_tmp_lmem, hi_cstr, 32u,
-                                  w_hi_lmem, hi_cstr, 32u,
-                                  static_cast<uint8_t>(sh), true);
-            emit_u8_const_strided(ArEuType::And, h_lo, 32u,
-                                  u8_h_lmem + b * 32u, tk, 128u,
-                                  u8_tmp_lmem, hi_cstr, 32u,
-                                  0x30u, false);
-        }
-    }
-
-    // 3. Combine 6-bit unsigned [0..63]: U8_Q |= U8_H
+    // Merge high and low planes. Reuse U8_H storage only after this OR.
     {
         ArDesc a;
         a.tsk_eu_typ = ArEuType::Or;
@@ -691,6 +622,11 @@ void emit_dequant_weight_tile(CoreCmdStream& st, uint32_t tn, uint32_t tk,
         a.opd0_addr = u8_q_lmem;
         a.opd1_addr = u8_h_lmem;
         st.emit_ar(a);
+    }
+    if (weight_bits == 5u) {
+        st.emit_rq_dq(make_dq2_op(tn, tk, group_size, /*weight_bits=*/8u,
+                                  /*weight_signed=*/false, u8_q_lmem, q_lmem, dq_lmem));
+        return;
     }
 
     // 4. Signed offset: U8_Q = INT8(U8_Q) - 32 -> [-32..+31]
@@ -715,7 +651,7 @@ void emit_dequant_weight_tile(CoreCmdStream& st, uint32_t tn, uint32_t tk,
         st.emit_ar(a);
     }
 
-    // 5. Cast INT8 -> BF16 into dq_lmem (u8_h/u8_tmp are dead now!)
+    // 5. Cast INT8 -> BF16 into dq_lmem
     {
         ArDesc a;
         a.tsk_eu_typ = ArEuType::Cast;

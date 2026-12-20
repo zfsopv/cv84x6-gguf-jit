@@ -252,6 +252,20 @@ TEST_CASE(test_patch_table_layer_weight_swap) {
     }
 }
 
+TEST_CASE(test_high_planes_are_masked_in_one_pass) {
+    for (uint32_t bits : {5u, 6u}) {
+        for (uint32_t k : {256u, 2048u, 9216u}) {
+            CoreCmdStream st;
+            emit_dequant_weight_tile_lmem(st, 16, k, 32, bits, false,
+                                          0, 8192, 16384, 32768, 65536);
+            // Low split, high slices, one common mask and OR, then DQ2
+            // (Q5_K) or signed offset, BF16 cast and scale (Q6_K).
+            ASSERT_EQ(st.bdc_cmd_count(), bits == 5 ? 13u : 11u);
+            ASSERT_EQ(st.gdma_cmd_count(), 0u);
+        }
+    }
+}
+
 TEST_CASE(test_w5_and_w6_compact_split_plane_jit_and_patching) {
     struct Shape { uint32_t K, N, bits; };
     const Shape shapes[] = {
