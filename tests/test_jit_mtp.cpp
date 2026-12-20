@@ -214,6 +214,7 @@ TEST_CASE(match_mtp_graph_and_4core_jit) {
     };
     const MtpCase cases[] = {
         {false, false, true,  false, 1, 1}, // Draft step (Host mtp_h_input + top_k(10))
+        {true,  false, false, true,  4, 0}, // No logits, keep persistent hidden rows
         {true,  false, false, false, 4, 1}, // Catch-up step (device h_nextn_src + inp_out_ids)
         {false, true,  true,  true,  1, 1}, // Draft step with d2t trim + top_k + h_nextn_dev out
         {true,  true,  false, true,  3, 3}, // Multi-token with d2t + h_nextn_dev

@@ -943,7 +943,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
 
     // Read inp_out_ids if present
     ctx.host_outids_buf.clear();
-    if (g.inp_out_ids != nullptr) {
+    if (g.inp_out_ids != nullptr && g.n_outputs != 0) {
         ctx.host_outids_buf.resize(g.n_outputs);
         if (!read_tensor_to_host(g.inp_out_ids, ctx.host_outids_buf.data(), g.n_outputs * sizeof(int32_t))) {
             return GGML_STATUS_FAILED;
@@ -3557,7 +3557,8 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
     } // end else (!can_cache_prefill)
 
     // 3. Optional crop_after_nextn (inp_out_ids) on res_hc [M, hc * H] -> [n_outputs, hc * H]
-    const uint32_t n_out = std::max<uint32_t>(1u, g.n_outputs);
+    if (g.n_outputs == 0) return GGML_STATUS_SUCCESS;
+    const uint32_t n_out = g.n_outputs;
     if (g.inp_out_ids != nullptr && !ctx.host_outids_buf.empty() && n_out <= M) {
         bool identity = (n_out == M);
         if (identity) {

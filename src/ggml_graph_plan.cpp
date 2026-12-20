@@ -2137,7 +2137,7 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
             out.output_norm_eps = eps;
             out.output_norm_tensor = cur;
             out.h_nextn_tensor = cur;
-            if (out.n_outputs == 0) {
+            if (!out.has_lm_head && out.n_outputs == 0) {
                 out.n_outputs = static_cast<uint32_t>(cur->ne[1]);
             }
             cur = unwrap_single_view(x);
@@ -2147,7 +2147,7 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
             out.hc_low_rank = hc_head.hc_low_rank;
             out.hc_head = hc_head;
             out.output_norm_tensor = cur;
-            if (out.n_outputs == 0) {
+            if (!out.has_lm_head && out.n_outputs == 0) {
                 out.n_outputs = static_cast<uint32_t>(cur->ne[1]);
             }
             // Optional crop_after_nextn: GET_ROWS(reshape(res_hc, n_embd*hc, M), inp_out_ids)
@@ -2494,7 +2494,19 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
     out.hidden_size = static_cast<uint32_t>(out.input_embd->ne[0]);
     out.M = static_cast<uint32_t>(out.input_embd->ne[1]);
     if (out.hidden_size == 0 || (out.hidden_size % 64u) != 0 || out.M == 0) return false;
-    if (out.n_outputs == 0) out.n_outputs = out.M;
+    // A cropped head with no requested rows is common in intermediate
+    // ubatches with backend sampling. The full hidden stream still feeds
+    // NextN but out_ids has zero bytes. Any dummy sampler sees PAD zeros.
+    if (out.has_lm_head && out.n_outputs == 0) {
+        out.last_node_idx = node_idx.at(out.logits_tensor);
+        out.sampling_tail = {};
+        out.sampled_rows.clear();
+        out.sampled_token_tensor = nullptr;
+        out.has_unhandled_tail = out.last_node_idx < n_nodes - 1;
+    } else if (!out.has_lm_head && out.n_outputs == 0 && !out.inp_out_ids) {
+        out.n_outputs = out.M;
+    }
+    if (out.inp_out_ids && ggml_nelements(out.inp_out_ids) < out.n_outputs) return false;
     if (out.has_ple && out.ple_rows_ids != nullptr && out.M > 0) {
         out.ple_n_heads = static_cast<uint32_t>(out.ple_rows_ids->ne[0] / out.M);
     }

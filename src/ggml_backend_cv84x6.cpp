@@ -5565,7 +5565,7 @@ struct NextTokenRows {
                 ctx.pending_hidden_bf16 = std::move(gathered);
             }
         }
-        if (g.has_output_norm && !g.has_lm_head && !need_h_nextn_all) {
+        if (g.has_output_norm && !g.has_lm_head && !need_h_nextn_all && g.n_outputs) {
             materialize_h_nextn_from_hidden_bf16(ctx.pending_hidden_bf16.data(), g.n_outputs);
         }
     }
@@ -5876,7 +5876,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
 
     ctx.host_outids_buf.clear();
     bool outids_identity = (g.n_outputs == g.M);
-    if (g.inp_out_ids != nullptr) {
+    if (g.inp_out_ids != nullptr && g.n_outputs != 0) {
         ctx.host_outids_buf.resize(g.n_outputs);
         if (!read_tensor_to_host(g.inp_out_ids, ctx.host_outids_buf.data(), g.n_outputs * sizeof(int32_t))) {
             return GGML_STATUS_FAILED;
@@ -8651,7 +8651,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
     nextn.prefill(need_h_nextn_all);
 
     // Lazy Output Head (supports single-row stochastic & multi-row --backend-sampling!)
-    if (g.has_output_norm && g.has_lm_head) {
+    if (g.has_output_norm && g.has_lm_head && g.n_outputs > 0) {
         Cv84x6BufferContext* hb = nullptr;
         RepackedTensorInfo hmeta;
         if (!resolve_weight_meta(g.lm_head_w, hb, hmeta)) return GGML_STATUS_FAILED;
@@ -9076,7 +9076,7 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
     // Optional inp_out_ids
     ctx.host_outids_buf.clear();
     bool outids_identity = (g.n_outputs == g.M);
-    if (g.inp_out_ids != nullptr) {
+    if (g.inp_out_ids != nullptr && g.n_outputs != 0) {
         ctx.host_outids_buf.resize(g.n_outputs);
         if (!read_tensor_to_host(g.inp_out_ids, ctx.host_outids_buf.data(), g.n_outputs * sizeof(int32_t))) {
             return GGML_STATUS_FAILED;
@@ -9763,7 +9763,7 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
     // and defer Output Head (output_norm + lm_head) until llama.cpp actually reads logits_tensor!
     auto run_output_head = [&]() -> enum ggml_status {
         nextn.prefill(need_h_nextn_all);
-        if (!(g.has_output_norm && g.has_lm_head)) return GGML_STATUS_SUCCESS;
+        if (!g.has_output_norm || !g.has_lm_head || !g.n_outputs) return GGML_STATUS_SUCCESS;
         Cv84x6BufferContext* hb = nullptr;
         RepackedTensorInfo hmeta;
         if (!resolve_weight_meta(g.lm_head_w, hb, hmeta)) return GGML_STATUS_FAILED;
@@ -11266,7 +11266,7 @@ enum ggml_status execute_matched_mtp_graph(Cv84x6BackendContext& ctx,
     // Read optional inp_out_ids
     ctx.host_outids_buf.clear();
     bool outids_identity = (m.n_outputs == m.M);
-    if (m.inp_out_ids != nullptr) {
+    if (m.inp_out_ids != nullptr && m.n_outputs != 0) {
         ctx.host_outids_buf.resize(m.n_outputs);
         if (!read_tensor_to_host(m.inp_out_ids, ctx.host_outids_buf.data(), m.n_outputs * sizeof(int32_t))) {
             return GGML_STATUS_FAILED;
@@ -12430,6 +12430,7 @@ enum ggml_status cv84x6_backend_graph_compute(ggml_backend_t backend, ggml_cgrap
                 auto st = execute_matched_mtp_graph(*ctx, mtp);
                 if (st == GGML_STATUS_SUCCESS) {
                     for (int i = mtp.last_node_idx + 1; i < n_nodes; ++i) {
+                        if (i == mtp.h_nextn_write_idx) continue;
                         auto tst = execute_single_op_fallback(ggml_graph_node(cgraph, i));
                         if (tst != GGML_STATUS_SUCCESS) return tst;
                     }

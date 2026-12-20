@@ -93,6 +93,7 @@ struct MatchedMtpGraph {
     uint32_t n_outputs = 0;
 
     int first_node_idx = 0;
+    int h_nextn_write_idx = -1;
     int last_node_idx = -1;
     uint64_t structural_hash = 0;
 };

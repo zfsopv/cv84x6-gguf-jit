@@ -34,12 +34,14 @@ TEST_CASE(match_llama3_qwen25_qwen3_graphs) {
         int rotary_dim;
         bool native_bf16 = false;
         bool native_half = false;
+        bool empty_crop = false;
     };
     const Case cases[] = {
         {"Llama-3.2-3B", GGML_ROPE_TYPE_NORMAL, true,  false, false, false, 24, 8, 128, 128},
         {"Qwen2.5-3B",   GGML_ROPE_TYPE_NEOX,   false, true,  false, false, 16, 2, 128, 128},
         {"Qwen3-0.6B",   GGML_ROPE_TYPE_NEOX,   false, false, true,  false, 16, 8, 128, 128},
         {"Qwen3.5-FA",   GGML_ROPE_TYPE_IMROPE, false, false, true,  true,  16, 4, 256, 64},
+        {"No-output",    GGML_ROPE_TYPE_IMROPE, false, false, true,  true,  16, 4, 256, 64, false, false, true},
         {"BF16-encoder", GGML_ROPE_TYPE_NEOX,   false, false, true,  false, 16, 8, 128, 128, true},
         {"FP16-encoder", GGML_ROPE_TYPE_NEOX,   false, false, true,  false, 16, 8, 128, 128, false, true},
     };
@@ -156,7 +158,7 @@ TEST_CASE(match_llama3_qwen25_qwen3_graphs) {
             }
             cur = ggml_mul_mat(ctx, wo, cur);
 
-            if (il == n_layers - 1) {
+            if (il == n_layers - 1 && !tc.empty_crop) {
                 cur = ggml_get_rows(ctx, cur, out_ids);
                 inpSA = ggml_get_rows(ctx, inpSA, out_ids);
             }
@@ -177,6 +179,23 @@ TEST_CASE(match_llama3_qwen25_qwen3_graphs) {
         ggml_tensor* out_norm = ggml_mul(ctx, ggml_rms_norm(ctx, inpL, 1e-6f),
                                          ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hidden));
         ggml_build_forward_expand(gf, out_norm);
+        if (tc.empty_crop) {
+            auto* empty = ggml_graph_dup(ctx, gf, false);
+            auto* ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 0);
+            auto* rows = ggml_get_rows(ctx, out_norm, ids);
+            auto* w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, hidden, vocab);
+            auto* scores = ggml_mul_mat(ctx, w, rows);
+            ggml_build_forward_expand(empty, ggml_argmax(ctx, ggml_pad(ctx, scores, 0, 1, 0, 0)));
+            MatchedLlmGraph zero;
+            ASSERT_TRUE(match_transformer_llm_graph(empty, zero));
+            ASSERT_TRUE(zero.has_lm_head);
+            ASSERT_EQ(zero.n_outputs, 0u);
+            ASSERT_EQ(zero.inp_out_ids, ids);
+            ASSERT_EQ(zero.M, static_cast<uint32_t>(M));
+            ASSERT_EQ(ggml_graph_node(empty, zero.last_node_idx), scores);
+            ggml_free(ctx);
+            continue;
+        }
         {
             MatchedLlmGraph emb;
             ASSERT_TRUE(match_transformer_llm_graph(gf, emb));

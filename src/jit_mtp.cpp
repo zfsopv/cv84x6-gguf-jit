@@ -368,7 +368,8 @@ bool match_mtp_graph(const ggml_cgraph* cgraph, MatchedMtpGraph& out) {
 
     out.hidden_size = H;
     out.M = M;
-    if (out.n_outputs == 0) out.n_outputs = M;
+    if (!out.has_lm_head) out.n_outputs = M;
+    if (out.inp_out_ids && ggml_nelements(out.inp_out_ids) < out.n_outputs) return false;
 
     // 4a. Check fused GET_ROWS on e_input (tok_embd lookup)
     {
@@ -409,6 +410,7 @@ bool match_mtp_graph(const ggml_cgraph* cgraph, MatchedMtpGraph& out) {
                 if (n->op == GGML_OP_SET_ROWS && n->src[0] && n->src[1] && n->src[2] &&
                     n->src[1]->type == GGML_TYPE_I64 && n->src[2]->type == GGML_TYPE_F32 &&
                     unwrap_views(n->src[0], true) == out.h_nextn_tensor) {
+                    out.h_nextn_write_idx = i;
                     out.h_nextn_dev = unwrap_views(n->src[2], false);
                     out.h_nextn_dev_idxs = n->src[1];
                     break;
@@ -429,7 +431,7 @@ bool match_mtp_graph(const ggml_cgraph* cgraph, MatchedMtpGraph& out) {
             }
         }
 
-        if (out.has_lm_head && out.logits_tensor != nullptr) {
+        if (out.has_lm_head && out.n_outputs > 0 && out.logits_tensor != nullptr) {
             // Pass 1: Match TopK-only chains: GET_ROWS(logits_row, TOP_K(logits_row, k))
             //         (used by llama.cpp common_speculative_impl_draft_mtp!)
             for (int i = anchor_idx + 1; i < n_nodes; ++i) {
