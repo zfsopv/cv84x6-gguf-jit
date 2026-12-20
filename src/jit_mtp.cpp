@@ -734,7 +734,24 @@ MultiCoreCmdBuffer jit_mtp_graph_4core(const MtpGraphConfig& cfg,
         if (cfg.router.M != lc.M || !cfg.experts.fuse_residual_add) {
             throw std::invalid_argument("invalid routed draft layer");
         }
-        emit_moe_routed_rows(cmd, cfg.router, cfg.experts, msg);
+        // Share the prologue, KV writes and attention across catch-up
+        // rows. The FFN still uses the same eight-row router and one
+        // scratch area. Do not shift scratch or expert weights per row.
+        for (uint32_t i = 0; i < lc.M; i += 8) {
+            auto r = cfg.router;
+            auto e = cfg.experts;
+            const uint64_t act = uint64_t(i) * lc.hidden_size * sizeof(uint16_t);
+            const uint64_t sel = uint64_t(i) * r.top_k * kEuBytes;
+            r.M = std::min<uint32_t>(8, lc.M - i);
+            r.offset_input += act;
+            r.offset_router_scores += uint64_t(i) * r.n_experts * sizeof(float);
+            r.offset_top_idx_eu += sel;
+            r.offset_top_w_eu += sel;
+            e.offset_norm_x += act;
+            e.offset_hidden += act;
+            if (e.offset_out != UINT64_MAX) e.offset_out += act;
+            emit_moe_routed_rows(cmd, r, e, msg);
+        }
     } else {
         // SwiGLU FFN (in-LMEM fused gate+up+SwiGLU when enabled)
         if (lc.use_fused_swiglu) {

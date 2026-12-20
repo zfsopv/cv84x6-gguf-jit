@@ -466,7 +466,7 @@ TEST_CASE(match_mtp_graph_and_4core_jit) {
 // ============================================================================
 
 TEST_CASE(routed_draft_rows_and_core_groups) {
-    for (uint32_t n : {1u, 3u, 8u}) {
+    for (uint32_t n : {1u, 3u, 8u, 23u, 32u}) {
         MtpGraphConfig cfg;
         cfg.is_moe = true;
         cfg.fuse_lm_head = n == 1;
@@ -489,6 +489,7 @@ TEST_CASE(routed_draft_rows_and_core_groups) {
         cfg.prologue.offset_h_in = nl.h_in;
         cfg.prologue.offset_eh_concat = nl.eh_concat;
         auto& ffn = cfg.experts;
+        ffn.shared_gate_bf16 = n > 1;
         ffn.fuse_residual_add = ffn.has_shared_expert = ffn.has_shared_gate = true;
         ASSERT_TRUE(plan_moe_sliced_weight_layout(512, 2048, 256, 4, 32, 0, ffn.gate_sliced));
         ASSERT_TRUE(plan_moe_sliced_weight_layout(512, 2048, 256, 4, 32, 0, ffn.up_sliced));

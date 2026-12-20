@@ -11674,8 +11674,9 @@ enum ggml_status execute_matched_mtp_graph(Cv84x6BackendContext& ctx,
     ctx.last_mask_kv_bucket = 0;
 
     // Collect full-sequence h_nextn BF16 rows across chunks (for M=1, directly from neuron_ion!)
-    // Each TIU Top-K program emits at most eight disjoint rows.
-    const uint32_t chunk_cap = std::min<uint32_t>(m.M, l.is_moe ? 8u : 256u);
+    // Limit the unrolled expert command size while amortizing large input projections.
+    const uint32_t routed_rows = env_flag("CV84X6_MTP_SMALL_CHUNK") ? 8u : 32u;
+    const uint32_t chunk_cap = std::min(m.M, l.is_moe ? routed_rows : 256u);
     const bool single_launch_draft = (m.M <= 8u && m.has_lm_head && outids_identity);
     std::vector<uint16_t> collected_norm_bf16;
     if (!single_launch_draft) {
@@ -11693,7 +11694,7 @@ enum ggml_status execute_matched_mtp_graph(Cv84x6BackendContext& ctx,
         });
         const bool single_contiguous = (runs.size() == 1u);
         const uint32_t max_active_col = compute_max_active_kv(c0, cur_M);
-        const uint32_t kv_bucket = choose_kv_bucket(max_active_col + 1u, max_seq, cur_M > 16u);
+        const uint32_t kv_bucket = choose_kv_bucket(max_active_col + 1u, max_seq, cur_M > 16u && !l.is_moe);
         const bool fuse_lm_here = (c0 == 0u && cur_M == m.M && single_launch_draft);
 
         uint64_t plan_key = m.structural_hash ^
