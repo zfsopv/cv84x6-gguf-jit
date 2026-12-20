@@ -33,6 +33,27 @@ TEST_CASE(recurrent_plans_distinguish_stream_counts_and_eight_replay_slots) {
     ASSERT_EQ(recurrent_plan_key(8, 0, 3, true, counts), recurrent_plan_key(8, 0, 3, true, nullptr));
 }
 
+TEST_CASE(archive_attention_rows_include_partial_lane_and_empty_groups) {
+    constexpr uint32_t rows = 2112;
+    std::vector<uint32_t> src(rows), indices(rows);
+    for (uint32_t j = 0; j < rows; ++j) src[j] = j * 11 + 3;
+    for (uint32_t count : {0u, 1u, 17u, 63u, 2048u, 2055u, rows}) {
+        detail::stripe_kv_rows(src.data(), count, rows, 65536, indices.data());
+        for (uint32_t j = 0; j < rows; ++j)
+            ASSERT_EQ(indices[(j % kNpuNum) * (rows / kNpuNum) + j / kNpuNum],
+                      j < count ? src[j] : 65536u);
+    }
+    for (uint32_t bad : {rows - 1, rows + 1}) {
+        bool rejected = false;
+        try {
+            detail::stripe_kv_rows(src.data(), rows, bad, 0, indices.data());
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        ASSERT_TRUE(rejected);
+    }
+}
+
 TEST_CASE(layer_bindings_match_independent_descriptor_rewrites) {
     for (uint32_t width : {1u, 2u, 4u}) {
         MultiCoreCmdBuffer original(width, 4 - width);

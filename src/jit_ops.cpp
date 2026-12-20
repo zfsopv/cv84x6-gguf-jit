@@ -2330,7 +2330,9 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
         !GqaAttentionConfig::can_tile_mask(cfg.M, cfg.kv_bucket) || tile % B_q || tile % B_kv)) {
         throw std::invalid_argument("GqaAttentionConfig: unaligned diagonal mask");
     }
-    if (cfg.offset_kv_rows && (cfg.diagonal_mask || cfg.causal_suffix || D > UINT16_MAX || B_kv % kNpuNum || cfg.kv_bucket % kNpuNum))
+    const bool indexed = cfg.offset_kv_rows || cfg.tag_kv_rows;
+    if (indexed && (cfg.diagonal_mask || cfg.causal_suffix || D > UINT16_MAX || B_kv % kNpuNum ||
+                    cfg.kv_bucket % kNpuNum || cfg.offset_kv_rows % sizeof(uint32_t)))
         throw std::invalid_argument("GqaAttentionConfig: invalid gathered KV block");
     const bool share = shared_scratch(B_q, B_kv);
 
@@ -2437,7 +2439,7 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                        uint32_t kv_off, uint32_t width, uint32_t kv_slot,
                        uint8_t r_tag_k, uint8_t r_tag_v) {
         const uint64_t kv_blk_byte_off = kv_head_off + static_cast<uint64_t>(kv_off) * D * 2ULL;
-        if (cfg.offset_kv_rows) {
+        if (indexed) {
             // One channel per lane. A single gather per block reads
             // consecutive indices within each channel.
             auto gather = [&](uint8_t tag, uint64_t offset, uint32_t dst,
@@ -2451,9 +2453,11 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                 d.dst_hstride = align_up(D, eu_elems(DmaFormat::Bf16));
                 d.dst_cstride = d.dst_hstride * d.dst_hsize;
                 d.index_cstride = cfg.kv_bucket / kNpuNum;
+                // A separate archive index can contain max_seq as a zero-row sentinel.
+                d.fill_constant_en = cfg.tag_kv_rows != 0;
                 d.src_addr = make_tagged_addr(tag, offset + kv_head_off);
                 d.dst_addr = make_lmem_dma_addr(dst);
-                d.index_addr = make_tagged_addr(cfg.tag_rope_mask, cfg.offset_kv_rows +
+                d.index_addr = make_tagged_addr(cfg.tag_kv_rows ? cfg.tag_kv_rows : cfg.tag_rope_mask, cfg.offset_kv_rows +
                     (uint64_t(stream) * cfg.kv_bucket + kv_off / kNpuNum) * 4);
                 st.emit_dma_gather(d, role, PatchRole::None, slot);
             };

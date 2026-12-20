@@ -3,6 +3,7 @@
 #include "cv84x6/jit_ops.hpp"
 
 #include <algorithm>
+#include <stdexcept>
 
 namespace cv84x6::detail {
 
@@ -28,6 +29,19 @@ inline bool displaced_slice(const int32_t* map, uint32_t stride) {
     if (map[0] != 0) return map[0] > 0;
     const auto* end = std::partition_point(map, map + stride, [](int32_t cell) { return cell >= 0; });
     return end[-1] != end - map - 1;
+}
+
+// A gather writes one local row to each lane before advancing its row
+// offset. Use the very same permutation for archive and per-stream views.
+inline void stripe_kv_rows(const uint32_t* cells, uint32_t n, uint32_t bucket,
+                           uint32_t pad, uint32_t* indices) {
+    if (n > bucket || bucket % kNpuNum || (n && !cells) || !indices)
+        throw std::invalid_argument("invalid KV gather rows");
+    for (uint32_t lane = 0; lane < kNpuNum; ++lane) {
+        auto* dst = indices + lane * (bucket / kNpuNum);
+        for (uint32_t j = lane; j < bucket; j += kNpuNum)
+            *dst++ = j < n ? cells[j] : pad;
+    }
 }
 
 // A shared physical cache interleaves unrelated streams. Build a per-stream
@@ -74,12 +88,7 @@ struct DecodeRows {
         // Local rows are striped across the lanes. Transpose the
         // indices once per step rather than splitting every layer's DMA.
         const uint32_t* src = cells.data() + offsets[i];
-        for (uint32_t lane = 0; lane < kNpuNum; ++lane) {
-            auto* dst = indices + lane * (bucket / kNpuNum);
-            for (uint32_t j = lane; j < bucket; j += kNpuNum) {
-                *dst++ = src[j < n ? j : 0]; // no reads from poisoned padding
-            }
-        }
+        stripe_kv_rows(src, n, bucket, src[0], indices); // avoid poisoned padding
     }
 
     void fill(float* mask, uint32_t bucket, uint32_t* indices) const {
