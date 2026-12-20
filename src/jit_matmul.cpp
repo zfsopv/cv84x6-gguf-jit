@@ -1,4 +1,5 @@
 #include "cv84x6/jit_matmul.hpp"
+#include "pointwise.hpp"
 #include "cv84x6/jit_ops.hpp"
 #include "indexed_load.hpp"
 
@@ -2030,8 +2031,7 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
                     emit_mm_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tn, tm, up_f, lmem.up_bf_addr);
                     emit_lmem_fp32_sigmoid(st, tn, tm, gate_f, sig_f, tmp0, tmp1, tmp2, sig_f);
                     emit_mm_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, tn, tm, gate_f, gate_f, sig_f);
-                    emit_mm_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, tn, tm, gate_f, gate_f, up_f);
-                    emit_mm_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, tn, tm, lmem.gate_bf_addr, gate_f);
+                    detail::multiply_to_bf16(st, tn, tm, lmem.gate_bf_addr, gate_f, up_f);
                     st.emit_cw_bc(make_wc_ts_2d(tm, tn, lmem.gate_bf_addr, lmem.y_out_addr[out_slot]));
                 } else {
                     st.emit_mm2(make_mm2_nt(tm, cfg.K, tn, lmem.x_addr, lmem.dq_and_sw_addr,
@@ -2050,8 +2050,7 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
                         emit_mm_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, cur_r, tn, up_f, u_bf);
                         emit_lmem_fp32_sigmoid(st, cur_r, tn, gate_f, sig_f, tmp0, tmp1, tmp2, sig_f);
                         emit_mm_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, cur_r, tn, gate_f, gate_f, sig_f);
-                        emit_mm_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, cur_r, tn, gate_f, gate_f, up_f);
-                        emit_mm_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, cur_r, tn, o_bf, gate_f);
+                        detail::multiply_to_bf16(st, cur_r, tn, o_bf, gate_f, up_f);
                     }
                 }
                 st.parallel_end();

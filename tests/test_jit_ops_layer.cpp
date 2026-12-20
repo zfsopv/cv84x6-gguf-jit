@@ -6,6 +6,7 @@
 #include "../src/layer_bindings.hpp"
 #include "../src/attention_plan.hpp"
 #include "../src/recurrent_move.hpp"
+#include "../src/pointwise.hpp"
 #include "test_framework.hpp"
 
 #include <cmath>
@@ -14,6 +15,29 @@
 #include <vector>
 
 using namespace cv84x6;
+
+TEST_CASE(exp_range_reduction_and_terminal_gate_keep_fp32_sources) {
+    CoreCmdStream st;
+    emit_lmem_fp32_exp(st, 7, 127, 0, 1024, 2048, 3072, 4096);
+    detail::multiply_to_bf16(st, 7, 127, 5120, 1024, 6144);
+    const auto count = st.bdc_cmd_count();
+    ASSERT_TRUE(count >= 6u);
+    ASSERT_EQ(st.bdc_size(), count * ArDesc::kSize);
+    auto field = [&](size_t i, size_t bit, size_t width) {
+        return read_bits(st.bdc_data() + i * ArDesc::kSize, ArDesc::kSize, bit, width);
+    };
+    ASSERT_EQ(field(0, 45, 5), uint32_t(ArEuType::Clamp));
+    ASSERT_EQ(field(0, 51, 2), 3u);
+    ASSERT_EQ(field(0, 224, 32), 0xc2ae0000u); // -87
+    ASSERT_EQ(field(0, 256, 32), 0x42ae0000u);
+    ASSERT_EQ(field(4, 45, 5), uint32_t(ArEuType::Mac));
+    ASSERT_EQ(field(4, 160, 32), 2048u); // Accumulate into the clamped input.
+    ASSERT_EQ(field(4, 224, 32), 0xbf317218u);
+    ASSERT_EQ(field(count - 1, 45, 5), uint32_t(ArEuType::FuseMulCast));
+    ASSERT_EQ(field(count - 1, 64, 3), uint32_t(TiuPrec::Bf16));
+    ASSERT_EQ(field(count - 1, 67, 3), uint32_t(TiuPrec::Fp32));
+    ASSERT_EQ(field(count - 1, 70, 3), uint32_t(TiuPrec::Fp32));
+}
 
 TEST_CASE(recurrent_plans_distinguish_stream_counts_and_eight_replay_slots) {
     using detail::recurrent_plan_key;

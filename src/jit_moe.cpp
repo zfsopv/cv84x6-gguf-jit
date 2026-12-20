@@ -1,4 +1,5 @@
 #include "bounded_cache.hpp"
+#include "pointwise.hpp"
 #include "indexed_load.hpp"
 #include "parallel.hpp"
 #include "cv84x6/jit_moe.hpp"
@@ -1924,8 +1925,7 @@ void emit_lmem_swiglu_transposed(CoreCmdStream& st,
     emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tn, tm, up_f, up_bf);
     emit_lmem_fp32_sigmoid(st, tn, tm, gate_f, sig_f, tmp0, tmp1, tmp2, sig_f);
     emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, tn, tm, gate_f, gate_f, sig_f);
-    emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, tn, tm, gate_f, gate_f, up_f);
-    emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, tn, tm, gate_bf, gate_f);
+    detail::multiply_to_bf16(st, tn, tm, gate_bf, gate_f, up_f);
     st.emit_cw_bc(make_wc_ts_2d(tm, tn, gate_bf, y_out_bf));
 }
 
