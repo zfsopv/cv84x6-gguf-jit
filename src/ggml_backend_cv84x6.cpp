@@ -1,6 +1,7 @@
 #include "bounded_cache.hpp"
 #include "parallel.hpp"
 #include "qsa_pool.hpp"
+#include "static_program.hpp"
 #include "cv84x6/ggml_backend.hpp"
 #include "cv84x6/ggml_graph_plan.hpp"
 #include "cv84x6/gguf.hpp"
@@ -2091,7 +2092,8 @@ struct CachedMoeDecodePlan {
     std::vector<int32_t> payload_kv_w_idx; // input index of kTagKvKWrite (-1 if GDN/head)
     std::vector<int32_t> payload_exp_idx;  // input index of first expert binding (-1 for step 0)
     // Cached QSA long-context O(1) sparse post-gather FA + wo + HC + Router cmds per layer
-    std::vector<UploadedCmdBuffer> qsa_post_cmds;
+    std::vector<detail::StaticProgram> q4_stages;
+    std::vector<detail::StaticProgram> qsa_post_cmds;
     uint32_t qsa_sparse_kv_bucket = 0;
 };
 
@@ -2124,7 +2126,7 @@ struct CachedMoePrefillAttnPlan {
     std::vector<MultiCoreCmdBuffer> cb_tails;
     std::vector<UploadedCmdBuffer> shexp_cmds; // Static per-layer SharedExp (launched async before routing!)
     UploadedCmdBuffer head_cmd;                // Optional M=B batched OutputNorm + lm_head (for CB B=2..8)
-    std::vector<std::shared_ptr<const UploadedCmdBuffer>> q4_gdn_cmds;
+    std::vector<std::shared_ptr<const detail::StaticProgram>> q4_gdn_cmds;
     UploadedCmdBuffer q4_hc_init_cmd;          // Optional Qwen4 HcInit
     UploadedCmdBuffer q4_ple_cmd;              // Optional Qwen4 HcCombine(i-1)+PLE
     UploadedCmdBuffer q4_last_combine_cmd;     // Optional Qwen4 final HcCombine_ffn
@@ -2182,13 +2184,13 @@ struct Cv84x6BackendContext {
             return hash;
         }
     };
-    detail::BoundedCache<ScoreKey, UploadedCmdBuffer, ShapeHash> qsa_score_cmd_cache{32, 16u << 20};
+    detail::BoundedCache<ScoreKey, detail::StaticProgram, ShapeHash> qsa_score_cmd_cache{32, 16u << 20};
 
     // Sparse prefill changes physical indices every group, but not the operation shape.
     using SparseKey = std::array<uint64_t, 12>;
-    detail::BoundedCache<SparseKey, UploadedCmdBuffer, ShapeHash> sparse_gdn_plans{64, 128u << 20};
-    detail::BoundedCache<SparseKey, UploadedCmdBuffer, ShapeHash> sparse_stage_plans{64, 96u << 20};
-    detail::BoundedCache<SparseKey, UploadedCmdBuffer, ShapeHash> sparse_fa_plans{96, 96u << 20};
+    detail::BoundedCache<SparseKey, detail::StaticProgram, ShapeHash> sparse_gdn_plans{64, 128u << 20};
+    detail::BoundedCache<SparseKey, detail::StaticProgram, ShapeHash> sparse_stage_plans{64, 96u << 20};
+    detail::BoundedCache<SparseKey, detail::StaticProgram, ShapeHash> sparse_fa_plans{96, 96u << 20};
 
     // Reusable scratch ION buffers (grown on demand, mmap'd when opt_mmap_ion is ON)
     IonBuffer neuron_ion;

@@ -1309,12 +1309,12 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
     const size_t n_layers = g.layers.size();
     const uint32_t nc = rt->num_cores();
 
+    auto upload_program = [&](const MultiCoreCmdBuffer& cmd) {
+        return detail::StaticProgram::upload(*rt, cmd, ctx.opt_mmap_ion);
+    };
     auto cache_program = [&](auto& cache, const auto& key, const MultiCoreCmdBuffer& cmd) {
-        auto uploaded = std::make_shared<UploadedCmdBuffer>(rt->upload_cmd_buffer(cmd, 1));
-        size_t bytes = 0;
-        for (uint32_t c = 0; c < nc; ++c) {
-            bytes += uploaded->bdc[c].size() + uploaded->gdma[c].size();
-        }
+        auto uploaded = std::make_shared<detail::StaticProgram>(upload_program(cmd));
+        const size_t bytes = uploaded->storage.size();
         return cache.insert(key, std::move(uploaded), bytes);
     };
 
@@ -1328,9 +1328,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
             cmd.finalize();
             plan = cache_program(cache, key, cmd);
         }
-        MultiFullnetRequest req;
-        req.num_cores = nc;
-        plan->fill_request(req);
+        auto req = plan->request;
         req.inputs = inputs;
         rt->launch_sync(req);
         ctx.stats.multi_fullnet_launches++;
@@ -1473,7 +1471,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
             built.use_fast_tag_shift = true;
             built.routing_w_eu_padded = eu_pad_rw;
             built.decode_mode = dec_mode;
-            built.launch_cmds.resize(n_layers + 1u);
+            built.q4_stages.resize(n_layers + 1u);
             built.gu_tags.resize(n_layers + 1u);
             built.down_tags.resize(n_layers + 1u);
             if (use_qsa_sparse) {
@@ -1655,7 +1653,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                 emit_hc_init_4core(cmd, ic);
                 emit_layer_attn_stage(cmd, 0u, /*skip_attn_norm=*/false, msg);
                 cmd.finalize();
-                built.launch_cmds[0] = rt->upload_cmd_buffer(cmd, 1);
+                built.q4_stages[0] = upload_program(cmd);
             }
 
             // Generate layer programs in parallel. Keep ION allocation and uploads on
@@ -1918,9 +1916,9 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                 for (size_t i = first; i < last; ++i) build_step(i + 1u);
             });
             for (size_t step = 1; step <= n_layers; ++step) {
-                built.launch_cmds[step] = rt->upload_cmd_buffer(stages[step - 1u], 1);
+                built.q4_stages[step] = upload_program(stages[step - 1u]);
                 if (use_qsa_sparse && step < n_layers && !g.layers[step].is_gdn && g.layers[step].qsa.active) {
-                    built.qsa_post_cmds[step] = rt->upload_cmd_buffer(posts[step], 1);
+                    built.qsa_post_cmds[step] = upload_program(posts[step]);
                 }
             }
 
@@ -1935,9 +1933,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
         std::vector<float> eu_rw(static_cast<size_t>(max_top_k) * 8u, 0.0f);
 
         for (size_t step = 0; step <= n_layers; ++step) {
-            MultiFullnetRequest req;
-            req.num_cores = nc;
-            plan->launch_cmds[step].fill_request(req);
+            auto req = plan->q4_stages[step].request;
             const bool has_next = (step < n_layers);
             const bool next_is_gdn = has_next && g.layers[step].is_gdn;
             const bool next_has_ple = has_next && g.layers[step].ple.active;
@@ -2110,9 +2106,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                     stage_indices(gs, fixed_kv_b, 2u * sp_one);
                     // Cached gather + FA + output projection + HC + router.
                     {
-                        MultiFullnetRequest preq;
-                        preq.num_cores = nc;
-                        plan->qsa_post_cmds[step].fill_request(preq);
+                        auto preq = plan->qsa_post_cmds[step].request;
                         preq.inputs = make_base_inputs(true, false, false, true, false);
                         preq.inputs.push_back({ctx.qsa_sparse_kv_ion.device_addr(), make_tagged_addr(12u, 0), 0});
                         rt->launch_sync(preq);
@@ -2609,7 +2603,8 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
             MultiFullnetRequest req;
             req.num_cores = nc;
             const bool is_g = g.layers[idx].is_gdn;
-            (is_g ? *pplan->q4_gdn_cmds[idx] : pplan->attn_router_cmds[idx]).fill_request(req);
+            if (is_g) req = pplan->q4_gdn_cmds[idx]->request;
+            else pplan->attn_router_cmds[idx].fill_request(req);
             req.inputs = make_base_inputs(!is_g, is_g, false, true, false, kv_w_shift_p);
             return req;
         };

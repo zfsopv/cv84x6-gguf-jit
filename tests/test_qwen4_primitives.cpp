@@ -1,5 +1,6 @@
 #include "test_framework.hpp"
 #include "../src/qsa_pool.hpp"
+#include "../src/static_program.hpp"
 
 #include "cv84x6/gguf.hpp"
 #include "cv84x6/jit_ops.hpp"
@@ -577,6 +578,46 @@ TEST_CASE(qsa_parallel_groups_match_serial_including_partial_last_group) {
                 ASSERT_EQ(got[i].runs[j].cell_len, ref[i].runs[j].cell_len);
                 ASSERT_EQ(got[i].runs[j].dst_offset, ref[i].runs[j].dst_offset);
             }
+        }
+    }
+}
+
+TEST_CASE(immutable_program_preserves_independent_command_streams) {
+    for (const auto& topo : all_topologies()) {
+        MultiCoreCmdBuffer cmd(topo);
+        GqaAttentionConfig ac;
+        ac.M = 8;
+        ac.kv_bucket = 2112;
+        ac.max_seq = 4096;
+        ac.n_heads = 16;
+        ac.n_kv_heads = 2;
+        ac.head_dim = 256;
+        ac.rotary_dim = 64;
+        ac.has_qk_norm = true;
+        ac.skip_kv_write = true;
+        verify_cmd_valid(cmd, emit_gqa_attention_4core(cmd, ac));
+
+        const detail::StaticProgramLayout layout(cmd);
+        std::vector<uint8_t> image(layout.bytes, 0xa5);
+        layout.copy_to(cmd, image.data());
+        const auto& req = layout.request;
+        ASSERT_EQ(req.num_cores, cmd.num_cores());
+        size_t end = 0;
+        for (uint32_t i = 0; i < req.num_cores; ++i) {
+            ASSERT_EQ(req.cmd_groups[i].size(), 1u);
+            const auto& desc = req.cmd_groups[i][0];
+            const auto& core = cmd.core(i);
+            ASSERT_EQ(desc.bdc_cmd_bytes, core.bdc_size());
+            ASSERT_EQ(desc.gdma_cmd_bytes, core.gdma_size());
+            ASSERT_EQ(desc.bdc_cmd_num, static_cast<int32_t>(core.bdc_cmd_count()));
+            ASSERT_EQ(desc.gdma_cmd_num, static_cast<int32_t>(core.gdma_cmd_count()));
+            auto check = [&](size_t off, const uint8_t* data, size_t len) {
+                ASSERT_TRUE(off >= end && off % 4096 == 0 && off + len <= image.size());
+                ASSERT_TRUE(!len || std::memcmp(image.data() + off, data, len) == 0);
+                end = off + len;
+            };
+            check(req.bdc_cmd_addrs[i], core.bdc_data(), core.bdc_size());
+            check(req.gdma_cmd_addrs[i], core.gdma_data(), core.gdma_size());
         }
     }
 }
