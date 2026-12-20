@@ -927,6 +927,14 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
         host_ple_bf16.resize(static_cast<size_t>(g.M) * ple_emb_dim);
         const auto* table = g.ple_table_w;
         if (ple_rows.size() > UINT32_MAX || table->ne[0] != g.ple_head_dim) return GGML_STATUS_FAILED;
+        if (ctx.lookup_warmup_bytes && ggml_is_contiguous(table)) {
+            const auto start = std::chrono::steady_clock::now();
+            const auto issued = ctx.lookup_warmup.prefetch(table->data, ggml_nbytes(table), ctx.lookup_warmup_bytes);
+            if (issued && ctx.profile) {
+                const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
+                std::fprintf(stderr, "[cv84x6-lookup] advised=%zu time_s=%.4f\n", issued, elapsed.count());
+            }
+        }
         detail::gather_embedding_rows(g_thread_pool(), static_cast<const uint8_t*>(table->data),
                                       table->ne[1], table->nb[1], ple_gt, ple_rows.data(),
                                       uint32_t(ple_rows.size()), g.ple_head_dim, g.ple_table_scale,

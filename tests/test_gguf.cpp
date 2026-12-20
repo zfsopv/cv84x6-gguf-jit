@@ -1,5 +1,6 @@
 #include "cv84x6/gguf.hpp"
 #include "../src/embedding_rows.hpp"
+#include "../src/lookup_warmup.hpp"
 #include "test_framework.hpp"
 
 #include <cmath>
@@ -10,6 +11,38 @@
 #include <vector>
 
 using namespace cv84x6;
+
+TEST_CASE(lazy_lookup_warmup_is_bounded_and_optional) {
+    detail::LookupWarmup warm;
+    std::vector<uint8_t> table(1u << 20);
+    auto* base = table.data() + 7;
+    const uintptr_t start = reinterpret_cast<uintptr_t>(base);
+    const auto bytes = table.size() - 7;
+    uintptr_t next = start & ~uintptr_t(4095);
+    size_t calls = 0;
+    auto hint = [&](uintptr_t addr, size_t span) {
+        ASSERT_EQ(addr, next);
+        ASSERT_EQ(addr % 4096, 0u);
+        ASSERT_TRUE(span <= (128u << 10));
+        next = addr + span;
+        ++calls;
+        return true;
+    };
+    ASSERT_EQ(warm.request(base, bytes, 0, 4096, hint), 0u);
+    ASSERT_EQ(warm.request(base, bytes, bytes - 1, 4096, hint), 0u);
+    ASSERT_EQ(warm.request(base, bytes, bytes, 0, hint), 0u);
+    ASSERT_EQ(calls, 0u);
+    ASSERT_EQ(warm.request(base, bytes, bytes, 4096, hint), bytes);
+    ASSERT_EQ(next, start + bytes);
+    ASSERT_TRUE(calls >= 8u);
+    ASSERT_EQ(warm.request(base, bytes, bytes, 4096, hint), 0u);
+    size_t failed = 0;
+    ASSERT_EQ(warm.request(base, bytes - 1, bytes, 4096, [&](uintptr_t, size_t) {
+        ++failed;
+        return false;
+    }), 0u);
+    ASSERT_EQ(failed, 1u);
+}
 
 TEST_CASE(lookup_rows_keep_rne_scaling_padding_and_original_order) {
     detail::WorkerPool workers;

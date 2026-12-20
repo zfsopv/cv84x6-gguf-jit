@@ -3,6 +3,7 @@
 #include "parallel.hpp"
 #include "bf16_neon.hpp"
 #include "embedding_rows.hpp"
+#include "lookup_warmup.hpp"
 #include "qsa_pool.hpp"
 #include "static_program.hpp"
 #include "layer_bindings.hpp"
@@ -2332,6 +2333,8 @@ struct CachedMoePrefillAttnPlan {
 
 struct Cv84x6BackendContext {
     Cv84x6DeviceContext* dev_ctx = nullptr;
+    detail::LookupWarmup lookup_warmup;
+    uint64_t lookup_warmup_bytes = uint64_t(std::max(0, env_int("CV84X6_LOOKUP_WARM_MIB", 0))) << 20;
     bool opt_multi_proj = true;
     bool opt_fused_swiglu = true;
     bool opt_fused_res_norm = true;
