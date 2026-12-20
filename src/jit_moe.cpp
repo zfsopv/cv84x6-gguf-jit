@@ -4218,6 +4218,11 @@ namespace {
 // Helper: Cross-bucket zero-bubble FusedSwiGLU for small buckets (1 <= bk.count <= 16) on one core!
 // Double-buffers X[2], W[2], Q[2], Y[2] across all small buckets so W_gate(next) & X(next)
 // overlap with up+SwiGLU of current bucket!
+// Stripe several full groups of expert inputs over the local lanes.
+// Keep the actual MM and sigmoid widths unpadded. The templates reserve
+// the maximum workspace, not the precision or reduction length.
+constexpr uint32_t kCbRows = 96u;
+
 bool try_plan_cb_swiglu_lmem(uint32_t H, uint32_t ffn_exp, uint32_t gs,
                              uint32_t g_bits, uint32_t u_bits,
                              uint32_t num_cores, uint32_t max_slice_n,
@@ -4239,17 +4244,17 @@ bool try_plan_cb_swiglu_lmem(uint32_t H, uint32_t ffn_exp, uint32_t gs,
         }
         if (!all_div) continue;
         uint32_t cur = 0;
-        cur += 2u * lmem_bytes(kNpuNum, H, TiuPrec::Bf16);                 // x[2] ([<=16, H] = 1 slice)
+        cur += 2u * lmem_bytes(kCbRows, H, TiuPrec::Bf16);                 // x[2]
         cur += 2u * lmem_bytes(tn, max_p0, TiuPrec::Int8);                 // w[2]
         if (max_p1 > 0) {
             cur += 2u * lmem_bytes(tn, max_p1, TiuPrec::Int8);
             cur += lmem_bytes(tn, H, TiuPrec::Int8);
         }
         cur += 2u * align64(div_up(tn, kNpuNum) * ng * 4u);                // q[2]
-        uint32_t sw_one = align64(div_up(tn, kNpuNum) * f32_eu_stride(kNpuNum) * 4u);
+        uint32_t sw_one = align64(div_up(tn, kNpuNum) * f32_eu_stride(kCbRows) * 4u);
         cur += std::max(lmem_bytes(tn, H, TiuPrec::Bf16), 6u * sw_one);    // dq / swiglu
-        cur += 2u * align64(div_up(tn, kNpuNum) * kEuBytes);               // gate_bf, up_bf
-        cur += 2u * align64(bf16_eu_stride(tn) * 2u);                      // y_out[2]
+        cur += 2u * lmem_bytes(tn, kCbRows, TiuPrec::Bf16);               // gate_bf, up_bf
+        cur += 2u * lmem_bytes(kCbRows, tn, TiuPrec::Bf16);                      // y_out[2]
         if (cur <= kLaneSize) {
             out_tn = tn;
             out_peak = cur;
@@ -4279,7 +4284,7 @@ bool try_plan_cb_down_lmem(uint32_t ffn_exp, uint32_t H, uint32_t gs,
         }
         if (!all_div) continue;
         uint32_t cur = 0;
-        cur += 2u * lmem_bytes(kNpuNum, ffn_exp, TiuPrec::Bf16);           // x[2]
+        cur += 2u * lmem_bytes(kCbRows, ffn_exp, TiuPrec::Bf16);           // x[2]
         cur += 2u * lmem_bytes(tn, p0, TiuPrec::Int8);                     // w[2]
         if (p1 > 0) {
             cur += 2u * lmem_bytes(tn, p1, TiuPrec::Int8);
@@ -4287,8 +4292,8 @@ bool try_plan_cb_down_lmem(uint32_t ffn_exp, uint32_t H, uint32_t gs,
         }
         cur += 2u * align64(div_up(tn, kNpuNum) * ng * 4u);                // q[2]
         cur += lmem_bytes(tn, ffn_exp, TiuPrec::Bf16);                     // dq
-        cur += align64(div_up(tn, kNpuNum) * kEuBytes);                    // y_t
-        cur += 2u * align64(bf16_eu_stride(tn) * 2u);                      // y_out[2]
+        cur += lmem_bytes(tn, kCbRows, TiuPrec::Bf16);                    // y_t
+        cur += 2u * lmem_bytes(kCbRows, tn, TiuPrec::Bf16);                      // y_out[2]
         if (cur <= kLaneSize) {
             out_tn = tn;
             out_peak = cur;
@@ -4327,10 +4332,10 @@ struct CbSwigluMicroKeyHash {
 
 struct CbSwigluMicroSet {
     uint32_t x_addr[2]{};
-    CbBdcBlock phase_a[kNpuNum][2];    // [tm-1][x_buf]
-    CbBdcBlock phase_b[kNpuNum][2][2]; // [tm-1][x_buf][oslot]
-    std::array<uint8_t, DmaTensorDesc::kSize> dma_x[kNpuNum][2]{};
-    std::array<uint8_t, DmaTensorDesc::kSize> dma_y[kNpuNum][2]{};
+    CbBdcBlock phase_a[kCbRows][2];    // [tm-1][x_buf]
+    CbBdcBlock phase_b[kCbRows][2][2]; // [tm-1][x_buf][oslot]
+    std::array<uint8_t, DmaTensorDesc::kSize> dma_x[kCbRows][2]{};
+    std::array<uint8_t, DmaTensorDesc::kSize> dma_y[kCbRows][2]{};
     std::array<uint8_t, DmaTensorDesc::kSize> dma_gw_p0{}, dma_gw_p1{}, dma_gq{};
     std::array<uint8_t, DmaTensorDesc::kSize> dma_uw_p0{}, dma_uw_p1{}, dma_uq{};
 };
@@ -4350,7 +4355,7 @@ std::shared_ptr<const CbSwigluMicroSet> get_or_build_cb_swiglu_micro(const CbSwi
     const uint32_t max_p1 = std::max(g_p1, u_p1);
 
     uint32_t cur = 0;
-    const uint32_t x_one = lmem_bytes(kNpuNum, H, TiuPrec::Bf16);
+    const uint32_t x_one = lmem_bytes(kCbRows, H, TiuPrec::Bf16);
     const uint32_t x_addr[2] = {cur, cur + x_one}; cur += 2u * x_one;
     std::copy_n(x_addr, 2, ms->x_addr);
     const uint32_t w_one = lmem_bytes(tn, max_p0, TiuPrec::Int8);
@@ -4364,12 +4369,13 @@ std::shared_ptr<const CbSwigluMicroSet> get_or_build_cb_swiglu_micro(const CbSwi
     }
     const uint32_t q_one = align64(div_up(tn, kNpuNum) * ng * 4u);
     const uint32_t q_addr[2] = {cur, cur + q_one}; cur += 2u * q_one;
-    const uint32_t sw_one = align64(div_up(tn, kNpuNum) * f32_eu_stride(kNpuNum) * 4u);
+    const uint32_t sw_one = align64(div_up(tn, kNpuNum) * f32_eu_stride(kCbRows) * 4u);
     const uint32_t dq_sw = cur; cur += std::max(lmem_bytes(tn, H, TiuPrec::Bf16), 6u * sw_one);
-    const uint32_t yt_one = align64(div_up(tn, kNpuNum) * kEuBytes);
+    const uint32_t yt_one = lmem_bytes(tn, kCbRows, TiuPrec::Bf16);
     const uint32_t gate_bf = cur; cur += yt_one;
     const uint32_t up_bf = cur;   cur += yt_one;
-    const uint32_t y_one = align64(bf16_eu_stride(tn) * 2u);
+    const uint32_t y_one = lmem_bytes(kCbRows, tn, TiuPrec::Bf16);
+    if (cur + 2u * y_one > kLaneSize) throw std::logic_error("cross-bucket LMEM overflow");
     const uint32_t y_out[2] = {cur, cur + y_one};
 
     ms->dma_gw_p0 = make_s2l_2d(tn, g_p0, g_p0, DmaFormat::Int8, 0, 0, w_addr[0]).encode();
@@ -4379,7 +4385,7 @@ std::shared_ptr<const CbSwigluMicroSet> get_or_build_cb_swiglu_micro(const CbSwi
     if (u_p1 > 0) ms->dma_uw_p1 = make_s2l_2d(tn, u_p1, u_p1, DmaFormat::Int8, 0, 0, whi_addr[1]).encode();
     ms->dma_uq = make_s2l_scale_zp(tn, ng, ng, 0, 0, 0, 0, q_addr[1], key.u_sym_zp).encode();
 
-    for (uint32_t tm = 1u; tm <= kNpuNum; ++tm) {
+    for (uint32_t tm = 1u; tm <= kCbRows; ++tm) {
         for (uint32_t xb = 0u; xb < 2u; ++xb) {
             ms->dma_x[tm - 1u][xb] = make_s2l_2d(tm, H, H, DmaFormat::Bf16, 0, 0, x_addr[xb]).encode();
             ms->dma_y[tm - 1u][xb] = make_l2s_2d(tm, tn, ffn_exp, DmaFormat::Bf16, y_out[xb], 0, 0).encode();
@@ -4406,7 +4412,7 @@ std::shared_ptr<const CbSwigluMicroSet> get_or_build_cb_swiglu_micro(const CbSwi
     }
 
     size_t bytes = sizeof(*ms);
-    for (uint32_t m = 0; m < kNpuNum; ++m) {
+    for (uint32_t m = 0; m < kCbRows; ++m) {
         for (uint32_t x = 0; x < 2; ++x) {
             bytes += ms->phase_a[m][x].storage_bytes();
             for (auto& block : ms->phase_b[m][x]) bytes += block.storage_bytes();
@@ -4433,9 +4439,9 @@ struct CbDownMicroKeyHash {
 };
 
 struct CbDownMicroSet {
-    CbBdcBlock bdc_down[kNpuNum][2][2]; // [tm-1][x_buf][w_buf]
-    std::array<uint8_t, DmaTensorDesc::kSize> dma_x[kNpuNum][2]{};
-    std::array<uint8_t, DmaTensorDesc::kSize> dma_y[kNpuNum][2]{};
+    CbBdcBlock bdc_down[kCbRows][2][2]; // [tm-1][x_buf][w_buf]
+    std::array<uint8_t, DmaTensorDesc::kSize> dma_x[kCbRows][2]{};
+    std::array<uint8_t, DmaTensorDesc::kSize> dma_y[kCbRows][2]{};
     std::array<uint8_t, DmaTensorDesc::kSize> dma_w_p0[2]{}, dma_w_p1[2]{}, dma_q[2]{};
 };
 
@@ -4449,7 +4455,7 @@ std::shared_ptr<const CbDownMicroSet> get_or_build_cb_down_micro(const CbDownMic
     const uint32_t p1 = plane1_k_bytes(K, d_bits);
 
     uint32_t cur = 0;
-    const uint32_t x_one = lmem_bytes(kNpuNum, K, TiuPrec::Bf16);
+    const uint32_t x_one = lmem_bytes(kCbRows, K, TiuPrec::Bf16);
     const uint32_t x_addr[2] = {cur, cur + x_one}; cur += 2u * x_one;
     const uint32_t w_one = lmem_bytes(tn, p0, TiuPrec::Int8);
     const uint32_t w_addr[2] = {cur, cur + w_one}; cur += 2u * w_one;
@@ -4463,8 +4469,9 @@ std::shared_ptr<const CbDownMicroSet> get_or_build_cb_down_micro(const CbDownMic
     const uint32_t q_one = align64(div_up(tn, kNpuNum) * ng * 4u);
     const uint32_t q_addr[2] = {cur, cur + q_one}; cur += 2u * q_one;
     const uint32_t dq_addr = cur; cur += lmem_bytes(tn, K, TiuPrec::Bf16);
-    const uint32_t yt_addr = cur; cur += align64(div_up(tn, kNpuNum) * kEuBytes);
-    const uint32_t y_one = align64(bf16_eu_stride(tn) * 2u);
+    const uint32_t yt_addr = cur; cur += lmem_bytes(tn, kCbRows, TiuPrec::Bf16);
+    const uint32_t y_one = lmem_bytes(kCbRows, tn, TiuPrec::Bf16);
+    if (cur + 2u * y_one > kLaneSize) throw std::logic_error("cross-bucket LMEM overflow");
     const uint32_t y_out[2] = {cur, cur + y_one};
 
     for (uint32_t b = 0u; b < 2u; ++b) {
@@ -4473,7 +4480,7 @@ std::shared_ptr<const CbDownMicroSet> get_or_build_cb_down_micro(const CbDownMic
         ms->dma_q[b] = make_s2l_scale_zp(tn, ng, ng, 0, 0, 0, 0, q_addr[b], key.d_sym_zp).encode();
     }
 
-    for (uint32_t tm = 1u; tm <= kNpuNum; ++tm) {
+    for (uint32_t tm = 1u; tm <= kCbRows; ++tm) {
         for (uint32_t xb = 0u; xb < 2u; ++xb) {
             ms->dma_x[tm - 1u][xb] = make_s2l_2d(tm, K, K, DmaFormat::Bf16, 0, 0, x_addr[xb]).encode();
             ms->dma_y[tm - 1u][xb] = make_l2s_2d(tm, tn, H, DmaFormat::Bf16, y_out[xb], 0, 0).encode();
@@ -4491,7 +4498,7 @@ std::shared_ptr<const CbDownMicroSet> get_or_build_cb_down_micro(const CbDownMic
     }
 
     size_t bytes = sizeof(*ms);
-    for (uint32_t m = 0; m < kNpuNum; ++m) {
+    for (uint32_t m = 0; m < kCbRows; ++m) {
         for (uint32_t x = 0; x < 2; ++x) {
             for (auto& block : ms->bdc_down[m][x]) bytes += block.storage_bytes();
         }
@@ -4786,7 +4793,7 @@ void estimate_moe_ffn_prefill_bytes(const MoeFfnPrefillConfig& cfg,
     need_keys.reserve((b_end - b_beg) * 2u + 2u);
     for (size_t bi = b_beg; bi < b_end; ++bi) {
         const auto& bk = route.buckets[bi];
-        if (!(bk.count <= kNpuNum && use_cb_sw && use_cb_dn)) {
+        if (!(bk.count <= kCbRows && use_cb_sw && use_cb_dn)) {
             need_keys.push_back(BucketTplKey{0, sw_sliced ? uint8_t{1} : uint8_t{0}, num_cores,
                                              bk.count, H, sw_grp_n, cfg.ffn_exp_size, cfg.group_size,
                                              cfg.gate_bits, cfg.up_bits, cfg.gate_sym_zp, cfg.up_sym_zp,
@@ -4822,7 +4829,7 @@ void estimate_moe_ffn_prefill_bytes(const MoeFfnPrefillConfig& cfg,
         size_t tpl = 0;
         for (size_t bi = b_beg; bi < b_end; ++bi) {
             const auto& bk = route.buckets[bi];
-            if (bk.count <= kNpuNum && use_cb_sw && use_cb_dn) {
+            if (bk.count <= kCbRows && use_cb_sw && use_cb_dn) {
                 eb += sw_tiles_est * 3200u;
                 eg += sw_tiles_est * 1024u + 256u;
             } else {
@@ -4830,7 +4837,7 @@ void estimate_moe_ffn_prefill_bytes(const MoeFfnPrefillConfig& cfg,
                 eb += t->cores[c].bdc_bytes.size() * sw_n_grps;
                 eg += t->cores[c].gdma_bytes.size() * sw_n_grps;
             }
-            if (bk.count <= kNpuNum && use_cb_sw && use_cb_dn) {
+            if (bk.count <= kCbRows && use_cb_sw && use_cb_dn) {
                 eb += dn_tiles_est * 2048u;
                 eg += dn_tiles_est * 768u + 256u;
             } else {
@@ -4853,8 +4860,8 @@ void estimate_moe_ffn_prefill_bytes(const MoeFfnPrefillConfig& cfg,
 // ============================================================================
 // N-Core Bucketed Sparse MoE FFN Prefill & Continuous Batching (M >= 1):
 //   Stage 1: N-core on-NPU 16-lane Gather (norm_x[M, H] -> packed_in[M*K, H])
-//   Stage 2: Barrier-free FusedSwiGLU (cross-bucket zero-bubble for count<=16 + templates)
-//   Stage 3: Barrier-free DownProj (cross-bucket zero-bubble for count<=16 + templates)
+//   Stage 2: Barrier-free FusedSwiGLU (cross-bucket zero-bubble for count<=kCbRows + templates)
+//   Stage 3: Barrier-free DownProj (cross-bucket zero-bubble for count<=kCbRows + templates)
 //   Stage 4: N-core 16-lane/core Vectorized Double-Buffered FP32 Weighted Scatter-Reduce
 //   Supports wave-splitting, zero-copy external mapped ION buffers, and parallel flush!
 // ============================================================================
@@ -4900,7 +4907,7 @@ uint32_t emit_moe_ffn_prefill_4core(
     const size_t b_beg = std::min<size_t>(cfg.bucket_begin, route.buckets.size());
     const size_t b_end = std::min<size_t>(cfg.bucket_end, route.buckets.size());
 
-    // Split active wave buckets into small (count<=16, cross-bucket zero-bubble) vs large (cached templates)
+    // Split active wave buckets into small (count<=kCbRows, cross-bucket zero-bubble) vs large (cached templates)
     const bool sw_sliced = cfg.gate_sliced.enabled() && cfg.up_sliced.enabled();
     const bool dn_sliced = cfg.down_sliced.enabled();
     const uint32_t sw_slice_lim = sw_sliced ? gcd_u32(cfg.gate_sliced.slice_n, cfg.up_sliced.slice_n) : 0u;
@@ -4926,7 +4933,7 @@ uint32_t emit_moe_ffn_prefill_4core(
     small_bks.reserve(b_end - b_beg);
     for (size_t bi = b_beg; bi < b_end; ++bi) {
         const auto& bk = route.buckets[bi];
-        if (bk.count <= kNpuNum && can_cb_sw && can_cb_dn) {
+        if (bk.count <= kCbRows && can_cb_sw && can_cb_dn) {
             small_bks.push_back(bk);
         } else {
             large_sw_bks.push_back(bk);
@@ -4988,6 +4995,7 @@ uint32_t emit_moe_ffn_prefill_4core(
             sg.offset_input = cfg.offset_norm_x;
             sg.tag_weight = cfg.tag_weights;
             sg.offset_weight = cfg.offset_shexp_gate_inp;
+            sg.weight_bf16 = cfg.shared_gate_bf16;
             sg.tag_output = cfg.tag_act;
             sg.offset_output = cfg.offset_shexp_gate_f;
             sg.emit_end_barrier = false;
