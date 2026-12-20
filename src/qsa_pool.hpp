@@ -49,6 +49,15 @@ inline std::vector<QsaBatch> batch_qsa_groups(std::vector<QsaGroupSelection>& gr
     return batches;
 }
 
+// The same pool cell can appear more than once, including in the padded
+// tail. Require every referenced row to be independent of the pending write.
+inline bool qsa_pool_settled(const std::vector<int32_t>& cells, const std::vector<int64_t>& writes) {
+    if (writes.size() > 8u) return false;
+    return std::none_of(writes.begin(), writes.end(), [&](int64_t cell) {
+        return std::find(cells.begin(), cells.end(), cell) != cells.end();
+    });
+}
+
 struct PoolUpdate {
     size_t begin;
     size_t end;

@@ -1277,7 +1277,16 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
 
     // The pool mask is identical for every layer in an ubatch. Bind it separately
     // from the per-layer attention mask, which is rewritten after each selection.
-    const uint32_t score_width = fast_decode ? n_pool_aligned : n_pool;
+    // The dummy pool address changes on nearly every token. Refresh its
+    // mapping before launch if none of the addressed keys is being rewritten.
+    // A new completed pool must wait for the projection of this token.
+    const bool join_scores = gather && use_qsa_sparse && !env_flag("CV84X6_NO_QSA_JOIN");
+    const bool settled = join_scores && detail::qsa_pool_settled(host_pool_cells, host_new_pool_rep);
+    // Coarse buckets avoid rebuilding the full decode program every 64 pools.
+    // Only one row is scored on this path. Invisible padding is initialized
+    // to zero and has its own negative mask.
+    const uint32_t score_width = join_scores ? align_up(n_pool_aligned, 2048u) :
+                                 fast_decode ? n_pool_aligned : n_pool;
     const size_t score_bytes = static_cast<size_t>(M) * score_width * sizeof(float);
     if (use_qsa_sparse) {
         std::vector<float> mask(static_cast<size_t>(M) * score_width, -1e9f);
@@ -1294,35 +1303,40 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
             ctx.qsa_mask_ion.upload(mask.data(), score_bytes, 0);
         }
     }
-    auto score_pool = [&](const IonBuffer& keys) {
-        const uint32_t width = score_width;
-        const Cv84x6BackendContext::ScoreKey key{
-            M, width, idx_n_heads, idx_head_dim, q4_base + q4.qsa_qidx};
-        const std::vector<TensorBinding> in = {
-            {ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0},
-            {keys.device_addr(), make_tagged_addr(12u, 0), 0},
-            {ctx.qsa_mask_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0},
-            {ctx.qsa_scores_ion.device_addr(), make_tagged_addr(11u, 0), 0},
-        };
-        run_sparse_plan(ctx.qsa_score_cmd_cache, key, in, [&](MultiCoreCmdBuffer& cmd) {
-            QsaIndexerScoreConfig sc;
-            sc.M = M;
-            sc.n_pool = width;
-            sc.group_heads = !env_flag("CV84X6_NO_IDX_GROUP");
-            sc.idx_n_heads = idx_n_heads;
-            sc.idx_head_dim = idx_head_dim;
-            sc.tag_q_idx = kTagActNeuron;
-            sc.offset_q_idx = q4_base + q4.qsa_qidx;
-            sc.tag_k_pool = 12u;
-            sc.offset_k_pool = 0;
-            sc.tag_mask = kTagRopeMask;
-            sc.offset_pool_mask = 0;
-            sc.tag_scores = 11u;
-            sc.offset_scores = 0;
-            sc.emit_end_barrier = true;
-            sc.barrier_msg_id = 0x18;
-            emit_qsa_indexer_score_4core(cmd, sc);
-        });
+    constexpr uint8_t pool_tag = 18, pool_mask_tag = 19, scores_tag = 20;
+    auto emit_score = [&](MultiCoreCmdBuffer& cmd) {
+        QsaIndexerScoreConfig sc;
+        sc.M = M;
+        sc.n_pool = score_width;
+        sc.group_heads = !env_flag("CV84X6_NO_IDX_GROUP");
+        sc.idx_n_heads = idx_n_heads;
+        sc.idx_head_dim = idx_head_dim;
+        sc.tag_q_idx = kTagActNeuron;
+        sc.offset_q_idx = q4_base + q4.qsa_qidx;
+        sc.tag_k_pool = pool_tag;
+        sc.offset_k_pool = 0;
+        sc.tag_mask = pool_mask_tag;
+        sc.offset_pool_mask = 0;
+        sc.tag_scores = scores_tag;
+        sc.offset_scores = 0;
+        sc.emit_end_barrier = true;
+        sc.barrier_msg_id = 0x18;
+        emit_qsa_indexer_score_4core(cmd, sc);
+    };
+    auto bind_score = [&](std::vector<TensorBinding>& in, const IonBuffer& keys) {
+        in.push_back({keys.device_addr(), make_tagged_addr(pool_tag, 0), 0});
+        in.push_back({ctx.qsa_mask_ion.device_addr(), make_tagged_addr(pool_mask_tag, 0), 0});
+        in.push_back({ctx.qsa_scores_ion.device_addr(), make_tagged_addr(scores_tag, 0), 0});
+    };
+    auto score_pool = [&](const IonBuffer& keys, bool joined = false) {
+        if (!joined) {
+            const Cv84x6BackendContext::ScoreKey key{
+                M, score_width, idx_n_heads, idx_head_dim, q4_base + q4.qsa_qidx};
+            std::vector<TensorBinding> in = {
+                {ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0}};
+            bind_score(in, keys);
+            run_sparse_plan(ctx.qsa_score_cmd_cache, key, in, emit_score);
+        }
         std::vector<float> scores(static_cast<size_t>(M) * n_pool);
         const size_t bytes = scores.size() * sizeof(float);
         if (ctx.opt_mmap_ion && ctx.qsa_scores_ion.is_mapped()) {
@@ -1402,6 +1416,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                             (static_cast<uint64_t>(max_seq) * 0x94d049bb133111ebULL) ^
                             (static_cast<uint64_t>(gather) << 59) ^ (uint64_t(direct_archive) << 60) ^ 0x51573444ULL;
 
+        if (join_scores) plan_key ^= uint64_t(score_width) * 0xb4c2839be125e89bULL;
         const uint8_t sparse_tag = gather ? 17u : 12u;
         auto boundary = [&](size_t step) {
             return !gather || step == n_layers || (!one_launch && !g.layers[step].is_gdn);
@@ -1907,6 +1922,11 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
             // preceding boundary. Join it to the next group rather than
             // synchronizing after the router.
             std::vector<const MultiCoreCmdBuffer*> span;
+            MultiCoreCmdBuffer scoring(rt->topology());
+            if (join_scores) {
+                emit_score(scoring);
+                scoring.finalize();
+            }
             if (gather) span.push_back(&first_stage);
             for (size_t step = 1; step <= n_layers; ++step) {
                 const bool post = use_qsa_sparse && step < n_layers &&
@@ -1918,6 +1938,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                 }
                 span.push_back(&stages[step - 1]);
                 if (!boundary(step)) continue;
+                if (post && join_scores) span.push_back(&scoring);
                 built.q4_stages[step] = detail::StaticProgram::upload_groups(
                     *rt, span, ctx.opt_mmap_ion, g_thread_pool(),
                     [](size_t, const CoreCmdStream&, uint8_t*) {});
@@ -1935,12 +1956,54 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
         std::vector<float> host_router_scores(max_experts, 0.0f);
         std::vector<float> eu_rw(static_cast<size_t>(max_top_k) * 8u, 0.0f);
 
+        auto prepare_pool = [&](Cv84x6BackendContext::QsaIdxMirror& st) {
+            const uint32_t n_pool_b = score_width;
+            const size_t row_bytes = static_cast<size_t>(idx_head_dim) * sizeof(uint16_t);
+            const size_t total_cells = static_cast<size_t>(max_seq) * n_kv_streams;
+
+            if (!st.kpool_packed_ion.valid() || st.kpool_packed_cap < n_pool_b) {
+                const uint32_t alloc_cap = align_up(std::max<uint32_t>(n_pool_b, n_pool_b * 2u), 256u);
+                st.kpool_packed_ion = rt->alloc_ion(static_cast<size_t>(alloc_cap) * row_bytes);
+                st.last_pool_cells.clear();
+                if (ctx.opt_mmap_ion) st.kpool_packed_ion.map();
+                st.kpool_packed_cap = alloc_cap;
+            }
+            // The padded suffix of pool_cells can change every token. Preserve the
+            // stable prefix and write the exact changed span (including padding).
+            const auto dirty = detail::qsa_pool_update(st.last_pool_cells, host_pool_cells,
+                                                       host_new_pool_rep, n_pool_b);
+            if (dirty.begin < dirty.end) {
+                const size_t offset = dirty.begin * row_bytes;
+                const size_t bytes = (dirty.end - dirty.begin) * row_bytes;
+                auto& packed = st.kpool_packed_ion;
+                const bool mapped = ctx.opt_mmap_ion && packed.is_mapped();
+                std::vector<uint16_t> tmp;
+                if (!mapped) tmp.resize(bytes / sizeof(uint16_t));
+                auto* dst = mapped ? static_cast<uint16_t*>(packed.map()) + dirty.begin * idx_head_dim
+                                   : tmp.data();
+                st.last_pool_cells.clear(); // Any failure forces a complete refresh.
+                for (size_t p = dirty.begin; p < dirty.end; ++p, dst += idx_head_dim) {
+                    const int32_t c = p < n_pool ? host_pool_cells[p] : -1;
+                    if (c >= 0 && static_cast<size_t>(c) < total_cells) {
+                        std::memcpy(dst, st.pooled_k_bf16.data() + static_cast<size_t>(c) * idx_head_dim,
+                                    row_bytes);
+                    } else {
+                        std::memset(dst, 0, row_bytes);
+                    }
+                }
+                if (mapped) packed.flush(offset, bytes);
+                else packed.upload(tmp.data(), bytes, offset);
+                st.last_pool_cells = host_pool_cells;
+            }
+        };
+        std::vector<uint16_t> raw_key(idx_head_dim);
         bool pending_sparse = false;
         for (size_t step = 0; step <= n_layers; ++step) {
             const bool has_next = step < n_layers;
             const bool next_is_gdn = has_next && g.layers[step].is_gdn;
             const bool next_has_ple = has_next && g.layers[step].ple.active;
 
+            bool joined = false;
             if (gather) {
                 if (one_launch ? step == 0 : boundary(step)) {
                     const size_t end = one_launch ? n_layers : step;
@@ -1950,6 +2013,19 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                         req.inputs.push_back({ple_conv_run_base, make_tagged_addr(16u, 0), 0});
                     if (pending_sparse)
                         req.inputs.push_back({ctx.qsa_sparse_kv_ion.device_addr(), make_tagged_addr(sparse_tag, 0), 0});
+                    if (join_scores && has_next && g.layers[step].qsa.active) {
+                        auto& st = ctx.qsa_idx_mirrors[g.layers[step].qsa.idx_cache];
+                        const auto count = size_t(max_seq) * n_kv_streams * idx_head_dim;
+                        if (settled && st.pooled_k_bf16.size() == count && st.raw_k_bf16.size() == count) {
+                            prepare_pool(st);
+                            bind_score(req.inputs, st.kpool_packed_ion);
+                            joined = true;
+                        } else {
+                            // Run the exact same prefix, stopping at the projection
+                            // barrier. No scoring while a required key is stale.
+                            for (uint32_t c = 0; c < nc; ++c) req.cmd_groups[c].pop_back();
+                        }
+                    }
                     rt->launch_sync(req);
                     ctx.stats.multi_fullnet_launches++;
                     pending_sparse = false;
@@ -2040,7 +2116,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
 
             if (has_next && !next_is_gdn && g.layers[step].qsa.active) {
                 const auto& ql = g.layers[step];
-                uint16_t k_raw_h[256];
+                uint16_t* k_raw_h = raw_key.data();
                 const size_t kb = static_cast<size_t>(idx_head_dim) * sizeof(uint16_t);
                 if (ctx.opt_mmap_ion && ctx.neuron_ion.is_mapped()) {
                     ctx.neuron_ion.invalidate(static_cast<size_t>(raw_offset(step)), kb);
@@ -2058,46 +2134,8 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                 // Score the current pool and stage the selected rows for the cached post-attention program.
                 if (use_qsa_sparse) {
                     auto& st = ctx.qsa_idx_mirrors[ql.qsa.idx_cache];
-                    const uint32_t n_pool_b = align_up(std::max<uint32_t>(n_pool, 64u), 64u);
-                    const size_t row_bytes = static_cast<size_t>(idx_head_dim) * sizeof(uint16_t);
-                    const size_t total_cells = static_cast<size_t>(max_seq) * n_kv_streams;
-
-                    if (!st.kpool_packed_ion.valid() || st.kpool_packed_cap < n_pool_b) {
-                        const uint32_t alloc_cap = align_up(std::max<uint32_t>(n_pool_b, n_pool_b * 2u), 256u);
-                        st.kpool_packed_ion = rt->alloc_ion(static_cast<size_t>(alloc_cap) * row_bytes);
-                        st.last_pool_cells.clear();
-                        if (ctx.opt_mmap_ion) st.kpool_packed_ion.map();
-                        st.kpool_packed_cap = alloc_cap;
-                    }
-                    // The padded suffix of pool_cells can change every token. Preserve the
-                    // stable prefix and write the exact changed span (including padding).
-                    const auto dirty = detail::qsa_pool_update(st.last_pool_cells, host_pool_cells,
-                                                               host_new_pool_rep, n_pool_b);
-                    if (dirty.begin < dirty.end) {
-                        const size_t offset = dirty.begin * row_bytes;
-                        const size_t bytes = (dirty.end - dirty.begin) * row_bytes;
-                        auto& packed = st.kpool_packed_ion;
-                        const bool mapped = ctx.opt_mmap_ion && packed.is_mapped();
-                        std::vector<uint16_t> tmp;
-                        if (!mapped) tmp.resize(bytes / sizeof(uint16_t));
-                        auto* dst = mapped ? static_cast<uint16_t*>(packed.map()) + dirty.begin * idx_head_dim
-                                           : tmp.data();
-                        st.last_pool_cells.clear(); // Any failure forces a complete refresh.
-                        for (size_t p = dirty.begin; p < dirty.end; ++p, dst += idx_head_dim) {
-                            const int32_t c = p < n_pool ? host_pool_cells[p] : -1;
-                            if (c >= 0 && static_cast<size_t>(c) < total_cells) {
-                                std::memcpy(dst, st.pooled_k_bf16.data() + static_cast<size_t>(c) * idx_head_dim,
-                                            row_bytes);
-                            } else {
-                                std::memset(dst, 0, row_bytes);
-                            }
-                        }
-                        if (mapped) packed.flush(offset, bytes);
-                        else packed.upload(tmp.data(), bytes, offset);
-                        st.last_pool_cells = host_pool_cells;
-                    }
-
-                    auto scores_h = score_pool(st.kpool_packed_ion);
+                    if (!joined) prepare_pool(st);
+                    auto scores_h = score_pool(st.kpool_packed_ion, joined);
                     auto groups = qsa_select_top_k_groups(
                         scores_h.data(), host_pool_idxs.data(), host_tail_idxs.data(),
                         1u, n_pool, qsa_kpool, qsa_top_k, max_seq, /*n_group=*/1u);

@@ -300,6 +300,15 @@ TEST_CASE(folded_hc_and_index_scores_need_fewer_descriptors) {
     }
 }
 
+TEST_CASE(score_can_join_an_independent_projection_only) {
+    std::vector<int32_t> ids{4, 8, 12, 10, 10};
+    ASSERT_TRUE(detail::qsa_pool_settled(ids, {}));
+    ASSERT_TRUE(detail::qsa_pool_settled(ids, {0, 6, 17}));
+    ASSERT_TRUE(!detail::qsa_pool_settled(ids, {11, 12}));
+    ASSERT_TRUE(!detail::qsa_pool_settled(ids, {10}));
+    ASSERT_TRUE(!detail::qsa_pool_settled(ids, std::vector<int64_t>(9, 0)));
+}
+
 TEST_CASE(qsa_compact_membership_matches_sort) {
     std::mt19937 rand(3645);
     constexpr uint32_t m = 17, pools = 39, k = 4, cap = 173;
