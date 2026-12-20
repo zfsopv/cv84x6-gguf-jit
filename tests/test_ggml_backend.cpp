@@ -32,6 +32,7 @@ TEST_CASE(match_llama3_qwen25_qwen3_graphs) {
         int head_dim;
         int rotary_dim;
         bool native_bf16 = false;
+        bool native_half = false;
     };
     const Case cases[] = {
         {"Llama-3.2-3B", GGML_ROPE_TYPE_NORMAL, true,  false, false, false, 24, 8, 128, 128},
@@ -39,6 +40,7 @@ TEST_CASE(match_llama3_qwen25_qwen3_graphs) {
         {"Qwen3-0.6B",   GGML_ROPE_TYPE_NEOX,   false, false, true,  false, 16, 8, 128, 128},
         {"Qwen3.5-FA",   GGML_ROPE_TYPE_IMROPE, false, false, true,  true,  16, 4, 256, 64},
         {"BF16-encoder", GGML_ROPE_TYPE_NEOX,   false, false, true,  false, 16, 8, 128, 128, true},
+        {"FP16-encoder", GGML_ROPE_TYPE_NEOX,   false, false, true,  false, 16, 8, 128, 128, false, true},
     };
 
     for (const auto& tc : cases) {
@@ -77,7 +79,8 @@ TEST_CASE(match_llama3_qwen25_qwen3_graphs) {
             ggml_tensor* an_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hidden);
             ggml_tensor* cur = ggml_mul(ctx, ggml_rms_norm(ctx, inpL, 1e-6f), an_w);
 
-            const auto weight = tc.native_bf16 ? GGML_TYPE_BF16 : GGML_TYPE_Q4_K;
+            const auto weight = tc.native_half ? GGML_TYPE_F16 :
+                                (tc.native_bf16 ? GGML_TYPE_BF16 : GGML_TYPE_Q4_K);
             ggml_tensor* wq = ggml_new_tensor_2d(ctx, weight, hidden, q_proj_dim);
             ggml_tensor* wk = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, hidden, kv_dim);
             ggml_tensor* wv = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, hidden, kv_dim);
@@ -198,7 +201,7 @@ TEST_CASE(match_llama3_qwen25_qwen3_graphs) {
         ggml_build_forward_expand(gf, logits);
 
         MatchedLlmGraph matched;
-        if (tc.native_bf16) {
+        if (tc.native_bf16 || tc.native_half) {
             // A language model with the same mixed projections is outside
             // the native embedding path, even with a quantized head.
             ASSERT_TRUE(!match_transformer_llm_graph(gf, matched));

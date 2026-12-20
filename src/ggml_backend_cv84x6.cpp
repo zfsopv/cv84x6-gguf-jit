@@ -4,6 +4,7 @@
 #include "qsa_pool.hpp"
 #include "static_program.hpp"
 #include "layer_bindings.hpp"
+#include "half_pair.hpp"
 #include "moe_program.hpp"
 #include "expert_gather.hpp"
 #include "recurrent_move.hpp"
@@ -660,6 +661,17 @@ struct GdnRecTensorLayout {
     uint32_t n_rows = 0;
 };
 
+#ifdef CV84X6_ENABLE_BMLIB
+struct HalfProjection {
+    uint64_t source, dest;
+    uint32_t rows, width;
+    bool operator==(const HalfProjection& b) const {
+        return source == b.source && dest == b.dest && rows == b.rows && width == b.width;
+    }
+    uint64_t end() const { return dest + uint64_t(rows) * width * 4; }
+};
+#endif
+
 struct Cv84x6BufferContext {
     Cv84x6DeviceContext* dev_ctx = nullptr;
     size_t size = 0;
@@ -711,6 +723,38 @@ struct Cv84x6BufferContext {
     std::unordered_map<uint64_t, std::vector<float>> vit_pos_embd_host;
     // Cached BF16-converted weights (e.g. F16 MTP eh_proj/lm_head) on ION
     std::unordered_map<uint64_t, IonBuffer> bf16_converted_weights;
+    // Only the dense embedding path needs two BF16 terms for each
+    // binary16 projection. The GGML source buffer remains unmodified.
+    std::vector<HalfProjection> half_layout;
+    std::shared_ptr<IonBuffer> half_terms;
+    std::shared_ptr<IonBuffer> expand_half(BareRuntime& rt, const std::vector<HalfProjection>& parts) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (half_terms && half_layout == parts) return half_terms;
+        half_terms.reset();
+        auto packed = std::make_shared<IonBuffer>(rt.alloc_ion(parts.back().end()));
+        const auto* src = static_cast<const uint16_t*>(ion.map());
+        auto* dst = static_cast<uint16_t*>(packed->map());
+        if (!src || !dst) throw std::runtime_error("cannot map FP16 projection buffers");
+        for (const auto& p : parts) {
+            const uint64_t bytes = uint64_t(p.rows) * p.width * 2;
+            if (p.source > size || bytes > size - p.source)
+                throw std::out_of_range("invalid FP16 source range");
+            ion.invalidate(p.source, bytes);
+        }
+        g_thread_pool().parallel_for(parts.size(), 1, [&](size_t begin, size_t end) {
+            for (size_t i = begin; i < end; ++i) {
+                const auto& p = parts[i];
+                for (uint32_t row = 0; row < p.rows; ++row) {
+                    const size_t off = size_t(row) * p.width;
+                    detail::split_half_row(src + p.source / 2 + off, dst + p.dest / 2 + off * 2, p.width);
+                }
+                packed->flush(p.dest, p.end() - p.dest);
+            }
+        });
+        half_layout = parts;
+        half_terms = packed;
+        return packed;
+    }
     // Cached host I32 d2t draft-to-target vocab mapping
     std::unordered_map<uint64_t, std::vector<int32_t>> d2t_host_cache;
     // Shadow 4-row [4, conv_dim] F32 conv state buffer (llama.cpp allocates 3 rows)
@@ -731,6 +775,7 @@ struct Cv84x6BufferContext {
         vit_patch_weights.clear();
         vit_pos_embd_host.clear();
         bf16_converted_weights.clear();
+        half_terms.reset();
         d2t_host_cache.clear();
         moe_aux_packs.clear();
         ple_conv_shadow.release();
@@ -925,6 +970,12 @@ void cv84x6_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tens
     auto* ctx = static_cast<Cv84x6BufferContext*>(buffer->context);
     uint64_t off = ctx->offset_of(tensor) + offset;
     if (size == 0) return;
+#ifdef CV84X6_ENABLE_BMLIB
+    if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        std::lock_guard<std::mutex> lk(ctx->mu);
+        ctx->half_terms.reset();
+    }
+#endif
     std::vector<uint8_t> zeros(std::min<size_t>(size, 4ULL * 1024ULL * 1024ULL), value);
     size_t rem = size;
     uint64_t cur = off;
@@ -1313,6 +1364,12 @@ void cv84x6_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tensor,
 
     const uint64_t base_off = ctx->offset_of(tensor);
 
+#ifdef CV84X6_ENABLE_BMLIB
+    if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && tensor->type == GGML_TYPE_F16) {
+        std::lock_guard<std::mutex> lk(ctx->mu);
+        ctx->half_terms.reset();
+    }
+#endif
     // Zero-requantization parallel repack for 2D & 3D quantized weights!
     if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && is_repackable_weight(tensor)) {
         const size_t full_bytes = ggml_nbytes(tensor);
@@ -1715,6 +1772,10 @@ bool cv84x6_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor* s
     const uint64_t doff = dctx->offset_of(dst);
 #ifdef CV84X6_ENABLE_BMLIB
     if (!sctx->ion.valid() || !dctx->ion.valid()) return false;
+    if (dst->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        std::lock_guard<std::mutex> lk(dctx->mu);
+        dctx->half_terms.reset();
+    }
     dctx->ion.copy_from(sctx->ion, static_cast<size_t>(doff), static_cast<size_t>(soff), nbytes);
     if (sctx->gdn_conv4_shadow.valid() && dctx->gdn_conv4_shadow.valid()) {
         GdnConvTensorLayout sgcl{}, dgcl{};
@@ -1792,6 +1853,7 @@ void cv84x6_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
         std::lock_guard<std::mutex> lk(ctx->mu);
         ctx->host_shadows.clear();
         ctx->pending_logits.clear();
+        ctx->half_terms.reset();
         if (ctx->gdn_conv4_shadow.valid()) {
             ctx->gdn_conv4_shadow.zero();
         }
@@ -2073,11 +2135,19 @@ struct CachedLlmPlan {
     detail::StaticProgram cmd;
     std::vector<ProgramPtr> runs;
     std::vector<detail::LayerBindings::Bases> layer_bases;
+    std::vector<HalfProjection> half_projections;
 
     // Keep one launch for decode and verification.
     // Submit prefill spans to the same ordered queue, bounding outstanding
     // requests. On submission failure drain earlier work before returning.
-    size_t launch_prefill(BareRuntime& rt, MultiFullnetRequest& req) const {
+    size_t launch_prefill(BareRuntime& rt, MultiFullnetRequest& req, Cv84x6BufferContext& weights) const {
+        std::shared_ptr<IonBuffer> packed;
+        if (!half_projections.empty()) {
+            // The embedding graph has no logits output. Reuse its reserved
+            // tag; even eight KV streams leave this address available.
+            packed = weights.expand_half(rt, half_projections);
+            req.inputs.push_back({packed->device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
+        }
         if (runs.empty()) {
             cmd.fill_request(req);
             rt.launch_sync(req);
@@ -3727,6 +3797,7 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
     const uint32_t max_seq = pcfg.max_seq;
     const bool fuse_head = pcfg.fuse_head;
 
+    CachedLlmPlan plan;
     // Inspect dimensions across layers
     uint32_t max_ffn = 0, n_heads = 0, n_kv_heads = 0, head_dim = 0;
     uint32_t gdn_nk = 0, gdn_nv = 0, gdn_hd = 0;
@@ -3749,7 +3820,7 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
     // projections need separate output tensors for the pointwise stage.
     const bool fused_swiglu = ctx.opt_fused_swiglu &&
             std::all_of(g.layers.begin(), g.layers.end(), [](const auto& l) {
-                return l.w_gate->type != GGML_TYPE_BF16 && l.w_up->type != GGML_TYPE_BF16;
+                return ggml_is_quantized(l.w_gate->type) && ggml_is_quantized(l.w_up->type);
             });
     const bool alloc_gate_up = !fused_swiglu;
     NeuronLayout nlayout = plan_neuron_layout(M, g.hidden_size, max_ffn,
@@ -3825,10 +3896,18 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
 
         Cv84x6BufferContext* tmp_b = nullptr;
         RepackedTensorInfo mi;
-        auto bind_q = [&](const ggml_tensor* t, uint64_t& ow, uint64_t& oq, uint32_t& bits, uint16_t& sym_zp) {
-            if (t && t->type == GGML_TYPE_BF16 && g.has_output_norm && !g.has_lm_head &&
-                    t->buffer == g.layers.front().attn_norm_w->buffer) {
+        auto bind_q = [&](const ggml_tensor* t, uint64_t& ow, uint64_t& oq, uint32_t& bits,
+                          uint16_t& sym_zp, LayerPatchSlot slot) {
+            if (t && (t->type == GGML_TYPE_BF16 || t->type == GGML_TYPE_F16) &&
+                    g.has_output_norm && !g.has_lm_head && t->buffer == g.layers.front().attn_norm_w->buffer) {
                 ow = wbuf0->offset_of(t);
+                if (t->type == GGML_TYPE_F16) {
+                    auto& parts = plan.half_projections;
+                    const uint64_t dest = parts.empty() ? 0 : parts.back().end();
+                    parts.push_back({ow, dest, uint32_t(t->ne[1]), uint32_t(t->ne[0])});
+                    ow = dest;
+                    qs.half_pair_slots |= uint64_t(1) << slot;
+                }
                 oq = 0;
                 bits = 16u;
                 sym_zp = 0;
@@ -3844,9 +3923,9 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
             qs.group_size = mi.group_size;
         };
 
-        bind_q(l.w_gate, woff.gate_w, woff.gate_q, qs.gate_bits, qs.gate_sym_zp);
-        bind_q(l.w_up, woff.up_w, woff.up_q, qs.up_bits, qs.up_sym_zp);
-        bind_q(l.w_down, woff.down_w, woff.down_q, qs.down_bits, qs.down_sym_zp);
+        bind_q(l.w_gate, woff.gate_w, woff.gate_q, qs.gate_bits, qs.gate_sym_zp, kSlotGateProj);
+        bind_q(l.w_up, woff.up_w, woff.up_q, qs.up_bits, qs.up_sym_zp, kSlotUpProj);
+        bind_q(l.w_down, woff.down_w, woff.down_q, qs.down_bits, qs.down_sym_zp, kSlotDownProj);
 
         TransformerLayerConfig tcfg;
         tcfg.M = M;
@@ -3902,11 +3981,11 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
         tcfg.rope_mask = rlayout;
 
         if (l.is_gdn) {
-            bind_q(l.gdn_wqkv, woff.qkv_w, woff.qkv_q, qs.qkv_bits, qs.qkv_sym_zp);
-            bind_q(l.gdn_wz, woff.z_w, woff.z_q, qs.z_bits, qs.z_sym_zp);
-            bind_q(l.gdn_walpha, woff.alpha_w, woff.alpha_q, qs.alpha_bits, qs.alpha_sym_zp);
-            bind_q(l.gdn_wbeta, woff.beta_w, woff.beta_q, qs.beta_bits, qs.beta_sym_zp);
-            bind_q(l.gdn_wout, woff.ssm_out_w, woff.ssm_out_q, qs.ssm_out_bits, qs.ssm_out_sym_zp);
+            bind_q(l.gdn_wqkv, woff.qkv_w, woff.qkv_q, qs.qkv_bits, qs.qkv_sym_zp, kSlotGdnQkvProj);
+            bind_q(l.gdn_wz, woff.z_w, woff.z_q, qs.z_bits, qs.z_sym_zp, kSlotGdnZProj);
+            bind_q(l.gdn_walpha, woff.alpha_w, woff.alpha_q, qs.alpha_bits, qs.alpha_sym_zp, kSlotGdnAlphaProj);
+            bind_q(l.gdn_wbeta, woff.beta_w, woff.beta_q, qs.beta_bits, qs.beta_sym_zp, kSlotGdnBetaProj);
+            bind_q(l.gdn_wout, woff.ssm_out_w, woff.ssm_out_q, qs.ssm_out_bits, qs.ssm_out_sym_zp, kSlotGdnOutProj);
             woff.neg_a = wbuf0->offset_of(l.gdn_ssm_a);
             woff.dt_bias = wbuf0->offset_of(l.gdn_dt_bias);
             woff.ssm_norm_w = wbuf0->offset_of(l.gdn_ssm_norm);
@@ -3933,10 +4012,10 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
             out_need_gdn_conv_w_ext_tag = true;
             ++gdn_idx;
         } else {
-            bind_q(l.wq, woff.q_w, woff.q_q, qs.q_bits, qs.q_sym_zp);
-            bind_q(l.wk, woff.k_w, woff.k_q, qs.k_bits, qs.k_sym_zp);
-            bind_q(l.wv, woff.v_w, woff.v_q, qs.v_bits, qs.v_sym_zp);
-            bind_q(l.wo, woff.o_w, woff.o_q, qs.o_bits, qs.o_sym_zp);
+            bind_q(l.wq, woff.q_w, woff.q_q, qs.q_bits, qs.q_sym_zp, kSlotQProj);
+            bind_q(l.wk, woff.k_w, woff.k_q, qs.k_bits, qs.k_sym_zp, kSlotKProj);
+            bind_q(l.wv, woff.v_w, woff.v_q, qs.v_bits, qs.v_sym_zp, kSlotVProj);
+            bind_q(l.wo, woff.o_w, woff.o_q, qs.o_bits, qs.o_sym_zp, kSlotOProj);
             if (l.q_norm_w) woff.q_norm_w = wbuf0->offset_of(l.q_norm_w);
             if (l.k_norm_w) woff.k_norm_w = wbuf0->offset_of(l.k_norm_w);
             if (l.wq_b) woff.q_b = wbuf0->offset_of(l.wq_b);
@@ -3960,6 +4039,8 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
             bindings[i] = detail::LayerBindings::attention(woff, kv_k_off, kv_v_off);
         }
 
+        if (qs.half_pair_slots)
+            bindings[i].use_weight_tag(qs.half_pair_slots, kTagLogitsOut);
         cmd_ptrs.push_back(get_template(tcfg));
     }
 
@@ -4007,7 +4088,6 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
         cmd_ptrs.push_back(&head_cmd);
     }
 
-    CachedLlmPlan plan;
     auto upload = [&](const auto& groups, size_t offset) {
         return detail::StaticProgram::upload_groups(
             rt, groups, ctx.opt_mmap_ion, g_thread_pool(),
@@ -9836,7 +9916,7 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
                 }
             }
             auto tp_pnpu = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            ctx.stats.multi_fullnet_launches += plan->launch_prefill(*rt, req);
+            ctx.stats.multi_fullnet_launches += plan->launch_prefill(*rt, req, *wbuf0);
             if (prof) ctx.prof.pp_npu_us += us_since(tp_pnpu);
 
             auto tp_ppost = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -9944,7 +10024,7 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
                 req.inputs.push_back({gdn_spgb_run_base, make_tagged_addr(kTagGdnSpgb, 0), 0});
             }
             auto tp_pnpu = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            ctx.stats.multi_fullnet_launches += plan->launch_prefill(*rt, req);
+            ctx.stats.multi_fullnet_launches += plan->launch_prefill(*rt, req, *wbuf0);
             if (prof) ctx.prof.pp_npu_us += us_since(tp_pnpu);
 
             auto tp_ppost = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -10130,7 +10210,7 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
             }
         }
         auto tp_pnpu = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        ctx.stats.multi_fullnet_launches += plan->launch_prefill(*rt, req);
+        ctx.stats.multi_fullnet_launches += plan->launch_prefill(*rt, req, *wbuf0);
         if (prof) ctx.prof.pp_npu_us += us_since(tp_pnpu);
 
         auto tp_ppost = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};

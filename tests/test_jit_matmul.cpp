@@ -1,3 +1,4 @@
+#include "../src/half_pair.hpp"
 #include "cv84x6/jit_matmul.hpp"
 #include "cv84x6/gguf.hpp"
 #include "cv84x6/runtime.hpp"
@@ -142,6 +143,34 @@ void verify_config(const Dq2MatMulConfig& cfg) {
 }
 
 } // namespace
+
+
+TEST_CASE(binary16_embedding_weights_reconstruct_exactly_including_subnormals) {
+    uint16_t dst[2];
+    for (uint32_t i = 0; i <= UINT16_MAX; ++i) {
+        const uint16_t src = static_cast<uint16_t>(i);
+        if ((i & 0x7c00u) == 0x7c00u) {
+            bool rejected = false;
+            try { detail::split_half_row(&src, dst, 1); }
+            catch (const std::domain_error&) { rejected = true; }
+            ASSERT_TRUE(rejected);
+        } else {
+            detail::split_half_row(&src, dst, 1);
+            ASSERT_EQ(bf16_to_f32(dst[0]) + bf16_to_f32(dst[1]), f16_to_f32(src));
+        }
+    }
+    for (auto m : {1u, 9u, 19u, 227u, 512u}) {
+        for (auto k : {1024u, 2048u, 3072u, 4096u}) {
+            Bf16MatMulConfig cfg;
+            cfg.M = m;
+            cfg.N = 1024;
+            cfg.K = 2 * k;
+            cfg.repeat_input = true;
+            MultiCoreCmdBuffer cmd(4);
+            ASSERT_TRUE(emit_bf16_matmul_4core(cmd, cfg) <= kLaneSize);
+        }
+    }
+}
 
 TEST_CASE(test_qwen3_06b_and_large_shapes_w4_g32) {
     struct Shape { uint32_t K, N; };

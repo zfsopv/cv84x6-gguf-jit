@@ -110,6 +110,10 @@ static auto layer_projection(MultiCoreCmdBuffer& cmd, const TransformerLayerConf
         if (bits == 16u) {
             Bf16MatMulConfig mm;
             setup(mm);
+            if ((cfg.quant.half_pair_slots >> slot_id) & 1u) {
+                mm.K = 2 * K;
+                mm.repeat_input = true;
+            }
             emit_bf16_matmul_4core(cmd, mm);
         } else {
             Dq2MatMulConfig mm;

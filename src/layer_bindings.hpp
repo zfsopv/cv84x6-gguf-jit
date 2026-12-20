@@ -22,6 +22,15 @@ struct LayerBindings {
 
     bool operator==(const LayerBindings& other) const { return entries == other.entries; }
 
+    void use_weight_tag(uint64_t mask, uint8_t tag) {
+        for (uint32_t i = 0; i <= kSlotGdnSpgb; ++i) {
+            if (!(mask & (uint64_t(1) << i))) continue;
+            auto& entry = entries[index(PatchRole::Weight, i)];
+            if (entry.role != PatchRole::Weight) throw std::logic_error("invalid projection slot");
+            entry.tag = tag;
+        }
+    }
+
     // Used only by the contiguous single-stream plan. Its K/V tags are
     // distinct, unlike the multiplexed stream tags in continuous batching.
     using Usage = std::array<uint16_t, kSlotGdnSpgb + 1>;

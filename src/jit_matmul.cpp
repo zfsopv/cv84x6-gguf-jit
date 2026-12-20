@@ -2068,6 +2068,8 @@ uint32_t emit_bf16_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
     const bool has_post = cfg.has_bias || cfg.post_act != MatMulPostAct::None || cfg.fuse_residual;
     const bool decode_path = (cfg.M == 1u) || (cfg.M <= kNpuNum && !has_post);
     const uint32_t rows = cfg.rows_per_item ? cfg.rows_per_item : cfg.M;
+    if (cfg.repeat_input && (cfg.K % 32 || cfg.K > UINT16_MAX))
+        throw std::invalid_argument("Bf16MatMulConfig: invalid repeated input width");
     if (cfg.M % rows || (rows < cfg.M && (rows == 1 || (!has_post && rows <= kNpuNum)))) {
         throw std::invalid_argument("Bf16MatMulConfig: invalid packed prefill shape");
     }
@@ -2331,6 +2333,30 @@ uint32_t emit_bf16_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
         }
     }
 
+    auto load_input = [&](CoreCmdStream& st, uint32_t tm, uint32_t tk, uint32_t row, uint32_t k_off) {
+        const uint32_t width = cfg.repeat_input ? cfg.K / 2 : cfg.K;
+        if (cfg.repeat_input && tk == cfg.K) {
+            auto d = make_s2l_x(tm, tk, width, cfg.tag_input, cfg.offset_input, row, 0, lmem.x_addr);
+            d.src_hsize = d.dst_hsize = 2;
+            d.src_wsize = d.dst_wsize = static_cast<uint16_t>(width);
+            d.src_hstride = 0;
+            d.dst_hstride = width;
+            st.emit_dma_tensor(d, PatchRole::Input, PatchRole::None, cfg.patch_slot_id);
+            return;
+        }
+        // K-outer tiles can straddle the two copies. Split the read,
+        // never the dot product (changing K changes accumulation order).
+        for (uint32_t i = 0; i < tk;) {
+            const uint32_t start = (k_off + i) % width;
+            const uint32_t span = std::min(tk - i, width - start);
+            auto d = make_s2l_x(tm, span, width, cfg.tag_input, cfg.offset_input, row, start, lmem.x_addr + i * 2);
+            d.dst_cstride = bf16_eu_stride(tk);
+            d.dst_nstride = div_up(tm, kNpuNum) * d.dst_cstride;
+            st.emit_dma_tensor(d, PatchRole::Input, PatchRole::None, cfg.patch_slot_id);
+            i += span;
+        }
+    };
+
     auto emit_post_ops = [&](CoreCmdStream& st, uint32_t tm, uint32_t tn,
                              uint32_t m_off, uint32_t n_abs,
                              uint32_t y_src_addr, bool src_is_f32, uint32_t y_bf_dst_addr) {
@@ -2408,9 +2434,7 @@ uint32_t emit_bf16_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
         if (!chosen_k_outer) {
             for (uint32_t m_off = 0; m_off < cfg.M; m_off += chosen_tm) {
                 const uint32_t tm = std::min(chosen_tm, cfg.M - m_off);
-                st.emit_dma_tensor(
-                    make_s2l_x(tm, cfg.K, cfg.K, cfg.tag_input, cfg.offset_input, m_off, 0, lmem.x_addr),
-                    PatchRole::Input, PatchRole::None, cfg.patch_slot_id);
+                load_input(st, tm, cfg.K, m_off, 0);
 
                 auto load_w = [&](uint32_t t_idx) {
                     uint32_t local_n = t_idx * chosen_tn;
@@ -2482,9 +2506,7 @@ uint32_t emit_bf16_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                     const bool accum = (k_idx > 0);
                     const bool is_last_k = (k_idx + 1 == num_k_tiles);
 
-                    st.emit_dma_tensor(
-                        make_s2l_x(tm, tk, cfg.K, cfg.tag_input, cfg.offset_input, m_off, k_off, lmem.x_addr),
-                        PatchRole::Input, PatchRole::None, cfg.patch_slot_id);
+                    load_input(st, tm, tk, m_off, k_off);
 
                     auto load_w = [&](uint32_t t_idx) {
                         uint32_t local_n = t_idx * chosen_tn;

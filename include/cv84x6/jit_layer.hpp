@@ -95,9 +95,12 @@ struct LayerQuantSpec {
     uint16_t alpha_sym_zp = 0;
     uint16_t beta_sym_zp = 0;
     uint16_t ssm_out_sym_zp = 0;
+    // Native embedding projections with two BF16 terms per FP16 weight.
+    uint64_t half_pair_slots = 0;
 
     bool operator==(const LayerQuantSpec& o) const {
-        return is_gdn == o.is_gdn && q_bits == o.q_bits && k_bits == o.k_bits &&
+        return half_pair_slots == o.half_pair_slots &&
+               is_gdn == o.is_gdn && q_bits == o.q_bits && k_bits == o.k_bits &&
                v_bits == o.v_bits && o_bits == o.o_bits && gate_bits == o.gate_bits &&
                up_bits == o.up_bits && down_bits == o.down_bits &&
                qkv_bits == o.qkv_bits && z_bits == o.z_bits &&

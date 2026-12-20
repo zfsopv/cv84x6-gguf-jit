@@ -193,6 +193,9 @@ struct Bf16MatMulConfig {
 
     // Row-concatenated inputs retain the reduction order of a single item.
     uint32_t rows_per_item = 0;
+    // [X,X] @ [high,low]^T with K = 2 * input_width. The input row
+    // is replicated by the DMA descriptor without allocating a copy.
+    bool repeat_input = false;
 };
 
 // Compute optimal 1/2/4-core LMEM double-buffered tiling for any (M, K, N)
