@@ -900,8 +900,10 @@ Dq2MatMulTilingInfo plan_dq2_matmul_tiling(const Dq2MatMulConfig& cfg,
         // resident-Y search, possibly introducing a different K partition.
         // Short row panels have more room to amortize DMA setup. Keep at
         // least two stripes per full core for the load/compute pipeline.
-        if (!cfg.force_tn && !cfg.force_tk && !cfg.force_tm && cfg.M > kNpuNum &&
-            best_std.tk == cfg.K && max_core_n >= 1024u && cfg.K <= 4096u) {
+        // On narrower topologies or short tails the extra stripe latency
+        // offsets the savings in descriptors. Keep their original schedule.
+        if (num_cores == 4u && !cfg.force_tn && !cfg.force_tk && !cfg.force_tm &&
+            cfg.M > kNpuNum && best_std.tk == cfg.K && max_core_n >= 1536u && cfg.K <= 4096u) {
             const uint32_t budget = cfg.M <= 96u
                                         ? (is_split_plane_bits(cfg.weight_bits) ? 768u : 1024u)
                                         : 384u;

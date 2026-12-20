@@ -509,13 +509,43 @@ TEST_CASE(test_wide_prefill_stripes_preserve_k_partition) {
                 ASSERT_EQ(plan.tm, cfg.M);
                 ASSERT_EQ(plan.tk, cfg.K);
                 ASSERT_TRUE(plan.tn >= 128u && plan.tn <= 768u);
-                if (k <= 1024u) ASSERT_EQ(plan.tn, 768u);
+                if (k <= 1024u) {
+                    ASSERT_EQ(plan.tn, nc == 4 ? 768u : (k == 512 ? 256u : 160u));
+                }
                 ASSERT_TRUE(plan.peak_lmem_bytes_per_lane <= kLaneSize);
                 cfg.force_tn = 128;
                 auto forced = plan_dq2_matmul_tiling(cfg, nc);
                 ASSERT_EQ(forced.tn, 128u);
                 ASSERT_EQ(plan.tm, forced.tm);
                 ASSERT_EQ(plan.tk, forced.tk);
+            }
+        }
+    }
+}
+
+TEST_CASE(test_bf16_epilogue_odd_rows_and_batched_images) {
+    for (uint32_t nc : {1u, 2u, 4u}) {
+        for (uint32_t m : {1u, 97u, 577u, 784u}) {
+            for (auto act : {MatMulPostAct::None, MatMulPostAct::GeluErf, MatMulPostAct::GeluTanh}) {
+                Bf16MatMulConfig cfg;
+                cfg.M = m;
+                cfg.rows_per_item = m == 784u ? 196u : 0u;
+                cfg.K = 1024;
+                cfg.N = 1152;
+                cfg.has_bias = true;
+                cfg.fuse_residual = true;
+                cfg.post_act = act;
+                cfg.offset_bias = uint64_t(cfg.N) * cfg.K * 2;
+                cfg.offset_residual = uint64_t(m) * cfg.K * 2;
+                cfg.offset_output = cfg.offset_residual + uint64_t(m) * cfg.N * 2;
+                MultiCoreCmdBuffer cmd(nc);
+                const uint32_t peak = emit_bf16_matmul_4core(cmd, cfg);
+                ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
+                cmd.finalize();
+                for (uint32_t c = 0; c < nc; ++c) {
+                    ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 0);
+                    ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 0);
+                }
             }
         }
     }
