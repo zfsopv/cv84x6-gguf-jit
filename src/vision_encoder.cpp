@@ -4,6 +4,7 @@
 #include <chrono>
 #include "static_program.hpp"
 #include "vision_device.hpp"
+#include "half_pair.hpp"
 #include <cstring>
 #include <stdexcept>
 
@@ -43,38 +44,37 @@ bool VisionEncoder::load(const std::string& mmproj_path, BareRuntime& rt, std::s
     auto t1 = Clock::now();
     load_stats_.parse_ms = ms_since(t0, t1);
 
-    // Pack all ViT static weights into a single contiguous host blob then upload to ION
-    std::vector<uint8_t> blob;
-    blob.reserve(mmproj_.file_size() + 16 * 1024 * 1024);
-
-    auto append_aligned = [&](const void* src, size_t nbytes) -> uint64_t {
-        size_t off = align_up_sz(blob.size(), 256u);
-        blob.resize(off + nbytes, 0);
-        if (nbytes > 0) std::memcpy(blob.data() + off, src, nbytes);
-        return static_cast<uint64_t>(off);
+    // Compute offsets before allocating ION. The GGUF stays mapped throughout
+    // load, so native weights can go directly to their final address.
+    struct Transfer {
+        const GgufTensorInfo* tensor;
+        size_t offset, bytes;
+        bool bf16;
     };
-
-    auto pack_f32_tensor = [&](const std::string& name) -> uint64_t {
+    size_t cursor = 0;
+    std::vector<Transfer> transfers;
+    std::vector<uint16_t> pw_bf16;
+    auto reserve = [&](const GgufTensorInfo* t, size_t n, bool bf16) {
+        const size_t off = align_up_sz(cursor, 256u);
+        const size_t width = bf16 ? 2 : 4;
+        if (n == 0 || n > (SIZE_MAX - 4095 - off) / width)
+            throw std::runtime_error("Invalid mmproj tensor size");
+        transfers.push_back({t, off, n * width, bf16});
+        cursor = off + n * width;
+        return uint64_t(off);
+    };
+    auto pack_tensor = [&](const std::string& name, bool bf16) {
         const auto* t = mmproj_.find_tensor(name);
         if (!t) throw std::runtime_error("Missing mmproj tensor: " + name);
-        if (t->type == GgmlType::F32) {
-            return append_aligned(t->data, static_cast<size_t>(t->nbytes));
+        size_t n = 1;
+        for (uint64_t d : t->shape) {
+            if (d == 0 || d > SIZE_MAX / n) throw std::runtime_error("Invalid shape: " + name);
+            n *= d;
         }
-        auto f = dequantize_tensor_to_f32(*t);
-        return append_aligned(f.data(), f.size() * sizeof(float));
+        return reserve(t, n, bf16);
     };
-
-    auto pack_bf16_tensor = [&](const std::string& name) -> uint64_t {
-        const auto* t = mmproj_.find_tensor(name);
-        if (!t) throw std::runtime_error("Missing mmproj tensor: " + name);
-        if (t->type == GgmlType::BF16) {
-            return append_aligned(t->data, static_cast<size_t>(t->nbytes));
-        }
-        auto f = dequantize_tensor_to_f32(*t);
-        std::vector<uint16_t> bf(f.size());
-        for (size_t i = 0; i < f.size(); ++i) bf[i] = f32_to_bf16(f[i]);
-        return append_aligned(bf.data(), bf.size() * sizeof(uint16_t));
-    };
+    auto pack_f32_tensor = [&](const std::string& name) { return pack_tensor(name, false); };
+    auto pack_bf16_tensor = [&](const std::string& name) { return pack_tensor(name, true); };
 
     try {
         w_off_ = VitWeightOffsets{};
@@ -87,10 +87,12 @@ bool VisionEncoder::load(const std::string& mmproj_path, BareRuntime& rt, std::s
             auto pw0 = dequantize_tensor_to_f32(*pw0_t);
             const uint32_t H = vc.hidden_size;
             const uint32_t half_p = static_cast<uint32_t>(pw0.size() / H);
-            std::vector<uint16_t> pw_bf16;
+            if (!half_p || pw0.size() != size_t(half_p) * H)
+                throw std::runtime_error("Invalid patch projection dimensions");
             if (pw1_t) {
                 auto pw1 = dequantize_tensor_to_f32(*pw1_t);
-                pw_bf16.resize(static_cast<size_t>(H) * (2u * half_p));
+                if (pw1.size() != pw0.size()) throw std::runtime_error("Inconsistent patch frame dimensions");
+                pw_bf16.resize(pw0.size() * 2);
                 for (uint32_t o = 0; o < H; ++o) {
                     uint16_t* dst = pw_bf16.data() + static_cast<size_t>(o) * (2u * half_p);
                     const float* s0 = pw0.data() + static_cast<size_t>(o) * half_p;
@@ -102,7 +104,7 @@ bool VisionEncoder::load(const std::string& mmproj_path, BareRuntime& rt, std::s
                 pw_bf16.resize(pw0.size());
                 for (size_t i = 0; i < pw0.size(); ++i) pw_bf16[i] = f32_to_bf16(pw0[i]);
             }
-            w_off_.patch_w = append_aligned(pw_bf16.data(), pw_bf16.size() * sizeof(uint16_t));
+            w_off_.patch_w = reserve(nullptr, pw_bf16.size(), true);
             w_off_.patch_b = pack_f32_tensor("v.patch_embd.bias");
         }
 
@@ -135,10 +137,41 @@ bool VisionEncoder::load(const std::string& mmproj_path, BareRuntime& rt, std::s
         w_off_.mm0_b = pack_f32_tensor("mm.0.bias");
         w_off_.mm2_w = pack_bf16_tensor("mm.2.weight");
         w_off_.mm2_b = pack_f32_tensor("mm.2.bias");
-        w_off_.total_bytes = align_up_sz(blob.size(), 4096u);
+        w_off_.total_bytes = align_up_sz(cursor, 4096u);
 
         weights_ion_ = rt_->alloc_ion(static_cast<size_t>(w_off_.total_bytes));
-        weights_ion_.upload(blob.data(), blob.size(), 0);
+        auto* base = static_cast<uint8_t*>(weights_ion_.map());
+        auto copy = [&](size_t begin, size_t end) {
+            std::vector<uint16_t> staging;
+            for (size_t i = begin; i < end; ++i) {
+                const auto& job = transfers[i];
+                const auto* t = job.tensor;
+                if (!t) {
+                    weights_ion_.upload(pw_bf16.data(), job.bytes, job.offset);
+                } else if (t->type == (job.bf16 ? GgmlType::BF16 : GgmlType::F32)) {
+                    if (job.bytes != t->nbytes) throw std::runtime_error("Invalid mmproj storage");
+                    weights_ion_.upload(t->data, job.bytes, job.offset);
+                } else if (!job.bf16) {
+                    const auto f = dequantize_tensor_to_f32(*t);
+                    weights_ion_.upload(f.data(), job.bytes, job.offset);
+                } else {
+                    const size_t n = job.bytes / 2;
+                    if (!base) staging.resize(n);
+                    auto* dst = base ? reinterpret_cast<uint16_t*>(base + job.offset) : staging.data();
+                    if (t->type == GgmlType::F16 && uintptr_t(t->data) % 2 == 0) {
+                        if (job.bytes != t->nbytes) throw std::runtime_error("Invalid F16 storage");
+                        detail::round_half_weights(reinterpret_cast<const uint16_t*>(t->data), dst, n);
+                    } else {
+                        const auto f = dequantize_tensor_to_f32(*t);
+                        for (size_t j = 0; j < n; ++j) dst[j] = f32_to_bf16(f[j]);
+                    }
+                    if (base) weights_ion_.flush(job.offset, job.bytes);
+                    else weights_ion_.upload(dst, job.bytes, job.offset);
+                }
+            }
+        };
+        if (base) vision_workers().parallel_for(transfers.size(), 1, copy);
+        else copy(0, transfers.size());
     } catch (const std::exception& e) {
         if (err_msg) *err_msg = e.what();
         weights_ion_.release();
