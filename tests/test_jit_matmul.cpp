@@ -145,6 +145,14 @@ void verify_config(const Dq2MatMulConfig& cfg) {
 } // namespace
 
 
+TEST_CASE(vision_binary16_rounding_matches_two_step_conversion) {
+    std::vector<uint16_t> src(65539), dst(src.size());
+    for (size_t i = 0; i < src.size(); ++i) src[i] = static_cast<uint16_t>(i);
+    detail::round_half_weights(src.data(), dst.data(), src.size());
+    for (size_t i = 0; i < src.size(); ++i)
+        ASSERT_EQ(dst[i], f32_to_bf16(f16_to_f32(src[i])));
+}
+
 TEST_CASE(binary16_embedding_weights_reconstruct_exactly_including_subnormals) {
     uint16_t dst[2];
     for (uint32_t i = 0; i <= UINT16_MAX; ++i) {

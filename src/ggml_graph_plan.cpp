@@ -2935,22 +2935,52 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out) {
     }
 
     uint64_t h = 0x2545f4914f6cdd1dULL;
+    // The executable has embedded weight tags and offsets. A different
+    // output projection or BF16/F16 mix must not reuse those descriptors.
+    auto weight = [&](const ggml_tensor* t) {
+        hash_combine(h, t ? uint64_t(t->type) + 1 : 0);
+        if (!t) return;
+        hash_combine(h, reinterpret_cast<uintptr_t>(t->data));
+        hash_combine(h, t->ne[0]);
+        hash_combine(h, t->ne[1]);
+    };
+    auto scalar = [&](float value) {
+        uint32_t bits;
+        std::memcpy(&bits, &value, sizeof(bits));
+        hash_combine(h, bits);
+    };
     hash_combine(h, static_cast<uint64_t>(out.layers.size()));
     hash_combine(h, out.hidden_size);
     hash_combine(h, out.n_patches);
     hash_combine(h, out.has_patch_embed ? 1ULL : 0ULL);
     if (out.has_patch_embed) {
-        hash_combine(h, reinterpret_cast<uintptr_t>(out.patch_embd_0->data));
-        hash_combine(h, out.patch_embd_1 ? reinterpret_cast<uintptr_t>(out.patch_embd_1->data) : 0ULL);
+        weight(out.patch_embd_0);
+        weight(out.patch_embd_1);
+        weight(out.patch_bias);
+        weight(out.pos_embd);
+        hash_combine(h, out.patch_spatial_merge_2x2);
+        hash_combine(h, out.pos_embd_align_corners);
         hash_combine(h, out.grid_w);
         hash_combine(h, out.grid_h);
     }
-    hash_combine(h, out.has_post_ln ? reinterpret_cast<uintptr_t>(out.post_ln_w->data) : 0ULL);
-    hash_combine(h, out.has_merger ? reinterpret_cast<uintptr_t>(out.mm0_w->data) : 0ULL);
-    hash_combine(h, out.has_merger ? reinterpret_cast<uintptr_t>(out.mm1_w->data) : 0ULL);
+    weight(out.post_ln_w);
+    weight(out.post_ln_b);
+    scalar(out.post_ln_eps);
+    weight(out.mm0_w);
+    weight(out.mm0_b);
+    weight(out.mm1_w);
+    weight(out.mm1_b);
+    hash_combine(h, out.mm0_gelu_erf);
     for (const auto& l : out.layers) {
-        hash_combine(h, reinterpret_cast<uintptr_t>(l.qkv_w->data));
-        hash_combine(h, reinterpret_cast<uintptr_t>(l.fc1_w->data));
+        for (auto* t : {l.ln1_w, l.ln1_b, l.qkv_w, l.qkv_b, l.o_w, l.o_b,
+                        l.ln2_w, l.ln2_b, l.fc1_w, l.fc1_b, l.fc2_w, l.fc2_b})
+            weight(t);
+        hash_combine(h, l.n_heads);
+        hash_combine(h, l.head_dim);
+        hash_combine(h, l.fc1_gelu_erf);
+        scalar(l.ln1_eps);
+        scalar(l.ln2_eps);
+        scalar(l.attn_scale);
     }
     out.structural_hash = h;
     return true;

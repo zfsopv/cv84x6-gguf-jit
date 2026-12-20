@@ -2717,6 +2717,14 @@ TEST_CASE(match_pooling_embedding_rerank_bf16_and_f16_vit) {
         ASSERT_TRUE(mv.has_merger);
         ASSERT_EQ(mv.mm0_w->type, GGML_TYPE_F16);
         ASSERT_EQ(mv.projection_dim, static_cast<uint32_t>(PROJ));
+        const auto key = mv.structural_hash;
+        for (auto* t : {o_w, fc2_w, mm1_w}) {
+            t->type = GGML_TYPE_BF16;
+            MatchedVitGraph changed;
+            ASSERT_TRUE(match_vision_vit_graph(gf, changed));
+            ASSERT_TRUE(key != changed.structural_hash);
+            t->type = GGML_TYPE_F16;
+        }
         ggml_free(ctx);
     }
 }

@@ -667,7 +667,7 @@ struct HalfProjection {
     bool operator==(const HalfProjection& b) const {
         return source == b.source && dest == b.dest && rows == b.rows && width == b.width;
     }
-    uint64_t end() const { return dest + uint64_t(rows) * width * 4; }
+    uint64_t end(bool pair = true) const { return dest + uint64_t(rows) * width * (pair ? 4u : 2u); }
 };
 #endif
 
@@ -722,44 +722,67 @@ struct Cv84x6BufferContext {
     std::unordered_map<uint64_t, std::vector<float>> vit_pos_embd_host;
     // Cached BF16-converted weights (e.g. F16 MTP eh_proj/lm_head) on ION
     std::unordered_map<uint64_t, IonBuffer> bf16_converted_weights;
-    // Only the dense embedding path needs two BF16 terms for each
-    // binary16 projection. The GGML source buffer remains unmodified.
+    // Weight layout is independent of the input grid and of graph tensor
+    // descriptors. The shared handle keeps an in-flight launch valid if the
+    // next graph replaces the one-entry per-buffer cache.
     std::vector<HalfProjection> half_layout;
     std::shared_ptr<IonBuffer> half_terms;
-    std::shared_ptr<IonBuffer> expand_half(BareRuntime& rt, const std::vector<HalfProjection>& parts) {
+    bool half_paired = false;
+    std::shared_ptr<IonBuffer> pack_half(BareRuntime& rt, const std::vector<HalfProjection>& parts,
+                                         bool pair, bool mmap) {
         std::lock_guard<std::mutex> lk(mu);
-        if (half_terms && half_layout == parts) return half_terms;
-        half_terms.reset();
-        auto packed = std::make_shared<IonBuffer>(rt.alloc_ion(parts.back().end()));
-        const auto* src = static_cast<const uint16_t*>(ion.map());
-        auto* dst = static_cast<uint16_t*>(packed->map());
-        if (!src || !dst) throw std::runtime_error("cannot map FP16 projection buffers");
+        if (half_terms && half_paired == pair && half_layout == parts) return half_terms;
         for (const auto& p : parts) {
-            const uint64_t bytes = uint64_t(p.rows) * p.width * 2;
-            if (p.source > size || bytes > size - p.source)
+            if (!p.width || !p.rows || p.source > size || p.source % 2 ||
+                uint64_t(p.rows) * p.width > (size - p.source) / 2 ||
+                uint64_t(p.rows) * p.width > (SIZE_MAX - p.dest) / (pair ? 4 : 2))
                 throw std::out_of_range("invalid FP16 source range");
-            ion.invalidate(p.source, bytes);
         }
-        g_thread_pool().parallel_for(parts.size(), 1, [&](size_t begin, size_t end) {
-            for (size_t i = begin; i < end; ++i) {
-                const auto& p = parts[i];
-                for (uint32_t row = 0; row < p.rows; ++row) {
+        half_terms.reset();
+        auto packed = std::make_shared<IonBuffer>(rt.alloc_ion(parts.back().end(pair)));
+        const auto* src = mmap ? static_cast<const uint16_t*>(ion.map()) : nullptr;
+        auto* dst = mmap ? static_cast<uint16_t*>(packed->map()) : nullptr;
+        auto convert = [pair](const HalfProjection& p, const uint16_t* x, uint16_t* y, uint32_t rows) {
+            if (pair) {
+                for (uint32_t row = 0; row < rows; ++row) {
                     const size_t off = size_t(row) * p.width;
-                    detail::split_half_row(src + p.source / 2 + off, dst + p.dest / 2 + off * 2, p.width);
+                    detail::split_half_row(x + off, y + off * 2, p.width);
                 }
-                packed->flush(p.dest, p.end() - p.dest);
+            } else {
+                detail::round_half_weights(x, y, size_t(rows) * p.width);
             }
-        });
+        };
+        if (src && dst) {
+            g_thread_pool().parallel_for(parts.size(), 1, [&](size_t begin, size_t end) {
+                for (size_t i = begin; i < end; ++i) {
+                    const auto& p = parts[i];
+                    ion.invalidate(p.source, uint64_t(p.rows) * p.width * 2);
+                    convert(p, src + p.source / 2, dst + p.dest / 2, p.rows);
+                    packed->flush(p.dest, p.end(pair) - p.dest);
+                }
+            });
+        } else {
+            // Bounded staging when the runtime cannot map either allocation.
+            std::vector<uint16_t> input, output;
+            const size_t terms = pair ? 2 : 1;
+            for (const auto& p : parts) {
+                for (uint32_t start = 0; start < p.rows;) {
+                    const uint32_t rows = std::min(p.rows - start, std::max(1u, 65536u / p.width));
+                    const uint64_t off = uint64_t(start) * p.width * 2;
+                    input.resize(size_t(rows) * p.width);
+                    output.resize(input.size() * terms);
+                    ion.download(input.data(), input.size() * 2, p.source + off);
+                    convert(p, input.data(), output.data(), rows);
+                    packed->upload(output.data(), output.size() * 2, p.dest + off * terms);
+                    start += rows;
+                }
+            }
+        }
         half_layout = parts;
+        half_paired = pair;
         half_terms = packed;
         return packed;
     }
-    // Cached packed BF16 conversion for F16 ViT linear weights (keyed by ViT structural_hash)
-    struct PackedVitF16Weights {
-        IonBuffer ion;
-        std::unordered_map<const ggml_tensor*, uint64_t> offsets;
-    };
-    std::unordered_map<uint64_t, PackedVitF16Weights> vit_f16_bf16_weights;
     // Cached host I32 d2t draft-to-target vocab mapping
     std::unordered_map<uint64_t, std::vector<int32_t>> d2t_host_cache;
     // Shadow 4-row [4, conv_dim] F32 conv state buffer (llama.cpp allocates 3 rows)
@@ -781,7 +804,6 @@ struct Cv84x6BufferContext {
         vit_pos_embd_host.clear();
         bf16_converted_weights.clear();
         half_terms.reset();
-        vit_f16_bf16_weights.clear();
         d2t_host_cache.clear();
         moe_aux_packs.clear();
         ple_conv_shadow.release();
@@ -2190,7 +2212,7 @@ struct CachedLlmPlan {
         if (!half_projections.empty()) {
             // The embedding graph has no logits output. Reuse its reserved
             // tag; even eight KV streams leave this address available.
-            packed = weights.expand_half(rt, half_projections);
+            packed = weights.pack_half(rt, half_projections, true, true);
             req.inputs.push_back({packed->device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
         }
         if (runs.empty()) {
@@ -10424,79 +10446,41 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
         }
     }
 
-    // Pre-pack F16 ViT linear weights as BF16 on ION (Tag 17) once per model so F16 mmproj (e.g. WeMM-Omni) runs 4-core fused!
-    bool vit_has_f16_w = false;
+    // Only the command plan depends on S. Reuse the converted F16 weights
+    // (tag 17) across all resolutions of this model, including fresh views.
+    std::vector<HalfProjection> vit_parts;
+    std::unordered_map<uint64_t, size_t> vit_indices;
+    auto add_projection = [&](const ggml_tensor* t) {
+        if (!t || t->buffer != g.layers.front().qkv_w->buffer ||
+            !ggml_is_matrix(t) || !ggml_is_contiguous(t) || ggml_is_empty(t)) return false;
+        if (t->type != GGML_TYPE_F16) return t->type == GGML_TYPE_BF16;
+        const uint64_t src = wbuf->offset_of(t);
+        if (t->ne[0] > UINT32_MAX || t->ne[1] > UINT32_MAX) return false;
+        const uint64_t dest = vit_parts.empty() ? 0 : align_up_sz(vit_parts.back().end(false), 256u);
+        const auto [it, inserted] = vit_indices.emplace(src, vit_parts.size());
+        if (inserted)
+            vit_parts.push_back({src, dest, uint32_t(t->ne[1]), uint32_t(t->ne[0])});
+        else {
+            const auto& prior = vit_parts[it->second];
+            if (prior.width != t->ne[0] || prior.rows != t->ne[1]) return false;
+        }
+        return true;
+    };
     for (const auto& l : g.layers) {
-        if (l.qkv_w->type == GGML_TYPE_F16 || l.o_w->type == GGML_TYPE_F16 ||
-            l.fc1_w->type == GGML_TYPE_F16 || l.fc2_w->type == GGML_TYPE_F16) {
-            vit_has_f16_w = true;
-            break;
-        }
+        if (!add_projection(l.qkv_w) || !add_projection(l.o_w) ||
+            !add_projection(l.fc1_w) || !add_projection(l.fc2_w)) return GGML_STATUS_FAILED;
     }
-    if (!vit_has_f16_w && g.has_merger &&
-        (g.mm0_w->type == GGML_TYPE_F16 || g.mm1_w->type == GGML_TYPE_F16)) {
-        vit_has_f16_w = true;
-    }
-    uint64_t vit_f16_base_dev_addr = 0;
-    const std::unordered_map<const ggml_tensor*, uint64_t>* vit_f16_offs = nullptr;
-    if (vit_has_f16_w) {
-        bool found_f16 = false;
-        {
-            std::lock_guard<std::mutex> lk(wbuf->mu);
-            auto it = wbuf->vit_f16_bf16_weights.find(g.structural_hash);
-            if (it != wbuf->vit_f16_bf16_weights.end()) {
-                vit_f16_base_dev_addr = it->second.ion.device_addr();
-                vit_f16_offs = &it->second.offsets;
-                found_f16 = true;
-            }
-        }
-        if (!found_f16) {
-            std::vector<const ggml_tensor*> f16_tensors;
-            auto maybe_add = [&](const ggml_tensor* t) {
-                if (t && t->type == GGML_TYPE_F16) f16_tensors.push_back(t);
-            };
-            for (const auto& l : g.layers) {
-                maybe_add(l.qkv_w);
-                maybe_add(l.o_w);
-                maybe_add(l.fc1_w);
-                maybe_add(l.fc2_w);
-            }
-            if (g.has_merger) {
-                maybe_add(g.mm0_w);
-                maybe_add(g.mm1_w);
-            }
-            Cv84x6BufferContext::PackedVitF16Weights pack;
-            uint64_t cur_off = 0;
-            std::vector<uint8_t> staged;
-            for (const ggml_tensor* t : f16_tensors) {
-                if (pack.offsets.count(t)) continue;
-                auto wf32 = fetch_tensor_as_f32_flat(t);
-                const size_t nbytes = wf32.size() * sizeof(uint16_t);
-                const uint64_t off = align_up_sz(static_cast<size_t>(cur_off), 256u);
-                pack.offsets[t] = off;
-                staged.resize(static_cast<size_t>(off) + nbytes, 0);
-                f32_to_bf16_vec(wf32.data(), reinterpret_cast<uint16_t*>(staged.data() + off), wf32.size());
-                cur_off = off + nbytes;
-            }
-            pack.ion = rt->alloc_ion(align_up_sz(staged.size(), 4096u));
-            if (!staged.empty()) {
-                pack.ion.upload(staged.data(), staged.size(), 0);
-            }
-            std::lock_guard<std::mutex> lk(wbuf->mu);
-            auto [it, inserted] = wbuf->vit_f16_bf16_weights.try_emplace(g.structural_hash, std::move(pack));
-            vit_f16_base_dev_addr = it->second.ion.device_addr();
-            vit_f16_offs = &it->second.offsets;
-        }
-    }
-    auto vit_w_tag = [&](const ggml_tensor* t) -> uint8_t {
-        return (t && t->type == GGML_TYPE_F16 && vit_f16_offs) ? 17u : kTagLayerWeights;
+    if (g.has_merger && (!add_projection(g.mm0_w) || !add_projection(g.mm1_w)))
+        return GGML_STATUS_FAILED;
+    std::shared_ptr<IonBuffer> vit_pack;
+    if (!vit_parts.empty())
+        vit_pack = wbuf->pack_half(*rt, vit_parts, false, ctx.opt_mmap_ion);
+    auto vit_w_tag = [](const ggml_tensor* t) -> uint8_t {
+        return t->type == GGML_TYPE_F16 ? 17u : kTagLayerWeights;
     };
     auto vit_w_off = [&](const ggml_tensor* t) -> uint64_t {
-        if (t && t->type == GGML_TYPE_F16 && vit_f16_offs) {
-            auto it = vit_f16_offs->find(t);
-            if (it != vit_f16_offs->end()) return it->second;
-        }
-        return wbuf->offset_of(t);
+        const uint64_t src = wbuf->offset_of(t);
+        return t->type == GGML_TYPE_F16 ? vit_parts[vit_indices.at(src)].dest : src;
     };
 
     const uint64_t vit_key = g.structural_hash ^ (static_cast<uint64_t>(S) * 0x9e3779b97f4a7c15ULL);
@@ -11156,8 +11140,8 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
     if (g.has_patch_embed) {
         req.inputs.push_back({patch_w_dev_addr, make_tagged_addr(16u, 0), 0});
     }
-    if (vit_has_f16_w && vit_f16_base_dev_addr != 0) {
-        req.inputs.push_back({vit_f16_base_dev_addr, make_tagged_addr(17u, 0), 0});
+    if (vit_pack) {
+        req.inputs.push_back({vit_pack->device_addr(), make_tagged_addr(17u, 0), 0});
     }
     req.outputs.push_back({vplan->out_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
     vplan->cmd.fill_request(req);
