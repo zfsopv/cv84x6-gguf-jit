@@ -2395,6 +2395,21 @@ uint32_t emit_bf16_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
         }
     };
 
+    // Bias and the first residual strip use dedicated storage. Fetch them
+    // alongside the producing MM2 and consume them after the DMA fence.
+    auto load_post_inputs = [&](CoreCmdStream& st, uint32_t tm, uint32_t tn,
+                                uint32_t m_off, uint32_t n_abs) {
+        if (cfg.has_bias) {
+            uint32_t slot = cfg.bias_slot_id ? cfg.bias_slot_id : cfg.patch_slot_id;
+            st.emit_dma_tensor(make_s2l_bias(tn, n_abs, lmem.bias0_addr),
+                               PatchRole::Bias, PatchRole::None, slot);
+        }
+        if (cfg.fuse_residual) {
+            st.emit_dma_tensor(make_s2l_x(std::min(chosen_post_tm, tm), tn, cfg.N, cfg.tag_residual,
+                                          cfg.offset_residual, m_off, n_abs, lmem.res_bf_addr));
+        }
+    };
+
     auto emit_post_ops = [&](CoreCmdStream& st, uint32_t tm, uint32_t tn,
                              uint32_t m_off, uint32_t n_abs,
                              uint32_t y_src_addr, bool src_is_f32, uint32_t y_bf_dst_addr) {
@@ -2405,10 +2420,15 @@ uint32_t emit_bf16_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
             return;
         }
         if (cfg.has_bias) {
-            uint32_t b_slot = cfg.bias_slot_id ? cfg.bias_slot_id : cfg.patch_slot_id;
-            st.emit_dma_tensor(make_s2l_bias(tn, n_abs, lmem.bias0_addr),
-                               PatchRole::Bias, PatchRole::None, b_slot);
             emit_mm_lane_bcast_f32(st, tn, lmem.bias_bc_addr, lmem.bias0_addr);
+            if (src_is_f32 && cfg.post_act == MatMulPostAct::None && !cfg.fuse_residual) {
+                // Last use of this accumulator. The whole panel can consume
+                // one broadcast and one narrowing, without strip scratch.
+                emit_mm_ar_bcast_c(st, ArEuType::Add, TiuPrec::Fp32, tm, tn,
+                                   y_src_addr, y_src_addr, lmem.bias_bc_addr);
+                emit_mm_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, tm, tn, y_bf_dst_addr, y_src_addr);
+                return;
+            }
         }
 
         const uint32_t f0 = lmem.post_f32_base;
@@ -2448,13 +2468,21 @@ uint32_t emit_bf16_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                 cur_f = f0;
             }
             if (cfg.fuse_residual) {
-                st.emit_dma_tensor(make_s2l_x(cur_r, tn, cfg.N, cfg.tag_residual, cfg.offset_residual,
-                                              m_off + r0, n_abs, lmem.res_bf_addr));
                 emit_mm_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, cur_r, tn, f1, lmem.res_bf_addr);
+                // The current strip has been widened. Refill its BF16 slot
+                // in parallel with the FP32 add and conversion to output.
+                st.parallel_begin();
+                const uint32_t next = r0 + cur_r;
+                if (next < tm) {
+                    st.emit_dma_tensor(make_s2l_x(std::min(chosen_post_tm, tm - next), tn, cfg.N,
+                                                  cfg.tag_residual, cfg.offset_residual, m_off + next,
+                                                  n_abs, lmem.res_bf_addr));
+                }
                 emit_mm_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, cur_r, tn, f0, cur_f, f1);
                 cur_f = f0;
             }
             emit_mm_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, cur_r, tn, dst_strip, cur_f);
+            if (cfg.fuse_residual) st.parallel_end();
         }
     };
 
@@ -2469,6 +2497,17 @@ uint32_t emit_bf16_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
         if (n_len == 0) continue;
         const uint32_t num_n_tiles = div_up(n_len, chosen_tn);
 
+        auto store_y = [&](uint32_t t, uint32_t tm, uint32_t m_off) {
+            const uint32_t local_n = t * chosen_tn;
+            const uint32_t tn = std::min(chosen_tn, n_len - local_n);
+            // K-outer MM2 writes an FP32 slot. The single BF16 slot stays
+            // untouched until the next post-op, after parallel_end().
+            const uint32_t buf = chosen_k_outer ? 0u : (t & 1u);
+            st.emit_dma_tensor(make_l2s_y(tm, tn, cfg.N, lmem.y_out_addr[buf], cfg.tag_output,
+                                          cfg.offset_output, m_off, n_base + local_n),
+                               PatchRole::None, PatchRole::Output, cfg.patch_slot_id);
+        };
+
         if (!chosen_k_outer) {
             for (uint32_t m_off = 0; m_off < cfg.M; m_off += chosen_tm) {
                 const uint32_t tm = std::min(chosen_tm, cfg.M - m_off);
@@ -2481,26 +2520,16 @@ uint32_t emit_bf16_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                         make_s2l_bf16_w(tn, cfg.K, cfg.K, n_base + local_n, 0, lmem.w_addr[t_idx & 1u]),
                         PatchRole::Weight, PatchRole::None, cfg.patch_slot_id);
                 };
-                auto store_y = [&](uint32_t t_idx) {
-                    uint32_t local_n = t_idx * chosen_tn;
-                    uint32_t tn = std::min(chosen_tn, n_len - local_n);
-                    st.emit_dma_tensor(
-                        make_l2s_y(tm, tn, cfg.N, lmem.y_out_addr[t_idx & 1u],
-                                   cfg.tag_output, cfg.offset_output, m_off, n_base + local_n),
-                        PatchRole::None, PatchRole::Output, cfg.patch_slot_id);
-                };
-
                 load_w(0);
                 for (uint32_t t = 0; t < num_n_tiles; ++t) {
                     const uint32_t local_n = t * chosen_tn;
                     const uint32_t tn = std::min(chosen_tn, n_len - local_n);
                     const uint32_t buf = t & 1u;
 
-                    // Note: if post-ops issue bias/residual DMAs, keep sMM2 overlapped with next W
-                    // and run post-ops cleanly after parallel_end() so DMA ordering is strictly hazard-free.
                     st.parallel_begin();
                     if (t + 1 < num_n_tiles) load_w(t + 1);
-                    if (t > 0 && !cfg.has_bias && !cfg.fuse_residual) store_y(t - 1);
+                    if (t > 0) store_y(t - 1, tm, m_off);
+                    load_post_inputs(st, tm, tn, m_off, n_base + local_n);
 
                     if (decode_path) {
                         st.emit_mm2(make_mm2_nt(tn, cfg.K, tm, lmem.w_addr[buf], lmem.x_addr,
@@ -2524,13 +2553,8 @@ uint32_t emit_bf16_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                                           lmem.y_f32_addr, /*src_is_f32=*/true, lmem.y_out_addr[buf]);
                         }
                     }
-                    if (cfg.has_bias || cfg.fuse_residual) {
-                        store_y(t);
-                    }
                 }
-                if (!cfg.has_bias && !cfg.fuse_residual) {
-                    store_y(num_n_tiles - 1);
-                }
+                store_y(num_n_tiles - 1, tm, m_off);
             }
         } else {
             // K-outer resident-Y BF16 Dense MatMul
@@ -2563,6 +2587,10 @@ uint32_t emit_bf16_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
 
                         st.parallel_begin();
                         if (t + 1 < num_n_tiles) load_w(t + 1);
+                        if (is_last_k) {
+                            if (t > 0) store_y(t - 1, tm, m_off);
+                            load_post_inputs(st, tm, tn, m_off, n_base + local_n);
+                        }
                         if (!accum) {
                             st.emit_mm2(make_mm2_nt(tm, tk, tn, lmem.x_addr, lmem.w_addr[buf],
                                                     y_slot, false, TiuPrec::Fp32));
@@ -2577,10 +2605,7 @@ uint32_t emit_bf16_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                         if (is_last_k) {
                             emit_post_ops(st, tm, tn, m_off, n_base + local_n,
                                           y_slot, /*src_is_f32=*/true, lmem.y_out_addr[0]);
-                            st.emit_dma_tensor(
-                                make_l2s_y(tm, tn, cfg.N, lmem.y_out_addr[0],
-                                           cfg.tag_output, cfg.offset_output, m_off, n_base + local_n),
-                                PatchRole::None, PatchRole::Output, cfg.patch_slot_id);
+                            if (t + 1 == num_n_tiles) store_y(t, tm, m_off);
                         }
                     }
                 }
