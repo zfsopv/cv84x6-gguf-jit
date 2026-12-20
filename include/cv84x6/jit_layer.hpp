@@ -168,8 +168,9 @@ struct NeuronLayout {
 struct RopeMaskLayout {
     uint64_t cos_off = 0;     // [M, head_dim / 2] F32
     uint64_t sin_off = 0;     // [M, head_dim / 2] F32
-    uint64_t mask_off = 0;    // [M, kv_bucket] F32
+    uint64_t mask_off = 0;    // [M, kv_bucket] F32 or one lower triangle
     uint64_t total_bytes = 0;
+    bool diagonal_mask = false;
 };
 
 struct TransformerLayerConfig {
@@ -290,7 +291,8 @@ NeuronLayout plan_neuron_layout(uint32_t max_M, uint32_t hidden_size, uint32_t f
                                 uint32_t gdn_head_dim = 0,
                                 bool allocate_gate_up = true);
 
-RopeMaskLayout plan_rope_mask_layout(uint32_t M, uint32_t head_dim, uint32_t kv_bucket);
+RopeMaskLayout plan_rope_mask_layout(uint32_t M, uint32_t head_dim, uint32_t kv_bucket,
+                                     bool causal_suffix = false);
 
 // Generate a complete finalized single-layer 1/2/4-core command buffer (1 cmd_group)
 // Dispatches automatically between Full Attention and GDN based on cfg.is_gdn!

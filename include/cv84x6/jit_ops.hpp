@@ -287,6 +287,14 @@ struct GqaAttentionConfig {
     uint16_t kv_ready_msg_id = 0;
     // Verified on every invocation: row r sees [0, kv_bucket - M + r].
     bool causal_suffix = false;
+    // For an aligned causal suffix, every partially visible tile lies
+    // on the block diagonal. All diagonal blocks share this same mask.
+    static constexpr uint32_t kMaskTile = 256u;
+    bool diagonal_mask = false;
+
+    static bool can_tile_mask(uint32_t rows, uint32_t bucket) {
+        return rows && rows <= bucket && rows % kMaskTile == 0 && bucket % kMaskTile == 0;
+    }
     // Maximum number of independent query rows to process per KV load.
     // 64 uses the original layout. Does not change the reduction tile.
     uint32_t prefill_query_tile = 256;

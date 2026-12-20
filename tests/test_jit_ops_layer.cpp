@@ -116,6 +116,40 @@ TEST_CASE(test_causal_suffix_requires_an_exact_mask) {
     }
 }
 
+TEST_CASE(test_only_exact_aligned_causal_masks_are_compact) {
+    const auto full = plan_rope_mask_layout(512, 128, 32768);
+    const auto slim = plan_rope_mask_layout(512, 128, 32768, true);
+    ASSERT_TRUE(!full.diagonal_mask && slim.diagonal_mask);
+    ASSERT_EQ(slim.mask_off, full.mask_off);
+    ASSERT_EQ(slim.total_bytes, slim.mask_off + 256u * 256u * 4u);
+    ASSERT_TRUE(!plan_rope_mask_layout(384, 128, 1024, true).diagonal_mask);
+    ASSERT_TRUE(!plan_rope_mask_layout(512, 128, 1088, true).diagonal_mask);
+    ASSERT_TRUE(!plan_rope_mask_layout(512, 128, 256, true).diagonal_mask);
+    std::vector<float> mask(256 * 256 + 1, 7.f);
+    detail::fill_diagonal_mask(mask.data());
+    ASSERT_EQ(mask.back(), 7.f);
+    for (uint32_t i = 0; i < 256; ++i) {
+        for (uint32_t j = 0; j < 256; ++j) {
+            ASSERT_EQ(mask[256 * i + j], j > i ? -1e9f : 0.f);
+        }
+    }
+    GqaAttentionConfig a;
+    a.M = 512;
+    a.kv_bucket = a.max_seq = 1024;
+    a.n_heads = a.n_kv_heads = 4;
+    a.diagonal_mask = true;
+    MultiCoreCmdBuffer cmd;
+    bool rejected = false;
+    try {
+        emit_gqa_attention_4core(cmd, a);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    ASSERT_TRUE(rejected);
+    a.causal_suffix = true;
+    emit_gqa_attention_4core(cmd, a);
+}
+
 TEST_CASE(test_gqa_partial_kv_tile) {
     for (uint32_t m : {1u, 8u}) {
         uint32_t full = 0, extra = 0;

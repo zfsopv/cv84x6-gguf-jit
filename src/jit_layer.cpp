@@ -64,7 +64,8 @@ NeuronLayout plan_neuron_layout(uint32_t max_M, uint32_t hidden_size, uint32_t f
     return l;
 }
 
-RopeMaskLayout plan_rope_mask_layout(uint32_t M, uint32_t head_dim, uint32_t kv_bucket) {
+RopeMaskLayout plan_rope_mask_layout(uint32_t M, uint32_t head_dim, uint32_t kv_bucket,
+                                     bool causal_suffix) {
     RopeMaskLayout l;
     uint64_t cur = 0;
     auto alloc = [&](uint64_t f32_elems) {
@@ -74,7 +75,9 @@ RopeMaskLayout plan_rope_mask_layout(uint32_t M, uint32_t head_dim, uint32_t kv_
     };
     l.cos_off = alloc(static_cast<uint64_t>(M) * (head_dim / 2u));
     l.sin_off = alloc(static_cast<uint64_t>(M) * (head_dim / 2u));
-    l.mask_off = alloc(static_cast<uint64_t>(M) * kv_bucket);
+    l.diagonal_mask = causal_suffix && GqaAttentionConfig::can_tile_mask(M, kv_bucket);
+    constexpr auto tile = GqaAttentionConfig::kMaskTile;
+    l.mask_off = alloc(l.diagonal_mask ? tile * tile : static_cast<uint64_t>(M) * kv_bucket);
     l.total_bytes = align_up_sz(static_cast<size_t>(cur), 4096u);
     return l;
 }
@@ -475,6 +478,7 @@ void emit_transformer_attn_and_resnorm_4core(MultiCoreCmdBuffer& cmd,
             attn.n_streams = cfg.fa_n_streams;
             attn.per_token_kv_write = cfg.fa_per_token_kv_write;
             attn.causal_suffix = cfg.fa_causal_suffix;
+            attn.diagonal_mask = cfg.rope_mask.diagonal_mask;
             attn.per_stream_kv_read = cfg.fa_per_stream_kv_read;
             for (uint32_t s = 0; s < GqaAttentionConfig::kMaxTagStreams; ++s) {
                 attn.kv_read_tags[s] = cfg.fa_kv_read_tags[s];

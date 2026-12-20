@@ -3701,7 +3701,7 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
             break;
         }
     }
-    RopeMaskLayout rlayout = plan_rope_mask_layout(M, rotary_dim, kv_bucket);
+    RopeMaskLayout rlayout = plan_rope_mask_layout(M, rotary_dim, kv_bucket, pcfg.fa_causal_suffix);
 
     // Compile each distinct shape once. A later pass binds tensor addresses
     // while copying the per-core streams straight into their final allocation.
@@ -7264,7 +7264,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             any_attn_gate, gdn_nk, gdn_nv, gdn_hd, /*allocate_gate_up=*/false);
         MoeScratchLayout mscratch = plan_moe_scratch_layout(
             cur_M, g.hidden_size, max_ffn_exp, max_top_k, max_ffn_shexp);
-        RopeMaskLayout rlayout = plan_rope_mask_layout(cur_M, rotary_dim, kv_bucket);
+        RopeMaskLayout rlayout = plan_rope_mask_layout(cur_M, rotary_dim, kv_bucket, cb.fa_causal_suffix);
 
         CachedMoePrefillAttnPlan p;
         p.neuron_layout = nlayout;
@@ -7493,7 +7493,8 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                 compute_ggml_rope_cos_sin(first_fa->rope, chunk_pos_ptr, freq_factors_ptr,
                                           cur_M, first_fa->head_dim, cos_p, sin_p);
             }
-            fill_mask_rows_for_tokens(tok_list, kv_bucket, mask_p);
+            if (plan->rope_layout.diagonal_mask) detail::fill_diagonal_mask(mask_p);
+            else fill_mask_rows_for_tokens(tok_list, kv_bucket, mask_p);
             ctx.rope_mask_ion.flush(0, plan->rope_layout.total_bytes);
         } else {
             ctx.host_rope_buf.assign(plan->rope_layout.total_bytes, 0);
@@ -7502,7 +7503,8 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             auto* mask_p = reinterpret_cast<float*>(ctx.host_rope_buf.data() + plan->rope_layout.mask_off);
             compute_ggml_rope_cos_sin(first_fa->rope, chunk_pos_ptr, freq_factors_ptr,
                                       cur_M, first_fa->head_dim, cos_p, sin_p);
-            fill_mask_rows_for_tokens(tok_list, kv_bucket, mask_p);
+            if (plan->rope_layout.diagonal_mask) detail::fill_diagonal_mask(mask_p);
+            else fill_mask_rows_for_tokens(tok_list, kv_bucket, mask_p);
             ctx.rope_mask_ion.upload(ctx.host_rope_buf.data(), ctx.host_rope_buf.size(), 0);
         }
 
@@ -9234,7 +9236,9 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
                 compute_ggml_rope_cos_sin(first_fa->rope, chunk_pos_ptr, freq_factors_ptr,
                                           cur_M, first_fa->head_dim, cos_p, sin_p);
             }
-            if (cur_M >= 64u && kv_bucket >= 256u) {
+            if (plan->rope_layout.diagonal_mask) {
+                detail::fill_diagonal_mask(mask_p);
+            } else if (cur_M >= 64u && kv_bucket >= 256u) {
                 g_thread_pool().parallel_for(cur_M, 32u, [&](size_t mb, size_t me) {
                     std::vector<uint32_t> sub_toks(tok_list.begin() + mb, tok_list.begin() + me);
                     fill_mask_rows_for_tokens(sub_toks, kv_bucket, mask_p + mb * kv_bucket);

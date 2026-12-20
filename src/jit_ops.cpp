@@ -2321,6 +2321,11 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
             }
         }
     }
+    constexpr auto tile = GqaAttentionConfig::kMaskTile;
+    if (cfg.diagonal_mask && (!cfg.causal_suffix || cfg.n_streams != 1u ||
+        !GqaAttentionConfig::can_tile_mask(cfg.M, cfg.kv_bucket) || tile % B_q || tile % B_kv)) {
+        throw std::invalid_argument("GqaAttentionConfig: unaligned diagonal mask");
+    }
     const bool share = shared_scratch(B_q, B_kv);
 
     // Unified LMEM layout (verify <= 256 KiB/lane)
@@ -2459,9 +2464,14 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                                 cfg.offset_attn_mask + m_off_b,
                                 mask0_addr[slot]));
             } else {
-                uint64_t m_off_b = (static_cast<uint64_t>(q_row_off) * cfg.kv_bucket + kv_off) * 4ULL;
+                // With both tile dimensions dividing kMaskTile, neither
+                // query nor key tiles can cross a diagonal-block boundary.
+                const uint32_t stride = cfg.diagonal_mask ? tile : cfg.kv_bucket;
+                const uint32_t row = cfg.diagonal_mask ? q_row_off % tile : q_row_off;
+                const uint32_t col = cfg.diagonal_mask ? kv_off % tile : kv_off;
+                const uint64_t m_off_b = (static_cast<uint64_t>(row) * stride + col) * 4ULL;
                 st.emit_dma_tensor(
-                    make_s2l_2d(cur_bq, width, cfg.kv_bucket, DmaFormat::Fp32,
+                    make_s2l_2d(cur_bq, width, stride, DmaFormat::Fp32,
                                 cfg.tag_rope_mask, cfg.offset_attn_mask + m_off_b, mask0_addr[slot]));
             }
         };

@@ -2,6 +2,8 @@
 
 #include "cv84x6/jit_ops.hpp"
 
+#include <algorithm>
+
 namespace cv84x6::detail {
 
 // The input indices are absolute cells in the unified cache. Runs index the
@@ -36,6 +38,15 @@ inline bool causal_suffix(uint32_t rows, uint64_t cell, uint32_t bucket,
         mask += stride;
     }
     return true;
+}
+
+// Match fill_mask_rows_for_tokens' FP16 -inf to FP32 conversion.
+inline void fill_diagonal_mask(float* out) {
+    constexpr auto tile = GqaAttentionConfig::kMaskTile;
+    for (uint32_t r = 0; r < tile; ++r, out += tile) {
+        std::fill_n(out, r + 1u, 0.0f);
+        std::fill(out + r + 1u, out + tile, -1e9f);
+    }
 }
 
 } // namespace cv84x6::detail
