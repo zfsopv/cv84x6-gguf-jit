@@ -2172,6 +2172,7 @@ struct Cv84x6BackendContext {
         uint32_t kpool_packed_cap = 0;
     };
     std::unordered_map<const ggml_tensor*, QsaIdxMirror> qsa_idx_mirrors;
+    IonBuffer qsa_mask_ion;
     using ScoreKey = std::array<uint64_t, 5>;
     struct ShapeHash {
         template<size_t N>
@@ -2186,6 +2187,7 @@ struct Cv84x6BackendContext {
     // Sparse prefill changes physical indices every group, but not the operation shape.
     using SparseKey = std::array<uint64_t, 12>;
     detail::BoundedCache<SparseKey, UploadedCmdBuffer, ShapeHash> sparse_gdn_plans{64, 128u << 20};
+    detail::BoundedCache<SparseKey, UploadedCmdBuffer, ShapeHash> sparse_stage_plans{64, 96u << 20};
     detail::BoundedCache<SparseKey, UploadedCmdBuffer, ShapeHash> sparse_fa_plans{96, 96u << 20};
 
     // Reusable scratch ION buffers (grown on demand, mmap'd when opt_mmap_ion is ON)

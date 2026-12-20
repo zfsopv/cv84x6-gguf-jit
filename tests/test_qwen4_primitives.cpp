@@ -550,6 +550,37 @@ TEST_CASE(qsa_packed_pool_updates_preserve_aliases_padding_and_rewrites) {
     }
 }
 
+TEST_CASE(qsa_parallel_groups_match_serial_including_partial_last_group) {
+    constexpr uint32_t m = 139, pools = 81, k = 4, cap = 303;
+    std::vector<float> scores(m * pools);
+    std::vector<int32_t> ids(pools * k), tail(m * (k - 1));
+    std::mt19937 rng(192);
+    for (auto& v : scores) v = (rng() % 5) ? static_cast<float>(rng() % 7) : -1e9f;
+    for (auto& v : ids) v = rng() % (cap + 3);
+    for (auto& v : tail) v = rng() % (cap + 3);
+    detail::WorkerPool workers;
+    for (uint32_t count : {1u, 8u, 32u}) {
+        auto ref = qsa_select_top_k_groups(scores.data(), ids.data(), tail.data(), m, pools, k, 80, cap, count);
+        auto got = detail::select_qsa_groups(workers, scores.data(), ids.data(), tail.data(),
+                                              m, pools, k, 80, cap, count);
+        ASSERT_EQ(got.size(), ref.size());
+        for (size_t i = 0; i < got.size(); ++i) {
+            ASSERT_EQ(got[i].tok_begin, ref[i].tok_begin);
+            ASSERT_EQ(got[i].tok_count, ref[i].tok_count);
+            ASSERT_EQ(got[i].n_selected, ref[i].n_selected);
+            ASSERT_EQ(got[i].n_sel_aligned, ref[i].n_sel_aligned);
+            ASSERT_TRUE(got[i].cells == ref[i].cells);
+            ASSERT_TRUE(got[i].local_mask == ref[i].local_mask);
+            ASSERT_EQ(got[i].runs.size(), ref[i].runs.size());
+            for (size_t j = 0; j < got[i].runs.size(); ++j) {
+                ASSERT_EQ(got[i].runs[j].cell_start, ref[i].runs[j].cell_start);
+                ASSERT_EQ(got[i].runs[j].cell_len, ref[i].runs[j].cell_len);
+                ASSERT_EQ(got[i].runs[j].dst_offset, ref[i].runs[j].dst_offset);
+            }
+        }
+    }
+}
+
 int main() {
     return test_fw::run_all("test_qwen4_primitives");
 }
