@@ -754,6 +754,12 @@ struct Cv84x6BufferContext {
         half_terms = packed;
         return packed;
     }
+    // Cached packed BF16 conversion for F16 ViT linear weights (keyed by ViT structural_hash)
+    struct PackedVitF16Weights {
+        IonBuffer ion;
+        std::unordered_map<const ggml_tensor*, uint64_t> offsets;
+    };
+    std::unordered_map<uint64_t, PackedVitF16Weights> vit_f16_bf16_weights;
     // Cached host I32 d2t draft-to-target vocab mapping
     std::unordered_map<uint64_t, std::vector<int32_t>> d2t_host_cache;
     // Shadow 4-row [4, conv_dim] F32 conv state buffer (llama.cpp allocates 3 rows)
@@ -775,6 +781,7 @@ struct Cv84x6BufferContext {
         vit_pos_embd_host.clear();
         bf16_converted_weights.clear();
         half_terms.reset();
+        vit_f16_bf16_weights.clear();
         d2t_host_cache.clear();
         moe_aux_packs.clear();
         ple_conv_shadow.release();
@@ -3877,7 +3884,8 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
     // projections need separate output tensors for the pointwise stage.
     const bool fused_swiglu = ctx.opt_fused_swiglu &&
             std::all_of(g.layers.begin(), g.layers.end(), [](const auto& l) {
-                return ggml_is_quantized(l.w_gate->type) && ggml_is_quantized(l.w_up->type);
+                return l.w_gate && l.w_up && ggml_is_quantized(l.w_gate->type) &&
+                       ggml_is_quantized(l.w_up->type);
             });
     const bool alloc_gate_up = !fused_swiglu;
     NeuronLayout nlayout = plan_neuron_layout(M, g.hidden_size, max_ffn,
@@ -3964,8 +3972,9 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
         RepackedTensorInfo mi;
         auto bind_q = [&](const ggml_tensor* t, uint64_t& ow, uint64_t& oq, uint32_t& bits,
                           uint16_t& sym_zp, LayerPatchSlot slot) {
-            if (t && (t->type == GGML_TYPE_BF16 || t->type == GGML_TYPE_F16) &&
-                    g.has_output_norm && !g.has_lm_head && t->buffer == g.layers.front().attn_norm_w->buffer) {
+            if (t && t->buffer == g.layers.front().attn_norm_w->buffer &&
+                (t->type == GGML_TYPE_BF16 ||
+                 (t->type == GGML_TYPE_F16 && g.has_output_norm && !g.has_lm_head))) {
                 ow = wbuf0->offset_of(t);
                 if (t->type == GGML_TYPE_F16) {
                     auto& parts = plan.half_projections;
@@ -4945,6 +4954,13 @@ void fill_moe_attn_layer_cfg(const Cv84x6BackendContext& ctx,
     Cv84x6BufferContext* tmp_b = nullptr;
     RepackedTensorInfo mi;
     auto bind_q = [&](const ggml_tensor* t, uint64_t& ow, uint64_t& oq, uint32_t& bits, uint16_t& sym_zp) {
+        if (t && t->type == GGML_TYPE_BF16) {
+            ow = wbuf0->offset_of(t);
+            oq = 0;
+            bits = 16u;
+            sym_zp = 0;
+            return;
+        }
         if (!resolve_weight_meta(t, tmp_b, mi)) {
             throw std::runtime_error("cv84x6-ggml-moe: missing repacked weight meta");
         }
@@ -10408,6 +10424,81 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
         }
     }
 
+    // Pre-pack F16 ViT linear weights as BF16 on ION (Tag 17) once per model so F16 mmproj (e.g. WeMM-Omni) runs 4-core fused!
+    bool vit_has_f16_w = false;
+    for (const auto& l : g.layers) {
+        if (l.qkv_w->type == GGML_TYPE_F16 || l.o_w->type == GGML_TYPE_F16 ||
+            l.fc1_w->type == GGML_TYPE_F16 || l.fc2_w->type == GGML_TYPE_F16) {
+            vit_has_f16_w = true;
+            break;
+        }
+    }
+    if (!vit_has_f16_w && g.has_merger &&
+        (g.mm0_w->type == GGML_TYPE_F16 || g.mm1_w->type == GGML_TYPE_F16)) {
+        vit_has_f16_w = true;
+    }
+    uint64_t vit_f16_base_dev_addr = 0;
+    const std::unordered_map<const ggml_tensor*, uint64_t>* vit_f16_offs = nullptr;
+    if (vit_has_f16_w) {
+        bool found_f16 = false;
+        {
+            std::lock_guard<std::mutex> lk(wbuf->mu);
+            auto it = wbuf->vit_f16_bf16_weights.find(g.structural_hash);
+            if (it != wbuf->vit_f16_bf16_weights.end()) {
+                vit_f16_base_dev_addr = it->second.ion.device_addr();
+                vit_f16_offs = &it->second.offsets;
+                found_f16 = true;
+            }
+        }
+        if (!found_f16) {
+            std::vector<const ggml_tensor*> f16_tensors;
+            auto maybe_add = [&](const ggml_tensor* t) {
+                if (t && t->type == GGML_TYPE_F16) f16_tensors.push_back(t);
+            };
+            for (const auto& l : g.layers) {
+                maybe_add(l.qkv_w);
+                maybe_add(l.o_w);
+                maybe_add(l.fc1_w);
+                maybe_add(l.fc2_w);
+            }
+            if (g.has_merger) {
+                maybe_add(g.mm0_w);
+                maybe_add(g.mm1_w);
+            }
+            Cv84x6BufferContext::PackedVitF16Weights pack;
+            uint64_t cur_off = 0;
+            std::vector<uint8_t> staged;
+            for (const ggml_tensor* t : f16_tensors) {
+                if (pack.offsets.count(t)) continue;
+                auto wf32 = fetch_tensor_as_f32_flat(t);
+                const size_t nbytes = wf32.size() * sizeof(uint16_t);
+                const uint64_t off = align_up_sz(static_cast<size_t>(cur_off), 256u);
+                pack.offsets[t] = off;
+                staged.resize(static_cast<size_t>(off) + nbytes, 0);
+                f32_to_bf16_vec(wf32.data(), reinterpret_cast<uint16_t*>(staged.data() + off), wf32.size());
+                cur_off = off + nbytes;
+            }
+            pack.ion = rt->alloc_ion(align_up_sz(staged.size(), 4096u));
+            if (!staged.empty()) {
+                pack.ion.upload(staged.data(), staged.size(), 0);
+            }
+            std::lock_guard<std::mutex> lk(wbuf->mu);
+            auto [it, inserted] = wbuf->vit_f16_bf16_weights.try_emplace(g.structural_hash, std::move(pack));
+            vit_f16_base_dev_addr = it->second.ion.device_addr();
+            vit_f16_offs = &it->second.offsets;
+        }
+    }
+    auto vit_w_tag = [&](const ggml_tensor* t) -> uint8_t {
+        return (t && t->type == GGML_TYPE_F16 && vit_f16_offs) ? 17u : kTagLayerWeights;
+    };
+    auto vit_w_off = [&](const ggml_tensor* t) -> uint64_t {
+        if (t && t->type == GGML_TYPE_F16 && vit_f16_offs) {
+            auto it = vit_f16_offs->find(t);
+            if (it != vit_f16_offs->end()) return it->second;
+        }
+        return wbuf->offset_of(t);
+    };
+
     const uint64_t vit_key = g.structural_hash ^ (static_cast<uint64_t>(S) * 0x9e3779b97f4a7c15ULL);
     CachedVitPlan* vplan = nullptr;
     auto vit_it = ctx.vit_plans.find(vit_key);
@@ -10561,8 +10652,8 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
                 mm.offset_input = off_norm;
                 mm.tag_output = kTagActNeuron;
                 mm.offset_output = off_qkv;
-                mm.tag_weight = kTagLayerWeights;
-                mm.offset_weight = as_template ? 0ULL : wbuf->offset_of(l.qkv_w);
+                mm.tag_weight = vit_w_tag(l.qkv_w);
+                mm.offset_weight = as_template ? 0ULL : vit_w_off(l.qkv_w);
                 mm.has_bias = (l.qkv_b != nullptr);
                 mm.tag_bias = kTagLayerWeights;
                 mm.offset_bias = (as_template || !l.qkv_b) ? 0ULL : wbuf->offset_of(l.qkv_b);
@@ -10603,8 +10694,8 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
                 mm.offset_input = off_attn_out;
                 mm.tag_output = kTagActNeuron;
                 mm.offset_output = off_hidden;
-                mm.tag_weight = kTagLayerWeights;
-                mm.offset_weight = as_template ? 0ULL : wbuf->offset_of(l.o_w);
+                mm.tag_weight = vit_w_tag(l.o_w);
+                mm.offset_weight = as_template ? 0ULL : vit_w_off(l.o_w);
                 mm.has_bias = (l.o_b != nullptr);
                 mm.tag_bias = kTagLayerWeights;
                 mm.offset_bias = (as_template || !l.o_b) ? 0ULL : wbuf->offset_of(l.o_b);
@@ -10652,8 +10743,8 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
                 mm.offset_input = off_norm;
                 mm.tag_output = kTagActNeuron;
                 mm.offset_output = off_ffn_h;
-                mm.tag_weight = kTagLayerWeights;
-                mm.offset_weight = as_template ? 0ULL : wbuf->offset_of(l.fc1_w);
+                mm.tag_weight = vit_w_tag(l.fc1_w);
+                mm.offset_weight = as_template ? 0ULL : vit_w_off(l.fc1_w);
                 mm.has_bias = (l.fc1_b != nullptr);
                 mm.tag_bias = kTagLayerWeights;
                 mm.offset_bias = (as_template || !l.fc1_b) ? 0ULL : wbuf->offset_of(l.fc1_b);
@@ -10675,8 +10766,8 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
                 mm.offset_input = off_ffn_h;
                 mm.tag_output = kTagActNeuron;
                 mm.offset_output = off_hidden;
-                mm.tag_weight = kTagLayerWeights;
-                mm.offset_weight = as_template ? 0ULL : wbuf->offset_of(l.fc2_w);
+                mm.tag_weight = vit_w_tag(l.fc2_w);
+                mm.offset_weight = as_template ? 0ULL : vit_w_off(l.fc2_w);
                 mm.has_bias = (l.fc2_b != nullptr);
                 mm.tag_bias = kTagLayerWeights;
                 mm.offset_bias = (as_template || !l.fc2_b) ? 0ULL : wbuf->offset_of(l.fc2_b);
@@ -10731,15 +10822,15 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
             MultiCoreCmdBuffer cmd = *tmpl;
             cmd.patch_addresses(PatchRole::Weight, kTagLayerWeights, wbuf->offset_of(l.ln1_w), kVitSlotLn1W);
             if (l.ln1_b) cmd.patch_addresses(PatchRole::Bias, kTagLayerWeights, wbuf->offset_of(l.ln1_b), kVitSlotLn1B);
-            cmd.patch_addresses(PatchRole::Weight, kTagLayerWeights, wbuf->offset_of(l.qkv_w), kVitSlotQkvW);
+            cmd.patch_addresses(PatchRole::Weight, vit_w_tag(l.qkv_w), vit_w_off(l.qkv_w), kVitSlotQkvW);
             if (l.qkv_b) cmd.patch_addresses(PatchRole::Bias, kTagLayerWeights, wbuf->offset_of(l.qkv_b), kVitSlotQkvB);
-            cmd.patch_addresses(PatchRole::Weight, kTagLayerWeights, wbuf->offset_of(l.o_w), kVitSlotOW);
+            cmd.patch_addresses(PatchRole::Weight, vit_w_tag(l.o_w), vit_w_off(l.o_w), kVitSlotOW);
             if (l.o_b) cmd.patch_addresses(PatchRole::Bias, kTagLayerWeights, wbuf->offset_of(l.o_b), kVitSlotOB);
             cmd.patch_addresses(PatchRole::Weight, kTagLayerWeights, wbuf->offset_of(l.ln2_w), kVitSlotLn2W);
             if (l.ln2_b) cmd.patch_addresses(PatchRole::Bias, kTagLayerWeights, wbuf->offset_of(l.ln2_b), kVitSlotLn2B);
-            cmd.patch_addresses(PatchRole::Weight, kTagLayerWeights, wbuf->offset_of(l.fc1_w), kVitSlotFc1W);
+            cmd.patch_addresses(PatchRole::Weight, vit_w_tag(l.fc1_w), vit_w_off(l.fc1_w), kVitSlotFc1W);
             if (l.fc1_b) cmd.patch_addresses(PatchRole::Bias, kTagLayerWeights, wbuf->offset_of(l.fc1_b), kVitSlotFc1B);
-            cmd.patch_addresses(PatchRole::Weight, kTagLayerWeights, wbuf->offset_of(l.fc2_w), kVitSlotFc2W);
+            cmd.patch_addresses(PatchRole::Weight, vit_w_tag(l.fc2_w), vit_w_off(l.fc2_w), kVitSlotFc2W);
             if (l.fc2_b) cmd.patch_addresses(PatchRole::Bias, kTagLayerWeights, wbuf->offset_of(l.fc2_b), kVitSlotFc2B);
             cmds.push_back(std::move(cmd));
         }
@@ -10780,8 +10871,8 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
                 m0.offset_input = cur_off;
                 m0.tag_output = kTagActNeuron;
                 m0.offset_output = off_merge_h;
-                m0.tag_weight = kTagLayerWeights;
-                m0.offset_weight = wbuf->offset_of(g.mm0_w);
+                m0.tag_weight = vit_w_tag(g.mm0_w);
+                m0.offset_weight = vit_w_off(g.mm0_w);
                 m0.has_bias = (g.mm0_b != nullptr);
                 m0.tag_bias = kTagLayerWeights;
                 m0.offset_bias = g.mm0_b ? wbuf->offset_of(g.mm0_b) : 0ULL;
@@ -10798,8 +10889,8 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
                 m1.offset_input = off_merge_h;
                 m1.tag_output = kTagLogitsOut;
                 m1.offset_output = 0;
-                m1.tag_weight = kTagLayerWeights;
-                m1.offset_weight = wbuf->offset_of(g.mm1_w);
+                m1.tag_weight = vit_w_tag(g.mm1_w);
+                m1.offset_weight = vit_w_off(g.mm1_w);
                 m1.has_bias = (g.mm1_b != nullptr);
                 m1.tag_bias = kTagLayerWeights;
                 m1.offset_bias = g.mm1_b ? wbuf->offset_of(g.mm1_b) : 0ULL;
@@ -11064,6 +11155,9 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
     req.inputs.push_back({vplan->dyn_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0});
     if (g.has_patch_embed) {
         req.inputs.push_back({patch_w_dev_addr, make_tagged_addr(16u, 0), 0});
+    }
+    if (vit_has_f16_w && vit_f16_base_dev_addr != 0) {
+        req.inputs.push_back({vit_f16_base_dev_addr, make_tagged_addr(17u, 0), 0});
     }
     req.outputs.push_back({vplan->out_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
     vplan->cmd.fill_request(req);

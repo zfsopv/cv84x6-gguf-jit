@@ -190,7 +190,8 @@ static void emit_layer_inputs(MultiCoreCmdBuffer& cmd, const TransformerLayerCon
     if (cfg.is_gdn) {
         // 2. GDN input projections (all read `norm` -> shared-input fused multi-projection!)
         if (cfg.use_multi_proj && cfg.quant.qkv_bits != 16u && cfg.quant.z_bits != 16u &&
-            cfg.quant.alpha_bits != 16u && cfg.quant.beta_bits != 16u) {
+            (cfg.gdn_alpha_is_bf16 || cfg.quant.alpha_bits != 16u) &&
+            (cfg.gdn_beta_is_bf16 || cfg.quant.beta_bits != 16u)) {
             Dq2MultiMatMulConfig multi;
             multi.M = cfg.M;
             multi.K = cfg.hidden_size;
@@ -678,7 +679,8 @@ MultiCoreCmdBuffer detail::jit_layer_part_4core(const TransformerLayerConfig& cf
     const auto emit_linear = layer_projection(cmd, cfg, next_msg);
 
     // 7 + 8. Gate & Up projections + SwiGLU (fused in-LMEM when enabled!)
-    if (cfg.use_fused_swiglu && (cfg.ffn_size % 64u) == 0) {
+    if (cfg.use_fused_swiglu && (cfg.ffn_size % 64u) == 0 &&
+        cfg.quant.gate_bits != 16u && cfg.quant.up_bits != 16u) {
         Dq2FusedSwiGluConfig fsg;
         fsg.M = cfg.M;
         fsg.K = cfg.hidden_size;
