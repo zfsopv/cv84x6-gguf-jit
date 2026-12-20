@@ -12,6 +12,32 @@
 
 using namespace cv84x6;
 
+TEST_CASE(test_gqa_partial_kv_tile) {
+    for (uint32_t m : {1u, 8u}) {
+        uint32_t full = 0, extra = 0;
+        for (uint32_t rows : {2048u, 2112u, 2176u, 2240u, 2304u}) {
+            MultiCoreCmdBuffer cmd(1);
+            GqaAttentionConfig a;
+            a.M = m;
+            a.kv_bucket = a.max_seq = rows;
+            a.n_heads = 16;
+            a.n_kv_heads = 2;
+            a.head_dim = 256;
+            a.skip_kv_write = true;
+            emit_gqa_attention_4core(cmd, a);
+            const auto n = cmd.core(0).gdma_cmd_count();
+            if (rows == 2048u) full = n;
+            else if (rows == 2112u) {
+                // One more K, V and mask transfer for each attention sweep.
+                extra = n - full;
+                ASSERT_EQ(extra, 3u * (m == 1u ? a.n_kv_heads : a.n_heads));
+            } else {
+                ASSERT_EQ(n, full + extra);
+            }
+        }
+    }
+}
+
 TEST_CASE(test_rmsnorm_swiglu_resadd_4core) {
     for (uint32_t M : {1u, 17u, 64u}) {
         MultiCoreCmdBuffer cmd;
