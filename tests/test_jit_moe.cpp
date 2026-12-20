@@ -2,6 +2,7 @@
 #include "cv84x6/gguf.hpp"
 #include "test_framework.hpp"
 #include "../src/bounded_cache.hpp"
+#include "../src/moe_program.hpp"
 #include "../src/parallel.hpp"
 
 #include <atomic>
@@ -14,6 +15,65 @@
 #include <vector>
 
 using namespace cv84x6;
+
+TEST_CASE(moe_prefill_tag_rebasing_preserves_addresses_and_shape) {
+    using namespace cv84x6::detail;
+    auto key = [](uint64_t delta, bool recurrent, bool multi, bool change_weight, bool change_eps) {
+        TransformerLayerConfig c;
+        c.is_gdn = c.quant.is_gdn = recurrent;
+        c.fa_per_stream_kv_read = multi;
+        c.rms_eps = change_eps ? 1e-5f : 1e-6f;
+        auto& w = c.weights;
+        w.attn_norm_w = delta;
+        w.ffn_norm_w = delta + 128;
+        w.q_w = w.k_w = w.v_w = w.o_w = w.qkv_w = w.z_w = w.ssm_out_w = delta + 4096;
+        w.q_q = w.k_q = w.v_q = w.o_q = w.qkv_q = w.z_q = w.ssm_out_q = delta + 8192;
+        w.q_norm_w = w.k_norm_w = w.ssm_norm_w = w.neg_a = w.dt_bias = delta + 512;
+        w.alpha_w = w.alpha_q = w.beta_w = w.beta_q = delta + 1024;
+        if (change_weight) w.ffn_norm_w += 64;
+        c.gdn_conv_layer_offset = delta + 256;
+        c.gdn_rec_layer_offset = delta + 768;
+        c.kv_k_layer_offset = delta + 256;
+        c.kv_v_layer_offset = delta + 768;
+        MoeRouterConfig r;
+        r.tag_weight = 13;
+        r.offset_weight = delta * 2 + 96;
+        uint64_t conv = delta * 2;
+        MoeProgramBases shifts;
+        const auto k = MoeProgramKey::attention(c, r, conv, shifts);
+        MultiFullnetRequest req;
+        for (uint8_t tag = 4; tag < 24; ++tag) {
+            req.inputs.push_back({0x800000000ULL, make_tagged_addr(tag, 0), 0});
+        }
+        shifts.bind(req);
+        const auto base = [&](uint8_t tag) { return req.inputs[tag - 4].user_addr - 0x800000000ULL; };
+        ASSERT_EQ(base(kTagActNeuron), 0u);
+        ASSERT_EQ(base(23), 0u);
+        ASSERT_EQ(base(kTagLayerWeights) + w.attn_norm_w, delta);
+        ASSERT_EQ(base(13) + r.offset_weight, delta * 2 + 96);
+        if (recurrent) {
+            ASSERT_EQ(base(13) + conv, delta * 2);
+            ASSERT_EQ(base(kTagGdnRecState) + c.gdn_rec_layer_offset, delta + 768);
+        } else {
+            ASSERT_EQ(base(kTagKvKWrite) + c.kv_k_layer_offset, delta + 256);
+            ASSERT_EQ(base(kTagKvVRead) + c.kv_v_layer_offset, delta + 768);
+            if (multi) ASSERT_EQ(base(kTagKvVRead), 0u);
+        }
+        return k;
+    };
+    for (bool gdn : {false, true}) {
+        auto initial = key(0, gdn, false, false, false);
+        ASSERT_TRUE(initial == key(0x100010000ULL, gdn, false, false, false));
+        ASSERT_TRUE(!(initial == key(4096, gdn, false, true, false)));
+        ASSERT_TRUE(!(initial == key(4096, gdn, false, false, true)));
+    }
+    ASSERT_TRUE(!(key(0, false, true, false, false) == key(4096, false, true, false, false)));
+    MoeFfnPrefillConfig shared;
+    uint64_t shift = 0;
+    auto k = MoeProgramKey::shared(shared, shift);
+    shared.shexp_up_bits = 4;
+    ASSERT_TRUE(!(k == MoeProgramKey::shared(shared, shift)));
+}
 
 TEST_CASE(moe_route_tokens_softmax_sigmoid_bias_renorm_buckets) {
     // 1. Softmax + renorm (Qwen3 / Qwen3.6 style)

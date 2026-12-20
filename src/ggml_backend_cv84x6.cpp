@@ -4,6 +4,7 @@
 #include "qsa_pool.hpp"
 #include "static_program.hpp"
 #include "layer_bindings.hpp"
+#include "moe_program.hpp"
 #include "cv84x6/ggml_backend.hpp"
 #include "cv84x6/ggml_graph_plan.hpp"
 #include "cv84x6/gguf.hpp"
@@ -2160,6 +2161,12 @@ struct CachedMoePrefillAttnPlan {
     Owner prefill_owner{};
     using Program = std::shared_ptr<const detail::StaticProgram>;
     std::vector<Program> attn_router_cmds;
+    std::vector<detail::MoeProgramBases> attn_bases;
+    std::vector<uint64_t> shared_bases;
+    void bind_prefill(size_t li, MultiFullnetRequest& req) const {
+        attn_bases[li].bind(req);
+        attn_router_cmds[li]->fill_request(req);
+    }
     std::vector<MultiCoreCmdBuffer> cb_tails;
     std::vector<Program> shexp_cmds; // Static per-layer SharedExp (launched async before routing!)
     detail::StaticProgram head_cmd;                // Optional M=B batched OutputNorm + lm_head (for CB B=2..8)
@@ -4741,13 +4748,8 @@ void fill_moe_attn_layer_cfg(const Cv84x6BackendContext& ctx,
     tcfg.weights = woff;
 }
 
-void emit_moe_layer_router_step(MultiCoreCmdBuffer& cmd,
-                                const MatchedLlmGraph& g,
-                                size_t i,
-                                uint32_t M,
-                                const NeuronLayout& nlayout,
-                                const MoeAuxPack& aux,
-                                uint16_t& msg) {
+MoeRouterConfig moe_router_config(const MatchedLlmGraph& g, size_t i, uint32_t M,
+                                    const NeuronLayout& nlayout, const MoeAuxPack& aux) {
     const auto& l = g.layers[i];
     const auto& ao = aux.layers[i];
     MoeRouterConfig rc;
@@ -4781,6 +4783,17 @@ void emit_moe_layer_router_step(MultiCoreCmdBuffer& cmd,
         rc.offset_scale_zp = rm.q_offset;
     }
     rc.emit_end_barrier = true;
+    return rc;
+}
+
+void emit_moe_layer_router_step(MultiCoreCmdBuffer& cmd,
+                                const MatchedLlmGraph& g,
+                                size_t i,
+                                uint32_t M,
+                                const NeuronLayout& nlayout,
+                                const MoeAuxPack& aux,
+                                uint16_t& msg) {
+    MoeRouterConfig rc = moe_router_config(g, i, M, nlayout, aux);
     rc.barrier_msg_id = msg;
     msg = static_cast<uint16_t>(0x18 + ((msg - 0x18 + 1) & 0x3F));
     emit_moe_router_4core(cmd, rc);
@@ -7265,6 +7278,8 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
         p.fa_per_token_kv_write = cb.fa_per_token_kv_write;
         p.attn_router_cmds.resize(n_layers);
         p.shexp_cmds.resize(n_layers);
+        p.attn_bases.resize(n_layers);
+        p.shared_bases.resize(n_layers);
 
         // Recurrent layers and shared experts have no dependency on the KV
         // window. Share their immutable programs with a live, compatible plan.
@@ -7278,53 +7293,102 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             if (other.prefill_owner != p.prefill_owner || other.attn_router_cmds.size() != n_layers)
                 continue;
             for (size_t i = 0; i < n_layers; ++i) {
-                if (g.layers[i].is_gdn) p.attn_router_cmds[i] = other.attn_router_cmds[i];
+                if (g.layers[i].is_gdn) {
+                    p.attn_router_cmds[i] = other.attn_router_cmds[i];
+                    p.attn_bases[i] = other.attn_bases[i];
+                }
             }
             p.shexp_cmds = other.shexp_cmds;
+            p.shared_bases = other.shared_bases;
             break;
         }
-        std::vector<size_t> pending;
-        for (size_t i = 0; i < n_layers; ++i) {
-            if (!p.attn_router_cmds[i]) pending.push_back(i);
-        }
-        // Compile at most four layers at once, then upload from the submitting
-        // thread. This bounds host scratch and keeps bmlib calls serialized.
-        for (size_t base = 0; base < pending.size(); base += kCoreNum) {
-            const size_t count = std::min<size_t>(kCoreNum, pending.size() - base);
-            std::array<MultiCoreCmdBuffer, kCoreNum> attn, shared;
-            g_thread_pool().parallel_for(count, 1, [&](size_t begin, size_t end) {
-                for (size_t j = begin; j < end; ++j) {
-                    const size_t i = pending[base + j];
-                    auto& cmd = attn[j];
-                    cmd = MultiCoreCmdBuffer(rt->topology());
-                    uint16_t msg = 0x18;
-                    TransformerLayerConfig tcfg;
-                    fill_moe_attn_layer_cfg(ctx, g, i, cur_M, kv_bucket, max_seq,
-                                            n_heads, n_kv_heads, head_dim, rotary_dim,
-                                            nlayout, rlayout, wbuf0, kv_buf, rec_buf,
-                                            aux, gdn_conv4_layer_offs[i], cb, tcfg);
-                    emit_transformer_attn_and_resnorm_4core(cmd, tcfg, msg);
-                    emit_moe_layer_router_step(cmd, g, i, cur_M, nlayout, aux, msg);
-                    cmd.finalize();
-                    if (g.layers[i].is_gdn) {
-                        cmd.patch_addresses(PatchRole::Weight, 13u, aux.layers[i].gdn_conv_w_off, kSlotGdnConvW);
-                    }
-                    if (static_shexp && moe_w[i].has_shared && !p.shexp_cmds[i]) {
-                        const auto sc = shared_expert_config(g, i, moe_w[i], cur_M, nlayout, mscratch);
-                        auto& shc = shared[j];
-                        shc = MultiCoreCmdBuffer(rt->topology());
-                        emit_moe_shared_expert_prefill_4core(shc, sc);
-                        shc.finalize();
-                    }
-                }
-            });
-            for (size_t j = 0; j < count; ++j) {
-                const size_t i = pending[base + j];
-                p.attn_router_cmds[i] = detail::StaticProgram::share(*rt, attn[j], ctx.opt_mmap_ion);
-                if (static_shexp && moe_w[i].has_shared && !p.shexp_cmds[i]) {
-                    p.shexp_cmds[i] = detail::StaticProgram::share(*rt, shared[j], ctx.opt_mmap_ion);
+        // An attention/router or shared-expert submission has independent
+        // address tags. Compile and upload once per distinct relative layout.
+        // A layer with even one different offset gets its own program.
+        const bool rebase = !env_flag("CV84X6_MOE_NO_REBASE");
+        using Key = detail::MoeProgramKey;
+        using Program = CachedMoePrefillAttnPlan::Program;
+        struct Attn {
+            TransformerLayerConfig t;
+            MoeRouterConfig r;
+            uint64_t conv;
+        };
+        std::vector<Attn> attn(n_layers);
+        std::vector<MoeFfnPrefillConfig> shared(n_layers);
+        auto compile = [&](std::vector<Program>& programs, auto prepare, auto emit) {
+            std::vector<Key> keys;
+            std::vector<size_t> unique, owner(n_layers, n_layers);
+            for (size_t i = 0; i < n_layers; ++i) {
+                if (programs[i]) continue;
+                Key key;
+                if (!prepare(i, key)) continue;
+                const auto it = rebase ? std::find(keys.begin(), keys.end(), key) : keys.end();
+                if (it == keys.end()) {
+                    keys.push_back(std::move(key));
+                    unique.push_back(i);
+                } else {
+                    owner[i] = unique[it - keys.begin()];
                 }
             }
+            // Bound host memory in the heterogeneous case. bmlib uploads
+            // stay serialized on the submitting thread.
+            size_t bytes = 0;
+            for (size_t base = 0; base < unique.size(); base += kCoreNum) {
+                const size_t count = std::min<size_t>(kCoreNum, unique.size() - base);
+                std::array<MultiCoreCmdBuffer, kCoreNum> cmds;
+                g_thread_pool().parallel_for(count, 1, [&](size_t begin, size_t end) {
+                    for (size_t j = begin; j < end; ++j) {
+                        cmds[j] = MultiCoreCmdBuffer(rt->topology());
+                        emit(unique[base + j], cmds[j]);
+                    }
+                });
+                for (size_t j = 0; j < count; ++j) {
+                    auto& prog = programs[unique[base + j]];
+                    prog = detail::StaticProgram::share(*rt, cmds[j], ctx.opt_mmap_ion);
+                    bytes += prog->storage.size();
+                }
+            }
+            size_t reused = 0;
+            for (size_t i = 0; i < n_layers; ++i) {
+                if (owner[i] == n_layers) continue;
+                programs[i] = programs[owner[i]];
+                ++reused;
+            }
+            if (env_flag("CV84X6_MOE_PROFILE") && !unique.empty()) {
+                std::fprintf(stderr, "[cv84x6-moe-plan] %s M=%u kv=%u unique=%zu reused=%zu bytes=%zu\n",
+                             &programs == &p.shexp_cmds ? "shared" : "attn", cur_M, kv_bucket,
+                             unique.size(), reused, bytes);
+            }
+        };
+        compile(p.attn_router_cmds, [&](size_t i, Key& key) {
+            auto& x = attn[i];
+            fill_moe_attn_layer_cfg(ctx, g, i, cur_M, kv_bucket, max_seq,
+                                    n_heads, n_kv_heads, head_dim, rotary_dim,
+                                    nlayout, rlayout, wbuf0, kv_buf, rec_buf,
+                                    aux, gdn_conv4_layer_offs[i], cb, x.t);
+            x.r = moe_router_config(g, i, cur_M, nlayout, aux);
+            x.conv = aux.layers[i].gdn_conv_w_off;
+            if (rebase) key = Key::attention(x.t, x.r, x.conv, p.attn_bases[i]);
+            return true;
+        }, [&](size_t i, MultiCoreCmdBuffer& cmd) {
+            auto& x = attn[i];
+            uint16_t msg = 0x18;
+            emit_transformer_attn_and_resnorm_4core(cmd, x.t, msg);
+            x.r.barrier_msg_id = msg;
+            emit_moe_router_4core(cmd, x.r);
+            cmd.finalize();
+            if (x.t.is_gdn) cmd.patch_addresses(PatchRole::Weight, 13u, x.conv, kSlotGdnConvW);
+        });
+        if (static_shexp) {
+            compile(p.shexp_cmds, [&](size_t i, Key& key) {
+                if (!moe_w[i].has_shared) return false;
+                shared[i] = shared_expert_config(g, i, moe_w[i], cur_M, nlayout, mscratch);
+                if (rebase) key = Key::shared(shared[i], p.shared_bases[i]);
+                return true;
+            }, [&](size_t i, MultiCoreCmdBuffer& cmd) {
+                emit_moe_shared_expert_prefill_4core(cmd, shared[i]);
+                cmd.finalize();
+            });
         }
         return p;
     };
@@ -7473,7 +7537,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             if (launched_static_sh) {
                 MultiFullnetRequest sreq;
                 sreq.inputs.push_back({ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
-                sreq.inputs.push_back({wbuf0->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
+                sreq.inputs.push_back({wbuf0->base_addr + plan->shared_bases[i], make_tagged_addr(kTagLayerWeights, 0), 0});
                 plan->shexp_cmds[i]->fill_request(sreq);
                 rt->launch_async(sreq);
                 ctx.stats.multi_fullnet_launches++;
@@ -7740,7 +7804,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                     }
                 }
                 req.outputs.push_back({ctx.router_ion.device_addr(), make_tagged_addr(11u, 0), 0});
-                plan->attn_router_cmds[li]->fill_request(req);
+                plan->bind_prefill(li, req);
                 return req;
             };
             run_moe_prefill_chunk(tok_list, plan, make_ms_req);
@@ -7818,7 +7882,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                     req.inputs.push_back({kv_buf->base_addr + kv_write_shift, make_tagged_addr(kTagKvVWrite, 0), 0});
                 }
                 req.outputs.push_back({ctx.router_ion.device_addr(), make_tagged_addr(11u, 0), 0});
-                plan->attn_router_cmds[li]->fill_request(req);
+                plan->bind_prefill(li, req);
                 return req;
             };
             run_moe_prefill_chunk(tok_list, plan, make_attn_req);
@@ -7854,7 +7918,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                 req.inputs.push_back({kv_buf->base_addr, make_tagged_addr(kTagKvVWrite, 0), 0});
             }
             req.outputs.push_back({ctx.router_ion.device_addr(), make_tagged_addr(11u, 0), 0});
-            tmp_plan.attn_router_cmds[li]->fill_request(req);
+            tmp_plan.bind_prefill(li, req);
             return req;
         };
         run_moe_prefill_chunk(tok_list, &tmp_plan, make_mixed_req);
