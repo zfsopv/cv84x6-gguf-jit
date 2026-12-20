@@ -2164,6 +2164,12 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
                 if (n->op == GGML_OP_SET_ROWS && n->src[0] && n->src[1] && n->src[2] &&
                     n->src[1]->type == GGML_TYPE_I64 && n->src[2]->type == GGML_TYPE_F32 &&
                     strip_views(n->src[0], /*strip_cont=*/true) == out.output_norm_tensor) {
+                    if (n->src[0]->ne[0] != out.output_norm_tensor->ne[0] ||
+                        n->src[0]->ne[0] != n->src[2]->ne[0] ||
+                        ggml_nrows(n->src[0]) != ggml_nrows(out.output_norm_tensor) ||
+                        ggml_nelements(n->src[1]) != ggml_nrows(out.output_norm_tensor) ||
+                        !ggml_is_contiguous(n->src[1])) return false;
+                    out.h_nextn_write_idx = i;
                     out.h_nextn_dev = strip_views(n->src[2], /*strip_cont=*/false);
                     out.h_nextn_dev_idxs = n->src[1];
                     // If only views/reshapes/this SET_ROWS follow out.last_node_idx, absorb them cleanly!

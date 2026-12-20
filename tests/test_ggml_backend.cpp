@@ -1589,6 +1589,21 @@ TEST_CASE(match_multirow_backend_sampling_and_unhandled_tail) {
         ASSERT_TRUE(m_sm.has_unhandled_tail);
         ASSERT_TRUE(m_sm.sampled_rows.empty());
         ASSERT_EQ(m_sm.logits_tensor, logits);
+        ASSERT_EQ(m_sm.h_nextn_write_idx, -1);
+
+        // A mixed sampler tail must preserve the exact hidden-state write
+        // (and leave the remaining sampling nodes for normal execution).
+        auto* dev = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, normed->ne[0], B + 1);
+        auto* idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, B);
+        auto* scatter = ggml_set_rows(ctx, dev, ggml_reshape_2d(ctx, normed, normed->ne[0], B), idxs);
+        ggml_build_forward_expand(gf, scatter);
+        MatchedLlmGraph mixed;
+        ASSERT_TRUE(match_transformer_llm_graph(gf, mixed));
+        ASSERT_TRUE(mixed.has_unhandled_tail);
+        ASSERT_TRUE(mixed.h_nextn_write_idx > mixed.last_node_idx);
+        ASSERT_EQ(ggml_graph_node(gf, mixed.h_nextn_write_idx), scatter);
+        ASSERT_EQ(mixed.h_nextn_dev, dev);
+        ASSERT_EQ(mixed.h_nextn_dev_idxs, idxs);
 
         ggml_free(ctx);
     }

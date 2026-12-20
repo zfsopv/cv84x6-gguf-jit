@@ -5432,7 +5432,11 @@ struct NextTokenRows {
         const size_t row_bytes = static_cast<size_t>(g.hidden_size) * sizeof(float);
         if (g.h_nextn_dev != nullptr && g.h_nextn_dev_idxs != nullptr) {
             ctx.host_h_idxs_buf.resize(n_rows);
-            if (read_tensor_to_host(g.h_nextn_dev_idxs, ctx.host_h_idxs_buf.data(), n_rows * sizeof(int64_t))) {
+            if (ggml_nelements(g.h_nextn_dev_idxs) != n_rows ||
+                !read_tensor_to_host(g.h_nextn_dev_idxs, ctx.host_h_idxs_buf.data(), n_rows * sizeof(int64_t))) {
+                throw std::runtime_error("invalid target hidden row indices");
+            }
+            {
                 auto* hbuf = g.h_nextn_dev->buffer ? g_buf_reg().find(g.h_nextn_dev->buffer) : nullptr;
                 const uint64_t max_rows = static_cast<uint64_t>(g.h_nextn_dev->ne[1]);
                 if (hbuf) {
@@ -5466,6 +5470,8 @@ struct NextTokenRows {
                         std::memcpy(dst_base + static_cast<uint64_t>(dst_r) * stride_b,
                                     norm_f32 + static_cast<size_t>(r) * g.hidden_size, row_bytes);
                     }
+                } else {
+                    throw std::runtime_error("missing target hidden row destination");
                 }
             }
         }
@@ -12201,6 +12207,7 @@ const CachedCgraphLlmEntry& insert_cgraph_llm_cache(Cv84x6BackendContext& ctx,
     add_probe(0);
     if (prefix_end > 0) add_probe(prefix_end - 1);
     add_probe(n_nodes - 1);
+    add_probe(e.matched.h_nextn_write_idx);
     if (e.matched.last_node_idx >= 0) add_probe(e.matched.last_node_idx);
     // Probe first FA, GDN, SSM_CONV, FILL, state CPY, and non-embedding GET_ROWS nodes so
     // rs_head/rs_zero/rs_in_place/n_streams changes NEVER alias across slots!
@@ -12470,6 +12477,10 @@ enum ggml_status cv84x6_backend_graph_compute(ggml_backend_t backend, ggml_cgrap
                         }
                     }
                     for (int i = tail_start; i < n_nodes; ++i) {
+                        // A sampler can leave part of the tail on the host. The
+                        // target already scattered the normalized rows. Replaying
+                        // this SET_ROWS from a virtual reshape overwrites them.
+                        if (i == llm.h_nextn_write_idx && !llm.has_hc && !llm.has_ple) continue;
                         auto tst = execute_single_op_fallback(ggml_graph_node(cgraph, i));
                         if (tst != GGML_STATUS_SUCCESS) return tst;
                     }

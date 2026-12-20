@@ -267,6 +267,7 @@ struct MatchedLlmGraph {
     const ggml_tensor* h_nextn_tensor = nullptr;     // Pre-crop output_norm tensor (res->t_h_nextn)
     const ggml_tensor* h_nextn_dev = nullptr;        // Persistent h_nextn_dev [H, n_batch+n_seq_max] F32 on device
     const ggml_tensor* h_nextn_dev_idxs = nullptr;   // I64 [M] batch_idxs for h_nextn_dev scatter
+    int h_nextn_write_idx = -1; // SET_ROWS already executed by the fused target, even with a sampler tail
 
     bool has_lm_head = false;
     const ggml_tensor* lm_head_w = nullptr;
