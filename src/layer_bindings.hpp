@@ -10,6 +10,12 @@
 
 namespace cv84x6::detail {
 
+// The QKV and O/FFN programs of an FA layer are independent of the KV span.
+// Their existing end barriers permit separate ordered queue submissions.
+enum class LayerPart { Whole, Qkv, Attention, Output, OutputNorm, Recurrent, Ffn };
+MultiCoreCmdBuffer jit_layer_part_4core(const TransformerLayerConfig& cfg, LayerPart part,
+                                       uint32_t num_cores, uint32_t core_start);
+
 // A layer's DMA descriptors refer to a logical slot and role. A projection
 // uses one slot twice (weights and scales). Preserve tags for multi-stream KV.
 struct LayerBindings {

@@ -1156,6 +1156,49 @@ TEST_CASE(test_ncore_ops_and_layers_1_2_4_cores) {
 
                 MultiCoreCmdBuffer cmd = jit_transformer_layer_4core(cfg, nc);
                 ASSERT_EQ(cmd.num_cores(), nc);
+                if (M == 512u) {
+                    using detail::LayerPart;
+                    const auto ffn = detail::jit_layer_part_4core(cfg, LayerPart::Ffn, nc, 0);
+                    auto other = cfg;
+                    other.is_gdn = other.quant.is_gdn = !cfg.is_gdn;
+                    other.quant.q_bits = other.quant.qkv_bits = 6;
+                    other.quant.o_bits = other.quant.ssm_out_bits = 5;
+                    const auto alternate = detail::jit_layer_part_4core(other, LayerPart::Ffn, nc, 0);
+                    for (uint32_t c = 0; c < nc; ++c) {
+                        ASSERT_TRUE(ffn.core(c).gdma_bytes() == alternate.core(c).gdma_bytes());
+                        ASSERT_TRUE(ffn.core(c).bdc_bytes() == alternate.core(c).bdc_bytes());
+                    }
+                    if (is_gdn) {
+                        const auto gdn = detail::jit_layer_part_4core(cfg, LayerPart::Recurrent, nc, 0);
+                        ASSERT_EQ(cmd.patch_table().size(), gdn.patch_table().size() + ffn.patch_table().size());
+                    } else {
+                        const auto out = detail::jit_layer_part_4core(cfg, LayerPart::Output, nc, 0);
+                        const auto norm = detail::jit_layer_part_4core(cfg, LayerPart::OutputNorm, nc, 0);
+                        ASSERT_EQ(out.patch_table().size(), norm.patch_table().size() + ffn.patch_table().size());
+                    }
+                }
+                if (!is_gdn && M == 512u) {
+                    using detail::LayerPart;
+                    const auto qkv = detail::jit_layer_part_4core(cfg, LayerPart::Qkv, nc, 0);
+                    const auto fa = detail::jit_layer_part_4core(cfg, LayerPart::Attention, nc, 0);
+                    const auto out = detail::jit_layer_part_4core(cfg, LayerPart::Output, nc, 0);
+                    // Neither projection may depend on max_seq, mask shape or KV span.
+                    auto wide = cfg;
+                    wide.kv_bucket = 2048;
+                    wide.max_seq *= 2;
+                    wide.fa_causal_suffix = true;
+                    wide.rope_mask = plan_rope_mask_layout(M, R, wide.kv_bucket, true);
+                    const auto q2 = detail::jit_layer_part_4core(wide, LayerPart::Qkv, nc, 0);
+                    const auto o2 = detail::jit_layer_part_4core(wide, LayerPart::Output, nc, 0);
+                    for (uint32_t c = 0; c < nc; ++c) {
+                        ASSERT_TRUE(qkv.core(c).gdma_bytes() == q2.core(c).gdma_bytes());
+                        ASSERT_TRUE(qkv.core(c).bdc_bytes() == q2.core(c).bdc_bytes());
+                        ASSERT_TRUE(out.core(c).gdma_bytes() == o2.core(c).gdma_bytes());
+                        ASSERT_TRUE(out.core(c).bdc_bytes() == o2.core(c).bdc_bytes());
+                        ASSERT_EQ(cmd.core(c).patch_slots().size(), qkv.core(c).patch_slots().size() +
+                                  fa.core(c).patch_slots().size() + out.core(c).patch_slots().size());
+                    }
+                }
                 if (M == 64u) {
                     auto native = cfg;
                     native.use_multi_proj = true;
