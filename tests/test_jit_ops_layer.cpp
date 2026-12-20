@@ -268,6 +268,29 @@ TEST_CASE(test_decode_rows_require_disjoint_writes_and_literal_masks) {
     ASSERT_EQ(detail::DecodeRows::make(2, 8, dst, nullptr, 6).rows, 0u);
 }
 
+TEST_CASE(test_unified_kv_dense_permutation_after_slot_reuse) {
+    detail::KvPositions pos;
+    ASSERT_TRUE(!pos.update(16, {0, 1}, {0, 1}));
+    ASSERT_TRUE(pos.update(16, {2, 3}, {0, 1}));
+    ASSERT_TRUE(pos.update(16, {0, 1}, {2, 3}));
+    const int64_t dst[] = {4};
+    const uint16_t mask[] = {0, 0, 0, 0, 0};
+    const int32_t cells[] = {0, 1, 2, 3, 4};
+    ASSERT_TRUE(!detail::displaced_slice(cells, 5));
+    // The latest append is in order but the prefix still needs gathering.
+    ASSERT_TRUE(pos.update(16, {4}, {4}));
+    auto plan = detail::DecodeRows::make(1, 16, dst, mask, 5, cells, 1);
+    plan.chronological(pos.at);
+    ASSERT_TRUE(plan.cells == std::vector<uint32_t>({2, 3, 0, 1, 4}));
+    ASSERT_TRUE(!pos.update(16, {0, 1, 2, 3}, {0, 1, 2, 3}));
+    ASSERT_TRUE(pos.update(16, {1}, {3}));
+    ASSERT_TRUE(!pos.update(8, {2}, {2}));
+    ASSERT_EQ(pos.at[1], -1);
+    pos.clear();
+    ASSERT_TRUE(pos.at.empty());
+    ASSERT_EQ(pos.shifted, 0u);
+}
+
 TEST_CASE(test_unified_kv_holes_keep_logical_order_and_mask) {
     constexpr uint16_t z = 0xfc00u;
     const int32_t map[] = {2, 3, 7, 8, 0, 1, 9, -1};

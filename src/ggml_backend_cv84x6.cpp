@@ -707,19 +707,16 @@ struct Cv84x6BufferContext {
     std::unordered_map<uint64_t, KvTensorLayout> kv_layouts;
     // Positions belong to the physical cache, not to a particular graph,
     // slot or backend instance. State imported via GGML has no such map.
-    std::vector<int32_t> kv_positions;
-    void remember_positions(uint32_t capacity, const std::vector<int64_t>& writes,
+    detail::KvPositions kv_positions;
+    bool remember_positions(uint32_t capacity, const std::vector<int64_t>& writes,
                             const std::vector<int32_t>& positions) {
         std::lock_guard<std::mutex> lk(mu);
-        if (kv_positions.size() != capacity) kv_positions.assign(capacity, -1);
-        // k_idxs already validated against the single KV stream. For M-RoPE
-        // use the temporal axis only (non-unique positions stay unordered).
-        for (size_t i = 0; i < writes.size(); ++i) kv_positions[writes[i]] = positions[i];
+        return kv_positions.update(capacity, writes, positions);
     }
     void order_rows(detail::DecodeRows& view, std::vector<uint32_t>* columns = nullptr) {
         if (!view.rows) return;
         std::lock_guard<std::mutex> lk(mu);
-        view.chronological(kv_positions, columns);
+        view.chronological(kv_positions.at, columns);
     }
     // Registered GDN conv_states_all (r_l) layouts for transparent 4-row shadow state save/restore
     std::unordered_map<uint64_t, GdnConvTensorLayout> gdn_conv_layouts;
@@ -1018,9 +1015,6 @@ void cv84x6_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tens
     if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
         std::lock_guard<std::mutex> lk(ctx->mu);
         ctx->half_terms.reset();
-    } else {
-        std::lock_guard<std::mutex> lk(ctx->mu);
-        ctx->kv_positions.clear();
     }
 #endif
     std::vector<uint8_t> zeros(std::min<size_t>(size, 4ULL * 1024ULL * 1024ULL), value);
@@ -1035,6 +1029,7 @@ void cv84x6_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tens
     {
         std::lock_guard<std::mutex> lk(ctx->mu);
         ctx->host_shadows.erase(ctx->offset_of(tensor));
+        ctx->kv_positions.clear();
 #ifdef CV84X6_ENABLE_BMLIB
         if (ctx->gdn_conv4_shadow.valid() && value == 0) {
             bool cleared_slice = false;
@@ -3773,9 +3768,9 @@ bool try_materialize_pending_logits(Cv84x6BufferContext* bctx, uint64_t base_off
 
 static detail::DecodeRows compact_decode_rows(const Cv84x6BackendContext& ctx, uint32_t batch,
                                               uint32_t streams, uint32_t max_seq, uint32_t cols,
-                                              bool mapped, uint32_t slices) {
+                                              bool mapped, uint32_t slices, bool shifted) {
     if (streams != 1 || !cols ||
-        (batch == 1 && (!mapped || !detail::displaced_slice(ctx.host_kv_rows_buf.data(), cols))) ||
+        (batch == 1 && !shifted && (!mapped || !detail::displaced_slice(ctx.host_kv_rows_buf.data(), cols))) ||
         env_flag("CV84X6_NO_COMPACT_KV")) return {};
     return detail::DecodeRows::make(batch, max_seq, ctx.host_kidxs_buf.data(),
                                     ctx.host_mask_f16.data(), cols,
@@ -5790,7 +5785,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             return GGML_STATUS_FAILED;
         }
     }
-    if (n_kv_streams == 1u && !env_flag("CV84X6_NO_KV_CHRONO"))
+    const bool shifted = n_kv_streams == 1u && !env_flag("CV84X6_NO_KV_CHRONO") &&
         kv_buf->remember_positions(max_seq, ctx.host_kidxs_buf, ctx.host_pos_buf);
 
     auto compute_max_active_kv_for_tokens = [&](const std::vector<uint32_t>& tok_list) -> uint32_t {
@@ -6217,8 +6212,8 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
         for (uint32_t row = 0; row < g.M; ++row) tokens[row] = row;
         const bool per_stream_read = cb_gather && n_kv_streams > 1u;
         auto compact = compact_decode_rows(ctx, g.M, n_kv_streams, max_seq, mask_cols,
-                                                  has_kv_rows, kv_rows_slices);
-        kv_buf->order_rows(compact);
+                                           has_kv_rows, kv_rows_slices, shifted);
+        if (shifted) kv_buf->order_rows(compact);
         const uint32_t need = compact.longest ? compact.longest : compute_max_active_kv_for_tokens(tokens) + 1u;
         const uint32_t kv_bucket = choose_kv_bucket(need, max_seq);
         const uint32_t p2_tn = static_cast<uint32_t>(std::max(16, env_int("CV84X6_MOE_P2_TN", 512)));
@@ -7494,8 +7489,8 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
         std::vector<uint32_t> all_toks(g.M);
         for (uint32_t m = 0; m < g.M; ++m) all_toks[m] = m;
         auto compact = compact_decode_rows(ctx, g.M, n_kv_streams, max_seq, mask_cols,
-                                                  has_kv_rows, kv_rows_slices);
-        kv_buf->order_rows(compact);
+                                           has_kv_rows, kv_rows_slices, shifted);
+        if (shifted) kv_buf->order_rows(compact);
         const uint32_t need = compact.longest ? compact.longest : compute_max_active_kv_for_tokens(all_toks) + 1u;
         const uint32_t kv_bucket = choose_kv_bucket(need, max_seq);
         const bool per_stream_read = (n_kv_streams > 1u);
@@ -7976,7 +7971,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
 
     // Check single-stream contiguous layout
     bool is_single_contiguous = n_kv_streams == 1u &&
-        (!has_kv_rows || !detail::displaced_slice(ctx.host_kv_rows_buf.data(), mask_cols) ||
+        (!has_kv_rows || (!shifted && !detail::displaced_slice(ctx.host_kv_rows_buf.data(), mask_cols)) ||
          env_flag("CV84X6_NO_COMPACT_KV"));
     if (is_single_contiguous) {
         const int64_t k0 = ctx.host_kidxs_buf[0];
@@ -8675,11 +8670,11 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                 }
             }
             auto packed = has_kv_rows && kv_rows_slices == nseq &&
-                                !env_flag("CV84X6_NO_COMPACT_KV")
+                          !env_flag("CV84X6_NO_COMPACT_KV")
                 ? detail::PrefillRows::make(nseq, g.M, max_seq, tok_list,
                                             ctx.host_kv_rows_buf.data(), ctx.host_mask_f16.data(), mask_cols)
                 : detail::PrefillRows{};
-            if (n_kv_streams == 1u) kv_buf->order_rows(packed.view, &packed.columns);
+            if (shifted) kv_buf->order_rows(packed.view, &packed.columns);
             const uint32_t need = packed.view.rows ? packed.view.longest
                                                    : compute_max_active_kv_for_tokens(tok_list) + 1u;
             const uint32_t kv_bucket = choose_kv_bucket(need, max_seq);
@@ -8942,7 +8937,7 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
             return GGML_STATUS_FAILED;
         }
     }
-    if (n_kv_streams == 1u && !env_flag("CV84X6_NO_KV_CHRONO"))
+    const bool shifted = n_kv_streams == 1u && !env_flag("CV84X6_NO_KV_CHRONO") &&
         kv_buf->remember_positions(max_seq, ctx.host_kidxs_buf, ctx.host_pos_buf);
 
     // Helper: compute active max KV cell and fill exact F32 attention mask [row_count, kv_bucket]
@@ -9301,8 +9296,8 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
         std::vector<uint32_t> all_toks(g.M);
         for (uint32_t m = 0; m < g.M; ++m) all_toks[m] = m;
         auto compact = compact_decode_rows(ctx, g.M, n_kv_streams, max_seq, mask_cols,
-                                                  has_kv_rows, kv_rows_slices);
-        kv_buf->order_rows(compact);
+                                           has_kv_rows, kv_rows_slices, shifted);
+        if (shifted) kv_buf->order_rows(compact);
         const uint32_t need = compact.longest ? compact.longest : compute_max_active_kv_for_tokens(all_toks) + 1u;
         const uint32_t kv_bucket = choose_kv_bucket(need, max_seq);
 
@@ -10106,11 +10101,11 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
     // that the entire stream masks out, as in the MoE prefill path.
     auto packed_prefill = [&](const std::vector<uint32_t>& tokens) {
         if (!has_kv_rows || (n_gdn_layers && kv_rows_slices != gdn_n_seqs) ||
-            (kv_rows_slices == 1 && !detail::displaced_slice(ctx.host_kv_rows_buf.data(), mask_cols)) ||
+            (kv_rows_slices == 1 && !shifted && !detail::displaced_slice(ctx.host_kv_rows_buf.data(), mask_cols)) ||
             env_flag("CV84X6_NO_COMPACT_KV")) return detail::PrefillRows{};
         auto packed = detail::PrefillRows::make(kv_rows_slices, g.M, max_seq, tokens,
-                                        ctx.host_kv_rows_buf.data(), ctx.host_mask_f16.data(), mask_cols);
-        if (n_kv_streams == 1u) kv_buf->order_rows(packed.view, &packed.columns);
+                                               ctx.host_kv_rows_buf.data(), ctx.host_mask_f16.data(), mask_cols);
+        if (shifted) kv_buf->order_rows(packed.view, &packed.columns);
         return packed;
     };
     // Unified-KV + Multi-Seq GDN prefill when M > 512: chunk along per-sequence time axis

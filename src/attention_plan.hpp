@@ -31,6 +31,37 @@ inline bool displaced_slice(const int32_t* map, uint32_t stride) {
     return end[-1] != end - map - 1;
 }
 
+// Even a contiguous physical prefix can be a permutation after the last
+// hole is filled. Count non-identity writes as they occur, so normal decode
+// does not need a second scan of the whole context on every token.
+struct KvPositions {
+    std::vector<int32_t> at;
+    size_t shifted = 0;
+
+    void clear() {
+        at.clear();
+        shifted = 0;
+    }
+
+    bool update(uint32_t capacity, const std::vector<int64_t>& writes,
+                const std::vector<int32_t>& positions) {
+        if (at.size() != capacity) {
+            at.assign(capacity, -1);
+            shifted = 0;
+        }
+        // k_idxs and the position tensor were validated against one KV
+        // stream by the caller. Only consume the temporal axis of M-RoPE.
+        for (size_t i = 0; i < writes.size(); ++i) {
+            const int64_t cell = writes[i];
+            auto& prev = at[cell];
+            if (prev >= 0 && prev != cell) --shifted;
+            prev = positions[i];
+            if (prev >= 0 && prev != cell) ++shifted;
+        }
+        return shifted != 0;
+    }
+};
+
 // A gather writes one local row to each lane before advancing its row
 // offset. Use the very same permutation for archive and per-stream views.
 inline void stripe_kv_rows(const uint32_t* cells, uint32_t n, uint32_t bucket,
@@ -60,7 +91,7 @@ struct DecodeRows {
     // (e.g. image patches) keep the order supplied by the graph. Never
     // change membership or the physical addresses used for writes.
     void chronological(const std::vector<int32_t>& positions, std::vector<uint32_t>* columns = nullptr) {
-        if (positions.empty()) return;
+        if (positions.empty() || (columns && columns->size() != cells.size())) return;
         std::vector<uint32_t> index, scratch;
         for (uint32_t s = 0; s < rows; ++s) {
             const uint32_t begin = offsets[s], n = offsets[s + 1] - begin;
