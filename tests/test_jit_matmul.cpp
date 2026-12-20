@@ -616,7 +616,11 @@ TEST_CASE(test_sym_scale_2b_and_per_core_sliced_jit) {
             cfg.weight_bits = c.bits;
             cfg.sym_zp_bf16 = c.zp;
             auto plan = plan_dq2_matmul_tiling(cfg, nc);
-            ASSERT_TRUE(!plan.preload_all_scale_zp);
+            if (c.K <= 512) ASSERT_TRUE(plan.preload_all_scale_zp);
+            if (plan.preload_all_scale_zp) {
+                ASSERT_EQ(plan.tk, cfg.K);
+                ASSERT_EQ(plan.tm, cfg.M);
+            }
             ASSERT_TRUE(plan.peak_lmem_bytes_per_lane <= kLaneSize);
             emit_dq2_matmul_4core(cmd, cfg);
             cmd.finalize();

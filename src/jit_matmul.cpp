@@ -809,11 +809,16 @@ Dq2MatMulTilingInfo plan_dq2_matmul_tiling(const Dq2MatMulConfig& cfg,
                 if (found_std) break;
                 for (uint32_t tn : tn_candidates) {
                     if (tn < min_tn) continue;
+                    // Expansion borrows the first dequantized tile before it
+                    // is live. Keep the per-tile path if its scratch or the
+                    // descriptor's row count can't fit the full scale slab.
+                    const uint64_t scales = uint64_t(div_up(max_core_n, kNpuNum)) * (cfg.K / cfg.group_size) * 4u;
+                    const uint64_t scratch = uint64_t(div_up(tn, kNpuNum)) * bf16_eu_stride(tk) * 2u;
                     const bool can_preload_q =
-                        (cfg.sym_zp_bf16 == 0) &&
+                        (!cfg.sym_zp_bf16 || (max_core_n <= UINT16_MAX && scales <= scratch)) &&
                         (tk == cfg.K) && (cur_tm == cfg.M) &&
                         ((tn % kNpuNum) == 0 || tn >= max_core_n) &&
-                        (div_up(max_core_n, kNpuNum) * (cfg.K / cfg.group_size) * 4u <= 48u * 1024u);
+                        scales <= 48u * 1024u;
 
                     for (bool preload_q : {can_preload_q, false}) {
                         if (preload_q && !can_preload_q) continue;
@@ -943,9 +948,17 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
             }
 
             const uint32_t num_n_tiles = div_up(n_len, tiling.tn);
+            const bool expand_all = tiling.preload_all_scale_zp && cfg.sym_zp_bf16;
             for (uint32_t m_off = 0; m_off < cfg.M; m_off += tiling.tm) {
                 const uint32_t tm = std::min(tiling.tm, cfg.M - m_off);
 
+                if (expand_all) {
+                    // One M tile. Keep the bitwise expansion (including NaN
+                    // payloads) concurrent with the first X and W reads.
+                    st.parallel_begin();
+                    emit_expand_sym_scale_2b_lmem(st, n_len, ng_total, cfg.sym_zp_bf16,
+                                                   lmem.q_addr[0], lmem.dq_addr);
+                }
                 // Load X slice [tm, K] once for all N-tiles of this M-tile
                 st.emit_dma_tensor(
                     make_s2l_x(tm, cfg.K, cfg.K, cfg.tag_input, cfg.offset_input,
@@ -991,6 +1004,7 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
 
                 // Prologue: prefetch tile 0
                 load_n_tile(0);
+                if (expand_all) st.parallel_end();
 
                 for (uint32_t t = 0; t < num_n_tiles; ++t) {
                     uint32_t local_n_off = t * tiling.tn;
@@ -1009,7 +1023,7 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                                              cfg.weight_bits, cfg.weight_signed,
                                              lmem.w_addr[buf], lmem.w_hi_addr[buf],
                                              lmem.u8_q_addr, q_lmem, lmem.dq_addr,
-                                             cfg.sym_zp_bf16);
+                                             expand_all ? 0 : cfg.sym_zp_bf16);
                     if (tiling.use_decode_transpose_path) {
                         st.emit_mm2(make_mm2_nt(tn, cfg.K, tm,
                                                 lmem.dq_addr, lmem.x_addr[0],
