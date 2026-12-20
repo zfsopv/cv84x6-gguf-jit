@@ -5,6 +5,7 @@
 #include "static_program.hpp"
 #include "layer_bindings.hpp"
 #include "moe_program.hpp"
+#include "expert_gather.hpp"
 #include "cv84x6/ggml_backend.hpp"
 #include "cv84x6/ggml_graph_plan.hpp"
 #include "cv84x6/gguf.hpp"
@@ -4867,6 +4868,106 @@ MoeRouterConfig moe_router_config(const MatchedLlmGraph& g, size_t i, uint32_t M
     return rc;
 }
 
+MoeRouterTopKConfig make_router_topk(const MatchedLlmGraph& g, const MoeAuxPack& aux,
+                                     size_t i, const NeuronLayout& nlayout) {
+    const auto& moe = g.layers[i].moe;
+    const auto src = moe_router_config(g, i, 1, nlayout, aux);
+    MoeRouterTopKConfig r;
+    r.hidden_size = src.hidden_size;
+    r.n_experts = src.n_experts;
+    r.top_k = moe.top_k;
+    r.gating_func = src.gating_func;
+    r.normalize_weights = moe.normalize_weights;
+    r.norm_eps = moe.norm_eps;
+    r.clamp_min = moe.clamp_min;
+    r.weights_scale = moe.weights_scale;
+    r.has_exp_probs_bias = aux.layers[i].has_exp_probs_b;
+    r.compensated_norm = r.normalize_weights && !r.has_exp_probs_bias &&
+        r.gating_func == MoeGatingFunc::Softmax && r.norm_eps == 0.0f &&
+        r.clamp_min * r.n_experts <= 0.5f && env_flag("CV84X6_GDN_SERIAL_SHORT");
+    r.tag_input = src.tag_input;
+    r.offset_input = src.offset_input;
+    r.weight_is_quantized = src.weight_is_quantized;
+    r.weight_bits = src.weight_bits;
+    r.group_size = src.group_size;
+    r.sym_zp_bf16 = src.sym_zp_bf16;
+    r.tag_weight = src.tag_weight;
+    r.tag_scale_zp = src.tag_scale_zp;
+    r.offset_weight = src.offset_weight;
+    r.offset_scale_zp = src.offset_scale_zp;
+    r.tag_aux = 13u;
+    r.offset_iota_u32 = aux.iota_u32_off;
+    r.offset_exp_probs_bias = aux.layers[i].exp_probs_b_off;
+    return r;
+}
+
+MoeFfnOnChipDecodeConfig make_gather_ffn(const MatchedLlmGraph& g, size_t i,
+                                         const ResolvedMoeWeights& mw, const NeuronLayout& nlayout,
+                                         const MoeScratchLayout& mscratch, const MoeRouterTopKConfig& rtk,
+                                         uint32_t p2_tn, bool fuse_residual) {
+    const auto& l = g.layers[i];
+    const uint64_t moe_base = nlayout.total_bytes;
+    MoeFfnOnChipDecodeConfig omc;
+    omc.hidden_size = g.hidden_size;
+    omc.ffn_exp_size = l.moe.ffn_exp_size;
+    omc.n_experts = l.moe.n_experts;
+    omc.top_k = l.moe.top_k;
+    omc.group_size = mw.group_size;
+    omc.gate_bits = mw.gate_bits;
+    omc.up_bits = mw.up_bits;
+    omc.down_bits = mw.down_bits;
+    omc.gate_sym_zp = mw.gate_sym_zp;
+    omc.up_sym_zp = mw.up_sym_zp;
+    omc.down_sym_zp = mw.down_sym_zp;
+    omc.tag_weights = kTagLayerWeights;
+    omc.gate_sliced = mw.gate_sliced;
+    omc.up_sliced = mw.up_sliced;
+    omc.down_sliced = mw.down_sliced;
+    omc.tag_routing = kTagActNeuron;
+    omc.has_shared_expert = mw.has_shared;
+    omc.has_shared_gate = mw.has_shared_gate;
+    omc.ffn_shexp_size = l.moe.ffn_shexp_size;
+    omc.shexp_gate_bits = mw.sh_gate_bits;
+    omc.shexp_up_bits = mw.sh_up_bits;
+    omc.shexp_down_bits = mw.sh_down_bits;
+    omc.shexp_gate_sym_zp = mw.sh_gate_sym_zp;
+    omc.shexp_up_sym_zp = mw.sh_up_sym_zp;
+    omc.shexp_down_sym_zp = mw.sh_down_sym_zp;
+    omc.tag_shexp_weights = kTagLayerWeights;
+    omc.offset_shexp_gate_w = mw.sh_gate_w;
+    omc.offset_shexp_gate_q = mw.sh_gate_q;
+    omc.offset_shexp_up_w = mw.sh_up_w;
+    omc.offset_shexp_up_q = mw.sh_up_q;
+    omc.offset_shexp_down_w = mw.sh_down_w;
+    omc.offset_shexp_down_q = mw.sh_down_q;
+    omc.offset_shexp_gate_inp = mw.sh_gate_inp;
+    omc.tag_act = kTagActNeuron;
+    omc.offset_moe_swiglu = moe_base + mscratch.packed_swiglu;
+    omc.offset_shexp_swiglu = moe_base + mscratch.shexp_swiglu;
+    omc.fuse_residual_add = fuse_residual;
+    omc.max_phase2_tn = p2_tn;
+    omc.emit_start_barrier = false;
+    omc.emit_end_barrier = true;
+    omc.offset_top_idx_eu = rtk.offset_top_idx_eu;
+    omc.offset_top_w_eu = rtk.offset_top_w_eu;
+    omc.offset_norm_x = nlayout.norm;
+    omc.offset_hidden = nlayout.hidden;
+    return omc;
+}
+
+void check_route_guard(const MatchedLlmGraph& g, const float* guard,
+                       size_t score_bytes, size_t guard_stride) {
+    const auto finite = [](float v) { return std::isfinite(v); };
+    for (const auto& layer : g.layers) {
+        const float* weights = guard + score_bytes / sizeof(float);
+        if (!std::all_of(guard, guard + g.M * layer.moe.n_experts, finite) ||
+            !std::all_of(weights, weights + g.M * layer.moe.top_k * (kEuBytes / sizeof(float)), finite)) {
+            throw std::domain_error("non-finite on-chip MoE route");
+        }
+        guard += guard_stride / sizeof(float);
+    }
+}
+
 void emit_moe_layer_router_step(MultiCoreCmdBuffer& cmd,
                                 const MatchedLlmGraph& g,
                                 size_t i,
@@ -5551,46 +5652,6 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
     };
 
     // ========================================================================
-    auto make_router_topk = [&](size_t i, const NeuronLayout& nlayout) {
-        const auto& l = g.layers[i];
-        const auto& ao = aux.layers[i];
-        MoeRouterTopKConfig rtk;
-        rtk.hidden_size = g.hidden_size;
-        rtk.n_experts = l.moe.n_experts;
-        rtk.top_k = l.moe.top_k;
-        rtk.gating_func = l.moe.gating_func;
-        rtk.normalize_weights = l.moe.normalize_weights;
-        rtk.norm_eps = l.moe.norm_eps;
-        rtk.clamp_min = l.moe.clamp_min;
-        rtk.weights_scale = l.moe.weights_scale;
-        rtk.has_exp_probs_bias = ao.has_exp_probs_b;
-        rtk.tag_input = kTagActNeuron;
-        rtk.offset_input = nlayout.norm;
-        if (ao.router_is_bf16) {
-            rtk.weight_is_quantized = false;
-            rtk.tag_weight = 13u;
-            rtk.offset_weight = ao.router_w_bf16_off;
-        } else {
-            Cv84x6BufferContext* tb = nullptr;
-            RepackedTensorInfo rm;
-            if (!resolve_weight_meta(l.moe.gate_inp_w, tb, rm)) {
-                throw std::runtime_error("cv84x6-ggml-moe: missing router weight meta");
-            }
-            rtk.weight_is_quantized = true;
-            rtk.weight_bits = rm.weight_bits;
-            rtk.group_size = rm.group_size;
-            rtk.sym_zp_bf16 = rm.sym_zp_bf16;
-            rtk.tag_weight = kTagLayerWeights;
-            rtk.tag_scale_zp = kTagLayerWeights;
-            rtk.offset_weight = rm.w_offset;
-            rtk.offset_scale_zp = rm.q_offset;
-        }
-        rtk.tag_aux = 13u;
-        rtk.offset_iota_u32 = aux.iota_u32_off;
-        rtk.offset_exp_probs_bias = ao.exp_probs_b_off;
-        return rtk;
-    };
-
     const bool eligible_moe_cb_decode =
         (g.M >= 2u && g.M <= GqaAttentionConfig::kMaxTagStreams) &&
         (n_kv_streams == 1u || graph_fa_tps == 1u) &&
@@ -5692,7 +5753,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                 emit_transformer_attn_and_resnorm_4core(cmd, tcfg, msg);
 
                 // 2. On-Chip Router + Gating + Exact Iterative Top-K + Renorm -> scratch
-                auto rtk = make_router_topk(i, nlayout);
+                auto rtk = make_router_topk(g, aux, i, nlayout);
                 rtk.M = g.M;
                 rtk.tag_scratch = kTagActNeuron;
                 rtk.offset_router_scores = moe_base + mscratch.total_bytes + i * guard_stride;
@@ -5704,47 +5765,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                 emit_moe_router_topk_4core(cmd, rtk, msg);
 
                 // 3. On-Chip GDMA_gather ZeroBubble Sparse MoE FFN + Shared Expert + ResidualAdd2
-                MoeFfnOnChipDecodeConfig omc;
-                omc.hidden_size = g.hidden_size;
-                omc.ffn_exp_size = l.moe.ffn_exp_size;
-                omc.n_experts = l.moe.n_experts;
-                omc.top_k = l.moe.top_k;
-                omc.group_size = mw.group_size;
-                omc.gate_bits = mw.gate_bits;
-                omc.up_bits = mw.up_bits;
-                omc.down_bits = mw.down_bits;
-                omc.gate_sym_zp = mw.gate_sym_zp;
-                omc.up_sym_zp = mw.up_sym_zp;
-                omc.down_sym_zp = mw.down_sym_zp;
-                omc.tag_weights = kTagLayerWeights;
-                omc.gate_sliced = mw.gate_sliced;
-                omc.up_sliced = mw.up_sliced;
-                omc.down_sliced = mw.down_sliced;
-                omc.tag_routing = kTagActNeuron;
-                omc.has_shared_expert = mw.has_shared;
-                omc.has_shared_gate = mw.has_shared_gate;
-                omc.ffn_shexp_size = l.moe.ffn_shexp_size;
-                omc.shexp_gate_bits = mw.sh_gate_bits;
-                omc.shexp_up_bits = mw.sh_up_bits;
-                omc.shexp_down_bits = mw.sh_down_bits;
-                omc.shexp_gate_sym_zp = mw.sh_gate_sym_zp;
-                omc.shexp_up_sym_zp = mw.sh_up_sym_zp;
-                omc.shexp_down_sym_zp = mw.sh_down_sym_zp;
-                omc.tag_shexp_weights = kTagLayerWeights;
-                omc.offset_shexp_gate_w = mw.sh_gate_w;
-                omc.offset_shexp_gate_q = mw.sh_gate_q;
-                omc.offset_shexp_up_w = mw.sh_up_w;
-                omc.offset_shexp_up_q = mw.sh_up_q;
-                omc.offset_shexp_down_w = mw.sh_down_w;
-                omc.offset_shexp_down_q = mw.sh_down_q;
-                omc.offset_shexp_gate_inp = mw.sh_gate_inp;
-                omc.tag_act = kTagActNeuron;
-                omc.offset_moe_swiglu = moe_base + mscratch.packed_swiglu;
-                omc.offset_shexp_swiglu = moe_base + mscratch.shexp_swiglu;
-                omc.fuse_residual_add = true;
-                omc.max_phase2_tn = p2_tn;
-                omc.emit_start_barrier = false;
-                omc.emit_end_barrier = true;
+                auto omc = make_gather_ffn(g, i, mw, nlayout, mscratch, rtk, p2_tn, true);
                 // The batched router, attention and head each read their
                 // weights once. Feed independent row gathers directly from
                 // device scratch, reusing the intermediate after each fence.
@@ -6026,15 +6047,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             ctx.neuron_ion.download(host_router_scores.data(), guard_bytes, need_neuron);
             guard = host_router_scores.data();
         }
-        const auto finite = [](float v) { return std::isfinite(v); };
-        for (const auto& layer : g.layers) {
-            const float* weights = guard + score_bytes / sizeof(float);
-            if (!std::all_of(guard, guard + g.M * layer.moe.n_experts, finite) ||
-                !std::all_of(weights, weights + g.M * layer.moe.top_k * (kEuBytes / sizeof(float)), finite)) {
-                throw std::domain_error("non-finite on-chip MoE route");
-            }
-            guard += guard_stride / sizeof(float);
-        }
+        check_route_guard(g, guard, score_bytes, guard_stride);
 
         if (do_prof || do_wf) {
             std::fprintf(stderr,
@@ -7035,7 +7048,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                                         aux, gdn_conv4_layer_offs[i], cb, tcfg);
                 emit_transformer_attn_and_resnorm_4core(cmd, tcfg, msg);
                 if (device_topk) {
-                    auto rtk = make_router_topk(i, nlayout);
+                    auto rtk = make_router_topk(g, aux, i, nlayout);
                     rtk.M = g.M;
                     rtk.tag_scratch = 11u;
                     rtk.offset_top_idx_eu = id_base;

@@ -240,15 +240,17 @@ DmaTensorDesc make_s2l_scale_zp(uint32_t tn, uint32_t ng_tile, uint32_t ng_total
 }
 
 DmaGatherDesc make_s2l_gather_weight(uint32_t tn, uint32_t row_bytes,
-                                     uint32_t slice_n, uint32_t n_experts,
+                                     uint64_t expert_stride, uint32_t n_experts,
                                      uint8_t tag_w, uint64_t slice_base_off,
                                      uint32_t ln_in_slice,
                                      uint32_t idx_lmem_addr, uint32_t dst_lmem) {
     assert((row_bytes % 4u) == 0);
     const uint32_t row_u32 = row_bytes / 4u;
     const uint32_t dst_cstr_u32 = u8_eu_stride(row_bytes) / 4u;
-    const uint32_t src_hstr_u32 = slice_n * row_u32;
-    assert(src_hstr_u32 <= 65535u);
+    if (!expert_stride || expert_stride % 4u || expert_stride / 4u > UINT16_MAX ||
+        !n_experts || n_experts > UINT16_MAX)
+        throw std::invalid_argument("unrepresentable expert weight gather stride");
+    const uint32_t src_hstr_u32 = static_cast<uint32_t>(expert_stride / 4u);
 
     DmaGatherDesc d;
     d.stride_enable = 1;
@@ -276,15 +278,17 @@ DmaGatherDesc make_s2l_gather_weight(uint32_t tn, uint32_t row_bytes,
 }
 
 DmaGatherDesc make_s2l_gather_scale(uint32_t tn, uint32_t ng,
-                                    uint32_t slice_n, uint32_t n_experts,
+                                    uint64_t expert_stride, uint32_t n_experts,
                                     uint16_t sym_zp_bf16,
                                     uint8_t tag_q, uint64_t slice_base_off,
                                     uint32_t ln_in_slice,
                                     uint32_t idx_lmem_addr, uint32_t dst_lmem) {
     const bool sym2b = (sym_zp_bf16 != 0);
     const uint64_t elem_b = sym2b ? 2ULL : 4ULL;
-    const uint32_t src_hstr = slice_n * ng;
-    assert(src_hstr <= 65535u);
+    if (!expert_stride || expert_stride % elem_b || expert_stride / elem_b > UINT16_MAX ||
+        !n_experts || n_experts > UINT16_MAX)
+        throw std::invalid_argument("unrepresentable expert scale gather stride");
+    const uint32_t src_hstr = static_cast<uint32_t>(expert_stride / elem_b);
 
     DmaGatherDesc d;
     d.stride_enable = 1;
@@ -1340,10 +1344,74 @@ bool plan_moe_sliced_weight_layout(uint32_t N, uint32_t K, uint32_t E,
 // On-Chip 1/2/4-Core Router + Gating + Iterative Exact Top-K + Weight Renorm (M = 1)
 // ============================================================================
 
+// Inputs are the descending top K of a softmax without selection bias.
+// FastTwoSum accumulates the dropped mantissas. Split products make the
+// reciprocal residual available even when the rounded product is exactly 1.
+static uint32_t compensated_inverse(CoreCmdStream& st, uint32_t k, uint32_t terms, uint32_t base) {
+    constexpr uint32_t w = 1, stride = kEuBytes;
+    constexpr auto f = TiuPrec::Fp32;
+    auto tmp = [&](int i) { return base + i * stride; };
+    auto add = [&](unsigned d, unsigned a, unsigned b) { emit_ar_bin(st, ArEuType::Add, f, 1, w, d, a, b); };
+    auto sub = [&](unsigned d, unsigned a, unsigned b) { emit_ar_bin(st, ArEuType::Sub, f, 1, w, d, a, b); };
+    auto mul = [&](unsigned d, unsigned a, unsigned b) { emit_ar_bin(st, ArEuType::Mul, f, 1, w, d, a, b); };
+    auto scaled = [&](unsigned d, unsigned a, float c) { emit_ar_const(st, ArEuType::Mul, f, 1, w, d, a, f32_bits(c)); };
+    uint32_t s = terms;
+    const auto lo = tmp(2), e = tmp(3);
+    sub(lo, s, s);
+    for (uint32_t i = 1; i < k; ++i) {
+        const auto b = terms + i * stride, t = tmp(i & 1);
+        add(t, s, b);
+        sub(e, t, s);
+        sub(e, b, e);
+        add(lo, lo, e);
+        s = t;
+    }
+    const auto z = tmp(4), v = tmp(5), p = tmp(6), u = tmp(7);
+    SfuDesc rs;
+    rs.tsk_eu_typ = SfuEuType::Rsqrt;
+    rs.opt_res0_prec = f;
+    rs.opt_opd0_prec = f;
+    rs.opd2_n_str = 3;
+    rs.res0_n = 1; rs.res0_c = 1; rs.res0_h = 1; rs.res0_w = static_cast<uint16_t>(w);
+    rs.res0_addr = z;
+    rs.opd0_addr = s;
+    st.emit_sfu(rs);
+    mul(v, z, z);
+    auto split = [&](unsigned hi, unsigned low, unsigned a) {
+        scaled(e, a, 4097.0f);
+        sub(z, e, a);
+        sub(hi, e, z);
+        sub(low, a, hi);
+    };
+    const auto sh = tmp(8), sl = tmp(9), vh = tmp(10), vl = tmp(11);
+    split(sh, sl, s);
+    split(vh, vl, v);
+    mul(p, s, v);
+    mul(z, sh, vh);
+    sub(e, p, z);
+    mul(z, sl, vh);
+    sub(e, e, z);
+    mul(z, sh, vl);
+    sub(e, e, z);
+    mul(z, sl, vl);
+    sub(e, e, z); // p - s*v
+    emit_ar_const(st, ArEuType::Sub, f, 1, w, u, p, f32_bits(1.0f));
+    sub(e, e, u);
+    mul(z, lo, v);
+    sub(e, e, z);
+    mul(z, e, v);
+    add(v, v, z);
+    return v;
+}
+
 uint32_t emit_moe_router_topk_4core(MultiCoreCmdBuffer& cmd_buf,
                                     const MoeRouterTopKConfig& cfg,
                                     uint16_t& msg) {
-    if (cfg.M == 0 || cfg.M > 8 || cfg.hidden_size == 0 || (cfg.hidden_size % 16u) != 0 ||
+    if (!cfg.index_scale || (cfg.index_scale & (cfg.index_scale - 1u)) ||
+        cfg.n_experts > UINT16_MAX / cfg.index_scale ||
+        (cfg.compensated_norm && (cfg.has_exp_probs_bias || cfg.gating_func != MoeGatingFunc::Softmax ||
+                                  cfg.norm_eps != 0.0f || cfg.clamp_min * cfg.n_experts > 0.5f)) ||
+        cfg.M == 0 || cfg.M > 8 || cfg.hidden_size == 0 || (cfg.hidden_size % 16u) != 0 ||
         cfg.n_experts == 0 || cfg.n_experts > 65535u || cfg.top_k == 0 || cfg.top_k > cfg.n_experts ||
         !std::isfinite(cfg.norm_eps) || !std::isfinite(cfg.clamp_min) || !std::isfinite(cfg.weights_scale)) {
         throw std::invalid_argument("MoeRouterTopKConfig: invalid dimensions");
@@ -1398,6 +1466,8 @@ uint32_t emit_moe_router_topk_4core(MultiCoreCmdBuffer& cmd_buf,
     const uint32_t t0_lmem = sc;      sc += lmem_bytes(1u, std::max(E, K), TiuPrec::Fp32);
     const uint32_t t1_lmem = sc;      sc += lmem_bytes(1u, std::max(E, K), TiuPrec::Fp32);
     const uint32_t t2_lmem = sc;      sc += lmem_bytes(1u, std::max(E, K), TiuPrec::Fp32);
+    const uint32_t comp_lmem = sc;
+    if (cfg.compensated_norm) sc += 12 * kEuBytes;
     peak_lmem = std::max(peak_lmem, sc);
     if (sc > kLaneSize) {
         throw std::runtime_error("emit_moe_router_topk_4core: E too large for LMEM Top-K");
@@ -1518,7 +1588,12 @@ uint32_t emit_moe_router_topk_4core(MultiCoreCmdBuffer& cmd_buf,
         if (cfg.gating_func == MoeGatingFunc::SoftmaxWeight) {
             emit_lmem_fp32_softmax(st0, 1u, K, w_vec_lmem, w_vec_lmem, red_lmem, t0_lmem, t1_lmem, t2_lmem);
         }
-        if (cfg.normalize_weights) {
+        if (cfg.normalize_weights && cfg.compensated_norm) {
+            // At least one softmax probability is >= 1/E. The checked
+            // clamp cannot bind on this bias-free, descending top-K path.
+            const auto inv = compensated_inverse(st0, K, w_out_lmem, comp_lmem);
+            emit_ar_bcast_w(st0, ArEuType::Mul, TiuPrec::Fp32, 1u, K, w_vec_lmem, w_vec_lmem, inv);
+        } else if (cfg.normalize_weights) {
             emit_reduce_w(st0, ReduceEuType::Sum, TiuPrec::Fp32, 1u, K, red_lmem, w_vec_lmem);
             if (cfg.norm_eps > 0.0f) {
                 emit_ar_const(st0, ArEuType::Add, TiuPrec::Fp32, 1u, 1u, red_lmem, red_lmem, f32_bits(cfg.norm_eps));
@@ -1566,6 +1641,13 @@ uint32_t emit_moe_router_topk_4core(MultiCoreCmdBuffer& cmd_buf,
             ex.res0_h_str = 8; ex.res0_w_str = 1;
             ex.opd0_h_str = 1; ex.opd0_w_str = 0;
             st0.emit_ar(ex);
+        }
+
+        // Selection and tie breaking use original IDs. Only address
+        // generation uses the scaled row indices.
+        for (uint32_t scale = cfg.index_scale; scale > 1u; scale >>= 1u) {
+            emit_ar_bin(st0, ArEuType::Add, TiuPrec::Int32, 1u, K * 8u,
+                        idx_out_lmem, idx_out_lmem, idx_out_lmem);
         }
 
         // 6. Store top_idx_eu [K * 8] U32 and top_w_eu [K * 8] F32 to DDR scratch
@@ -3265,17 +3347,17 @@ uint32_t emit_moe_ffn_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,
                     const uint32_t ln_in = jb.n_abs % sl.slice_n;
                     const uint32_t cur_idx = idx_lmem + jb.slot_idx * kEuBytes;
                     st.emit_dma_gather(make_s2l_gather_weight(
-                        jb.tn, p0, sl.slice_n, cfg.n_experts,
+                        jb.tn, p0, sl.w0_exp_stride, sl.n_experts,
                         cfg.tag_weights, sl.w0_base + static_cast<uint64_t>(s_id) * sl.w0_slice_stride,
                         ln_in, cur_idx, w_addr[buf]));
                     if (p1 > 0) {
                         st.emit_dma_gather(make_s2l_gather_weight(
-                            jb.tn, p1, sl.slice_n, cfg.n_experts,
+                            jb.tn, p1, sl.w1_exp_stride, sl.n_experts,
                             cfg.tag_weights, sl.w1_base + static_cast<uint64_t>(s_id) * sl.w1_slice_stride,
                             ln_in, cur_idx, whi_addr[buf]));
                     }
                     st.emit_dma_gather(make_s2l_gather_scale(
-                        jb.tn, ng_h, sl.slice_n, cfg.n_experts, sym_zp,
+                        jb.tn, ng_h, sl.q_exp_stride, sl.n_experts, sym_zp,
                         cfg.tag_weights, sl.q_base + static_cast<uint64_t>(s_id) * sl.q_slice_stride,
                         ln_in, cur_idx, q_addr[buf]));
                 } else {
@@ -3561,17 +3643,17 @@ uint32_t emit_moe_ffn_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,
                     const uint32_t ln_in = jb.n_abs % sl.slice_n;
                     const uint32_t cur_idx = idx_lmem + jb.slot_idx * kEuBytes;
                     st.emit_dma_gather(make_s2l_gather_weight(
-                        jb.tn, p0, sl.slice_n, cfg.n_experts,
+                        jb.tn, p0, sl.w0_exp_stride, sl.n_experts,
                         cfg.tag_weights, sl.w0_base + static_cast<uint64_t>(s_id) * sl.w0_slice_stride,
                         ln_in, cur_idx, w_lmem[buf]));
                     if (p1 > 0) {
                         st.emit_dma_gather(make_s2l_gather_weight(
-                            jb.tn, p1, sl.slice_n, cfg.n_experts,
+                            jb.tn, p1, sl.w1_exp_stride, sl.n_experts,
                             cfg.tag_weights, sl.w1_base + static_cast<uint64_t>(s_id) * sl.w1_slice_stride,
                             ln_in, cur_idx, whi_lmem[buf]));
                     }
                     st.emit_dma_gather(make_s2l_gather_scale(
-                        jb.tn, ng, sl.slice_n, cfg.n_experts, jb.sym_zp,
+                        jb.tn, ng, sl.q_exp_stride, sl.n_experts, jb.sym_zp,
                         cfg.tag_weights, sl.q_base + static_cast<uint64_t>(s_id) * sl.q_slice_stride,
                         ln_in, cur_idx, q_lmem[buf]));
                 } else {

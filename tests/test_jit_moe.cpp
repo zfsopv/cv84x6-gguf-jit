@@ -2,6 +2,7 @@
 #include "cv84x6/gguf.hpp"
 #include "test_framework.hpp"
 #include "../src/bounded_cache.hpp"
+#include "../src/expert_gather.hpp"
 #include "../src/moe_program.hpp"
 #include "../src/parallel.hpp"
 
@@ -15,6 +16,38 @@
 #include <vector>
 
 using namespace cv84x6;
+
+TEST_CASE(contiguous_expert_views_preserve_full_byte_strides) {
+    using namespace cv84x6::detail;
+    std::array<ExpertProjection, 3> p{{
+        {512, 2048, 4, kSymZpQ4_0, 0, 1048576, 1179648},
+        {512, 2048, 4, kSymZpQ4_0, 524288, 1114112, 1179648},
+        {2048, 512, 6, 0, 1ull<<32, (1ull<<32)+786432, 917504},
+    }};
+    ExpertGatherView v;
+    ASSERT_TRUE(ExpertGatherView::plan(p, 256, 32, v));
+    ASSERT_EQ(v.scale, 16u);
+    for (size_t i = 0; i < p.size(); ++i) {
+        auto& s = v.projections[i];
+        ASSERT_TRUE(s.q_exp_stride / s.q_elem_bytes <= 65535u);
+        ASSERT_TRUE(s.w0_exp_stride / 4 <= 65535u);
+        for (uint32_t e = 0; e < 256; ++e) {
+            const uint32_t id = e * v.scale;
+            ASSERT_TRUE(id < s.n_experts);
+            ASSERT_EQ(s.w0_base + id*s.w0_exp_stride, p[i].w + e*p[i].stride);
+            ASSERT_EQ(s.q_base + id*s.q_exp_stride, p[i].q + e*p[i].stride);
+            if (s.p1_kb) ASSERT_EQ(s.w1_base + id*s.w1_exp_stride,
+                                   p[i].w + e*p[i].stride + p[i].n*s.p0_kb);
+        }
+    }
+    ASSERT_TRUE(!ExpertGatherView::plan(p, 4096, 32, v));
+    ASSERT_TRUE(!ExpertGatherView::plan(p, 256, 0, v));
+    p[1].stride += 4;
+    ASSERT_TRUE(!ExpertGatherView::plan(p, 256, 32, v));
+    p[1].stride -= 4;
+    p[0].q = kAddrMask40 - 1;
+    ASSERT_TRUE(!ExpertGatherView::plan(p, 256, 32, v));
+}
 
 TEST_CASE(moe_prefill_tag_rebasing_preserves_addresses_and_shape) {
     using namespace cv84x6::detail;

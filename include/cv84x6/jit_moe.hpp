@@ -186,6 +186,8 @@ struct MoeRouterTopKConfig {
 
     bool emit_end_barrier = true;
     uint16_t base_msg_id = 0x18;
+    uint32_t index_scale = 1; // Scale selected IDs only after selection for strided gather views.
+    bool compensated_norm = false; // Match routes previously normalized by FP64 host accumulation.
     uint32_t M = 1; // Each row owns E scores and K EU-aligned index and weight slots.
 };
 
