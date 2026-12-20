@@ -8029,41 +8029,57 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             };
             run_moe_prefill_chunk(tok_list, plan, make_attn_req);
         }
-    } else if (n_kv_streams == 1u && (n_gdn_layers == 0 || gdn_n_seqs == 1u || gdn_n_seqs == g.M)) {
-        // Unified-KV arbitrary mixed Prefill+Decode / non-contiguous k_idxs (kv_write_runs!)
-        std::vector<uint32_t> tok_list(g.M);
-        for (uint32_t m = 0; m < g.M; ++m) tok_list[m] = m;
-        const uint32_t max_col = compute_max_active_kv_for_tokens(tok_list);
-        const uint32_t kv_bucket = choose_kv_bucket(max_col + 1u, max_seq);
-
-        const auto runs = detail::kv_write_runs(g.M, [&](uint32_t i) { return ctx.host_kidxs_buf[i]; });
-        MoeAttnCbParams cb;
-        cb.fa_n_streams = 1u;
-        cb.fa_kv_write_runs = runs;
-        cb.gdn_n_seqs = (n_gdn_layers > 0) ? gdn_n_seqs : 1u;
-        cb.gdn_conv_slot_stride = gdn_conv4_slot_bytes;
-        cb.gdn_rec_slot_stride = gdn_rec_slot_bytes;
-        CachedMoePrefillAttnPlan tmp_plan = build_prefill_attn_plan(g.M, kv_bucket, cb);
-        auto make_mixed_req = [&](size_t li) {
-            MultiFullnetRequest req;
-            req.inputs.push_back({ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
-            req.inputs.push_back({wbuf0->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
-            req.inputs.push_back({ctx.rope_mask_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0});
-            req.inputs.push_back({aux_base, make_tagged_addr(13u, 0), 0});
-            if (g.layers[li].is_gdn) {
-                req.inputs.push_back({gdn_conv4_run_base, make_tagged_addr(kTagGdnConvState, 0), 0});
-                req.inputs.push_back({gdn_rec_run_base, make_tagged_addr(kTagGdnRecState, 0), 0});
-            } else {
-                req.inputs.push_back({kv_buf->base_addr, make_tagged_addr(kTagKvKRead, 0), 0});
-                req.inputs.push_back({kv_buf->base_addr, make_tagged_addr(kTagKvVRead, 0), 0});
-                req.inputs.push_back({kv_buf->base_addr, make_tagged_addr(kTagKvKWrite, 0), 0});
-                req.inputs.push_back({kv_buf->base_addr, make_tagged_addr(kTagKvVWrite, 0), 0});
+    } else if (n_kv_streams == 1u) {
+        // A shared KV address space does not imply a single recurrent state.
+        // Slice along time, keeping the same GDN slots in each chunk. FA sees
+        // one stream with the original row mask and explicit KV destinations.
+        const uint32_t nseq = n_gdn_layers ? gdn_n_seqs : 1u;
+        if (!nseq || g.M % nseq != 0u) return GGML_STATUS_FAILED;
+        const uint32_t tps = g.M / nseq;
+        const uint32_t step = nseq == 1u ? tps : std::max(1u, 1024u / nseq);
+        for (uint32_t t = 0; t < tps; t += step) {
+            const uint32_t count = std::min(tps - t, step);
+            const uint32_t cur_M = nseq * count;
+            std::vector<uint32_t> tok_list(cur_M);
+            for (uint32_t seq = 0; seq < nseq; ++seq) {
+                for (uint32_t i = 0; i < count; ++i) {
+                    tok_list[seq * count + i] = seq * tps + t + i;
+                }
             }
-            req.outputs.push_back({ctx.router_ion.device_addr(), make_tagged_addr(11u, 0), 0});
-            tmp_plan.bind_prefill(li, req);
-            return req;
-        };
-        run_moe_prefill_chunk(tok_list, &tmp_plan, make_mixed_req);
+            const uint32_t max_col = compute_max_active_kv_for_tokens(tok_list);
+            const uint32_t kv_bucket = choose_kv_bucket(max_col + 1u, max_seq);
+
+            const auto runs = detail::kv_write_runs(cur_M, [&](uint32_t i) {
+                return ctx.host_kidxs_buf[tok_list[i]];
+            });
+            MoeAttnCbParams cb;
+            cb.fa_n_streams = 1u;
+            cb.fa_kv_write_runs = runs;
+            cb.gdn_n_seqs = nseq;
+            cb.gdn_conv_slot_stride = gdn_conv4_slot_bytes;
+            cb.gdn_rec_slot_stride = gdn_rec_slot_bytes;
+            CachedMoePrefillAttnPlan tmp_plan = build_prefill_attn_plan(cur_M, kv_bucket, cb);
+            auto make_mixed_req = [&](size_t li) {
+                MultiFullnetRequest req;
+                req.inputs.push_back({ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
+                req.inputs.push_back({wbuf0->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
+                req.inputs.push_back({ctx.rope_mask_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0});
+                req.inputs.push_back({aux_base, make_tagged_addr(13u, 0), 0});
+                if (g.layers[li].is_gdn) {
+                    req.inputs.push_back({gdn_conv4_run_base, make_tagged_addr(kTagGdnConvState, 0), 0});
+                    req.inputs.push_back({gdn_rec_run_base, make_tagged_addr(kTagGdnRecState, 0), 0});
+                } else {
+                    req.inputs.push_back({kv_buf->base_addr, make_tagged_addr(kTagKvKRead, 0), 0});
+                    req.inputs.push_back({kv_buf->base_addr, make_tagged_addr(kTagKvVRead, 0), 0});
+                    req.inputs.push_back({kv_buf->base_addr, make_tagged_addr(kTagKvKWrite, 0), 0});
+                    req.inputs.push_back({kv_buf->base_addr, make_tagged_addr(kTagKvVWrite, 0), 0});
+                }
+                req.outputs.push_back({ctx.router_ion.device_addr(), make_tagged_addr(11u, 0), 0});
+                tmp_plan.bind_prefill(li, req);
+                return req;
+            };
+            run_moe_prefill_chunk(tok_list, &tmp_plan, make_mixed_req);
+        }
     } else {
         return GGML_STATUS_FAILED;
     }
