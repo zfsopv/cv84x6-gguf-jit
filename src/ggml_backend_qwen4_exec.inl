@@ -1334,11 +1334,22 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
 
     // The command stream depends only on the shape. Refresh physical indices
     // (including invalid padding) after every selection, even on cache hits.
+    // Fetch selected cells directly into the attention tile. The same
+    // strided ID vector is reused for all GQA heads. No DDR copy of K/V.
+    const bool direct_archive = !env_flag("CV84X6_NO_QSA_DIRECT");
     std::vector<uint32_t> indices;
     auto stage_indices = [&](const QsaGroupSelection& gs, uint32_t rows, size_t offset) {
         if (gs.cells.size() > rows) throw std::logic_error("QSA selection exceeds gather capacity");
-        indices.assign(rows, max_seq);
-        for (size_t j = 0; j < gs.cells.size(); ++j) indices[j] = gs.cells[j] % max_seq;
+        indices.resize(rows);
+        if (direct_archive) {
+            // Selection is bounded by max_seq, so the cells are already
+            // relative to this stream. Pad with the hardware fill sentinel.
+            offset = 0;
+            detail::stripe_kv_rows(gs.cells.data(), uint32_t(gs.cells.size()), rows, max_seq, indices.data());
+        } else {
+            std::fill(indices.begin(), indices.end(), max_seq);
+            std::copy(gs.cells.begin(), gs.cells.end(), indices.begin());
+        }
         auto& buf = ctx.qsa_sparse_kv_ion;
         const size_t bytes = indices.size() * sizeof(uint32_t);
         ensure_ion(buf, offset + bytes);
@@ -1384,7 +1395,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                             (static_cast<uint64_t>(gdn_fp32 ? 1u : 0u) << 57) ^
                             (static_cast<uint64_t>(use_qsa_sparse ? 1u : 0u) << 58) ^
                             (static_cast<uint64_t>(max_seq) * 0x94d049bb133111ebULL) ^
-                            (static_cast<uint64_t>(gather) << 59) ^ 0x51573444ULL;
+                            (static_cast<uint64_t>(gather) << 59) ^ (uint64_t(direct_archive) << 60) ^ 0x51573444ULL;
 
         const uint8_t sparse_tag = gather ? 17u : 12u;
         auto boundary = [&](size_t step) {
@@ -1789,22 +1800,24 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                             static_cast<size_t>(ql.n_kv_heads) * qsa_sparse_kv_b * ql.head_dim * 2u, 4096u);
                         auto& pcmd = posts[step];
                         uint16_t pmsg = 0x18;
-                        QsaSparseGatherKvConfig gc;
-                        gc.n_kv_heads = ql.n_kv_heads;
-                        gc.head_dim = ql.head_dim;
-                        gc.src_max_seq = max_seq;
-                        gc.dst_max_seq = qsa_sparse_kv_b;
-                        gc.tag_src_k = kTagKvKRead; gc.offset_src_k = kv_buf->offset_of(ql.k_cache);
-                        gc.tag_src_v = kTagKvVRead; gc.offset_src_v = kv_buf->offset_of(ql.v_cache);
-                        gc.tag_dst_k = gc.tag_dst_v = sparse_tag;
-                        gc.offset_dst_v = sp_one;
-                        gc.emit_end_barrier = true;
-                        gc.barrier_msg_id = pmsg++;
-                        emit_qsa_indexed_gather_kv(pcmd, gc, sparse_tag, 2u * sp_one);
+                        if (!direct_archive) {
+                            QsaSparseGatherKvConfig gc;
+                            gc.n_kv_heads = ql.n_kv_heads;
+                            gc.head_dim = ql.head_dim;
+                            gc.src_max_seq = max_seq;
+                            gc.dst_max_seq = qsa_sparse_kv_b;
+                            gc.tag_src_k = kTagKvKRead; gc.offset_src_k = kv_buf->offset_of(ql.k_cache);
+                            gc.tag_src_v = kTagKvVRead; gc.offset_src_v = kv_buf->offset_of(ql.v_cache);
+                            gc.tag_dst_k = gc.tag_dst_v = sparse_tag;
+                            gc.offset_dst_v = sp_one;
+                            gc.emit_end_barrier = true;
+                            gc.barrier_msg_id = pmsg++;
+                            emit_qsa_indexed_gather_kv(pcmd, gc, sparse_tag, 2u * sp_one);
+                        }
                         GqaAttentionConfig ac;
                         ac.M = 1u;
                         ac.kv_bucket = qsa_sparse_kv_b;
-                        ac.max_seq = qsa_sparse_kv_b;
+                        ac.max_seq = direct_archive ? max_seq : qsa_sparse_kv_b;
                         ac.n_heads = ql.n_heads;
                         ac.n_kv_heads = ql.n_kv_heads;
                         ac.head_dim = ql.head_dim;
@@ -1822,8 +1835,11 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                         ac.tag_qk_norm_w = kTagLayerWeights;
                         if (ql.q_norm_w) ac.offset_q_norm_w = wbuf0->offset_of(ql.q_norm_w);
                         if (ql.k_norm_w) ac.offset_k_norm_w = wbuf0->offset_of(ql.k_norm_w);
-                        ac.tag_kv_k_read = sparse_tag; ac.offset_kv_k_read = 0ULL;
-                        ac.tag_kv_v_read = sparse_tag; ac.offset_kv_v_read = sp_one;
+                        ac.tag_kv_k_read = direct_archive ? kTagKvKRead : sparse_tag;
+                        ac.tag_kv_v_read = direct_archive ? kTagKvVRead : sparse_tag;
+                        ac.offset_kv_k_read = direct_archive ? kv_buf->offset_of(ql.k_cache) : 0;
+                        ac.offset_kv_v_read = direct_archive ? kv_buf->offset_of(ql.v_cache) : sp_one;
+                        ac.tag_kv_rows = direct_archive ? sparse_tag : 0;
                         ac.tag_rope_mask = kTagRopeMask;
                         ac.offset_rope_cos = rlayout.cos_off;
                         ac.offset_rope_sin = rlayout.sin_off;
@@ -3234,9 +3250,11 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                             M, gs.tok_count, eff_kv_b, max_seq, do_gather, l.n_heads, l.n_kv_heads,
                             l.head_dim, rotary_dim, uint64_t(l.rope.mode),
                             (uint64_t(scale_bits) << 32) | eps_bits,
-                            (l.q_norm_w ? 1u : 0u) | (l.attn_output_gate ? 2u : 0u)};
+                            (l.q_norm_w ? 1u : 0u) | (l.attn_output_gate ? 2u : 0u) |
+                            (direct_archive && do_gather ? 4u : 0u)};
                         run_sparse_plan(ctx.sparse_fa_plans, key, in, [&](MultiCoreCmdBuffer& cmd) {
-                            if (do_gather) {
+                            const bool staged = do_gather && !direct_archive;
+                            if (staged) {
                                 QsaSparseGatherKvConfig gc;
                                 gc.n_kv_heads = l.n_kv_heads;
                                 gc.head_dim = l.head_dim;
@@ -3254,7 +3272,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                             GqaAttentionConfig ac;
                             ac.M = gs.tok_count;
                             ac.kv_bucket = eff_kv_b;
-                            ac.max_seq = do_gather ? gs.n_sel_aligned : max_seq;
+                            ac.max_seq = staged ? gs.n_sel_aligned : max_seq;
                             ac.n_heads = l.n_heads;
                             ac.n_kv_heads = l.n_kv_heads;
                             ac.head_dim = l.head_dim;
@@ -3268,10 +3286,11 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                             ac.tag_q = 16u;
                             ac.tag_out = 17u;
                             ac.tag_qk_norm_w = kTagLayerWeights;
-                            ac.tag_kv_k_read = do_gather ? 12u : kTagKvKRead;
-                            ac.tag_kv_v_read = do_gather ? 12u : kTagKvVRead;
+                            ac.tag_kv_k_read = staged ? 12u : kTagKvKRead;
+                            ac.tag_kv_v_read = staged ? 12u : kTagKvVRead;
                             ac.offset_kv_k_read = 0;
-                            ac.offset_kv_v_read = do_gather ? sp_one : 0;
+                            ac.offset_kv_v_read = staged ? sp_one : 0;
+                            ac.tag_kv_rows = do_gather && direct_archive ? 12u : 0;
                             ac.tag_rope_mask = kTagRopeMask;
                             ac.offset_rope_cos = rlayout.cos_off;
                             ac.offset_rope_sin = rlayout.sin_off;
