@@ -423,7 +423,8 @@ void emit_qwen4_post_attn_to_router_4core(MultiCoreCmdBuffer& cmd,
                                           Cv84x6BufferContext* wbuf0,
                                           const MoeAuxPack& aux,
                                           bool emit_wo,
-                                          uint16_t& msg) {
+                                          uint16_t& msg,
+                                          const MoeRouterTopKConfig* route = nullptr) {
     const auto& l = g.layers[i];
     auto next_m = [&]() {
         uint16_t c = msg;
@@ -498,8 +499,11 @@ void emit_qwen4_post_attn_to_router_4core(MultiCoreCmdBuffer& cmd,
         msg = static_cast<uint16_t>(0x18u + ((msg - 0x18u + 6u) & 0x3Fu));
     }
 
-    // MoE Router on nlayout.norm -> Tag 11 (router_ion)
-    emit_moe_layer_router_step(cmd, g, i, M, nlayout, aux, msg);
+    if (route) {
+        emit_moe_router_topk_4core(cmd, *route, msg);
+    } else {
+        emit_moe_layer_router_step(cmd, g, i, M, nlayout, aux, msg);
+    }
 }
 
 // Helper: update host QSA idx_cache mirror for a QSA layer from k_raw [M, idx_dim] BF16
@@ -1046,6 +1050,45 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
     const uint64_t q4_base = moe_base + mscratch.total_bytes;
 
     const bool fast_decode = M == 1u && g.hc_head.active && g.has_lm_head && g.n_outputs == 1u && all_fast_tag_shift;
+
+    // Retain the input layout for fallback and prefill. The scaled gather
+    // view changes only address generation in the one-token program.
+    bool gather = fast_decode && !env_flag("CV84X6_MOE_HOST_ROUTE") &&
+                  !env_flag("CV84X6_NO_HC_GATHER") && g.layers.front().is_gdn &&
+                  g.layers.size() <= 64 && parse_moe_decode_mode() == MoeDecodeMode::ZeroBubble;
+    std::vector<detail::ExpertGatherView> views;
+    if (gather) {
+        views.resize(g.layers.size());
+        for (size_t i = 0; i < views.size(); ++i) {
+            const auto& w = moe_w[i];
+            const auto& m = g.layers[i].moe;
+            const uint32_t h = g.hidden_size, n = m.ffn_exp_size;
+            if (w.gate_sliced.enabled() || w.up_sliced.enabled() || w.down_sliced.enabled() ||
+                aux.layers[i].has_exp_probs_b || m.gating_func != MoeGatingFunc::Softmax ||
+                m.norm_eps != 0 || m.clamp_min * m.n_experts > 0.5f ||
+                !detail::ExpertGatherView::plan({{
+                    {n, h, w.gate_bits, w.gate_sym_zp, w.gate_w, w.gate_q, w.stride_gate},
+                    {n, h, w.up_bits, w.up_sym_zp, w.up_w, w.up_q, w.stride_up},
+                    {h, n, w.down_bits, w.down_sym_zp, w.down_w, w.down_q, w.stride_down}}},
+                    m.n_experts, w.group_size, views[i])) {
+                gather = false;
+                break;
+            }
+        }
+    }
+    // Before sparse selection begins, all layers can run at once. Keep
+    // each index key alive until the final fence. Sparse steps must wait
+    // for the selected IDs after each index projection.
+    const bool one_launch = gather && !use_qsa_sparse;
+    const size_t raw_base = align_up_sz(q4_base + q4.total_bytes, 64u);
+    const size_t raw_stride = one_launch ? align_up_sz(idx_head_dim * 2u, 64u) : 0;
+    auto raw_offset = [&](size_t i) {
+        return one_launch ? raw_base + i * raw_stride : q4_base + q4.qsa_kraw;
+    };
+    const size_t guard_base = raw_base + g.layers.size() * raw_stride;
+    const size_t route_score_bytes = align_up_sz(max_experts * sizeof(float), 64u);
+    const size_t guard_stride = route_score_bytes + max_top_k * kEuBytes;
+    const size_t guard_bytes = gather ? guard_stride * g.layers.size() : 0;
     const uint32_t half_R = rotary_dim / 2u;
     const uint32_t qsa_sparse_kv_b = (n_qsa_layers > 0)
                                          ? align_up(qsa_top_k + qsa_kpool - 1u, 64u)
@@ -1062,7 +1105,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
     const uint64_t routing_w_off = rlayout.total_bytes;
     const size_t rw_bytes = align_up_sz(static_cast<size_t>(max_top_k) * kEuBytes, 256u);
 
-    ensure_ion(ctx.neuron_ion, static_cast<size_t>(q4_base + q4.total_bytes));
+    ensure_ion(ctx.neuron_ion, guard_base + guard_bytes);
     ensure_ion(ctx.rope_mask_ion, static_cast<size_t>(routing_w_off + rw_bytes));
     ensure_ion(ctx.router_ion, static_cast<size_t>(M) * max_experts * sizeof(float));
     if (g.has_lm_head) {
@@ -1341,8 +1384,12 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                             (static_cast<uint64_t>(gdn_fp32 ? 1u : 0u) << 57) ^
                             (static_cast<uint64_t>(use_qsa_sparse ? 1u : 0u) << 58) ^
                             (static_cast<uint64_t>(max_seq) * 0x94d049bb133111ebULL) ^
-                            0x51573444ULL;
+                            (static_cast<uint64_t>(gather) << 59) ^ 0x51573444ULL;
 
+        const uint8_t sparse_tag = gather ? 17u : 12u;
+        auto boundary = [&](size_t step) {
+            return !gather || step == n_layers || (!one_launch && !g.layers[step].is_gdn);
+        };
         CachedMoeDecodePlan* plan = nullptr;
         auto it = ctx.moe_decode_plans.find(plan_key);
         if (it != ctx.moe_decode_plans.end()) {
@@ -1364,7 +1411,21 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
             built.routing_w_off = routing_w_off;
             built.kv_bucket = kv_bucket;
             built.max_experts = max_experts;
-            built.use_fast_tag_shift = true;
+            built.use_fast_tag_shift = !gather;
+            std::vector<MoeRouterTopKConfig> routes;
+            if (gather) {
+                routes.reserve(n_layers);
+                for (size_t i = 0; i < n_layers; ++i) {
+                    auto r = make_router_topk(g, aux, i, nlayout);
+                    r.index_scale = views[i].scale;
+                    r.compensated_norm = true;
+                    r.tag_scratch = kTagActNeuron;
+                    r.offset_router_scores = guard_base + i * guard_stride;
+                    r.offset_top_idx_eu = moe_base + mscratch.top_idx_eu;
+                    r.offset_top_w_eu = r.offset_router_scores + route_score_bytes;
+                    routes.push_back(r);
+                }
+            }
             built.routing_w_eu_padded = eu_pad_rw;
             built.decode_mode = dec_mode;
             built.q4_stages.resize(n_layers + 1u);
@@ -1407,7 +1468,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                                               aux.layers[idx], gdn_conv4_layer_offs[idx],
                                               1u, gdn_conv4_slot_bytes, gdn_rec_slot_bytes, msg);
                     emit_qwen4_post_attn_to_router_4core(cmd, g, idx, 1u, nlayout, q4, q4_base,
-                                                         wbuf0, aux, /*emit_wo=*/false, msg);
+                                                         wbuf0, aux, /*emit_wo=*/false, msg, gather ? &routes[idx] : nullptr);
                 } else {
                     if (l.qsa.active) {
                         if (use_qsa_sparse) {
@@ -1462,7 +1523,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                             mk.tag_input = kTagActNeuron;
                             mk.offset_input = nlayout.norm;
                             mk.tag_output = kTagActNeuron;
-                            mk.offset_output = q4_base + q4.qsa_kraw;
+                            mk.offset_output = raw_offset(idx);
                             mk.tag_weight = kTagLayerWeights;
                             mk.offset_weight = wbuf0->offset_of(l.qsa.index_k_proj);
                             mk.emit_barriers = false;
@@ -1483,7 +1544,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                             mk.tag_input = kTagActNeuron;
                             mk.offset_input = nlayout.norm;
                             mk.tag_output = kTagActNeuron;
-                            mk.offset_output = q4_base + q4.qsa_kraw;
+                            mk.offset_output = raw_offset(idx);
                             mk.tag_weight = kTagLayerWeights;
                             mk.tag_scale_zp = kTagLayerWeights;
                             mk.offset_weight = mk_m.w_offset;
@@ -1527,14 +1588,14 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                     emit_gqa_attention_4core(cmd, ac);
                     if (!(use_qsa_sparse && l.qsa.active)) {
                         emit_qwen4_post_attn_to_router_4core(cmd, g, idx, 1u, nlayout, q4, q4_base,
-                                                             wbuf0, aux, /*emit_wo=*/true, msg);
+                                                             wbuf0, aux, /*emit_wo=*/true, msg, gather ? &routes[idx] : nullptr);
                     }
                 }
             };
 
-            // Launch 0: HcInit + Layer 0 Attn + Router 0
+            MultiCoreCmdBuffer first_stage(rt->topology());
             {
-                MultiCoreCmdBuffer cmd(rt->topology());
+                auto& cmd = first_stage;
                 uint16_t msg = 0x18;
                 HcInitConfig ic;
                 ic.M = 1u;
@@ -1549,7 +1610,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                 emit_hc_init_4core(cmd, ic);
                 emit_layer_attn_stage(cmd, 0u, /*skip_attn_norm=*/false, msg);
                 cmd.finalize();
-                built.q4_stages[0] = upload_program(cmd);
+                if (!gather) built.q4_stages[0] = upload_program(cmd);
             }
 
             // Generate layer programs in parallel. Keep ION allocation and uploads on
@@ -1567,69 +1628,79 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                 const bool next_is_gdn = has_next && g.layers[step].is_gdn;
                 const bool next_has_ple = has_next && g.layers[step].ple.active;
 
-                std::array<uint8_t, 8> gu_t = {16, 17, 18, 19, 20, 21, 22, 23};
-                std::array<uint8_t, 8> dn_t = next_is_gdn
-                                                  ? std::array<uint8_t, 8>{24, 25, 26, 27, 28, 29, 5, 6}
-                                                  : std::array<uint8_t, 8>{24, 25, 26, 27, 28, 29, 14, 15};
-                built.gu_tags[step] = gu_t;
-                built.down_tags[step] = dn_t;
-
+                auto& merged = stages[prev_l];
                 const auto& pl = g.layers[prev_l];
                 const auto& mw = moe_w[prev_l];
-                MoeFfnDecodeConfig mc;
-                mc.hidden_size = g.hidden_size;
-                mc.ffn_exp_size = pl.moe.ffn_exp_size;
-                mc.group_size = mw.group_size;
-                mc.gate_bits = mw.gate_bits;
-                mc.gate_sym_zp = mw.gate_sym_zp;
-                mc.up_bits = mw.up_bits;
-                mc.up_sym_zp = mw.up_sym_zp;
-                mc.down_bits = mw.down_bits;
-                mc.down_sym_zp = mw.down_sym_zp;
-                mc.slots.resize(pl.moe.top_k);
-                for (uint32_t s = 0; s < pl.moe.top_k; ++s) {
-                    auto& sl = mc.slots[s];
-                    sl.tag_gate_w = gu_t[s]; sl.tag_gate_q = gu_t[s];
-                    sl.tag_up_w   = gu_t[s]; sl.tag_up_q   = gu_t[s];
-                    sl.tag_down_w = dn_t[s]; sl.tag_down_q = dn_t[s];
-                    sl.offset_gate_w = mw.gate_w; sl.offset_gate_q = mw.gate_q;
-                    sl.offset_up_w   = mw.up_w;   sl.offset_up_q   = mw.up_q;
-                    sl.offset_down_w = mw.down_w; sl.offset_down_q = mw.down_q;
-                }
-                mc.tag_routing_w = kTagRopeMask;
-                mc.offset_routing_w = routing_w_off;
-                mc.routing_w_eu_padded = eu_pad_rw;
-                mc.has_shared_expert = mw.has_shared;
-                mc.has_shared_gate = mw.has_shared_gate;
-                mc.ffn_shexp_size = pl.moe.ffn_shexp_size;
-                mc.shexp_gate_bits = mw.sh_gate_bits;
-                mc.shexp_gate_sym_zp = mw.sh_gate_sym_zp;
-                mc.shexp_up_bits = mw.sh_up_bits;
-                mc.shexp_up_sym_zp = mw.sh_up_sym_zp;
-                mc.shexp_down_bits = mw.sh_down_bits;
-                mc.shexp_down_sym_zp = mw.sh_down_sym_zp;
-                mc.tag_shexp_weights = kTagLayerWeights;
-                mc.offset_shexp_gate_w = mw.sh_gate_w; mc.offset_shexp_gate_q = mw.sh_gate_q;
-                mc.offset_shexp_up_w   = mw.sh_up_w;   mc.offset_shexp_up_q   = mw.sh_up_q;
-                mc.offset_shexp_down_w = mw.sh_down_w; mc.offset_shexp_down_q = mw.sh_down_q;
-                mc.offset_shexp_gate_inp = mw.sh_gate_inp;
-                mc.tag_act = kTagActNeuron;
-                mc.offset_norm_x = nlayout.norm;
-                mc.offset_hidden = nlayout.hidden;
-                mc.offset_out = nlayout.hidden; // Pure FFN output (no plain residual add — HcCombine does it!)
-                mc.offset_moe_swiglu = moe_base + mscratch.packed_swiglu;
-                mc.offset_shexp_swiglu = moe_base + mscratch.shexp_swiglu;
-                mc.offset_ep_partial = moe_base + mscratch.ep_partial;
-                mc.fuse_residual_add = false;
-                mc.decode_mode = dec_mode;
-                mc.max_phase2_tn = p2_tn;
-                mc.emit_start_barrier = false;
-                mc.emit_end_barrier = true;
-                mc.base_msg_id = 0x18;
-
-                auto& merged = stages[prev_l];
-                emit_moe_ffn_decode_4core(merged, mc);
                 uint16_t msg = 0x20;
+                if (gather) {
+                    // HcCombine owns the residual on this path.
+                    auto ffn = make_gather_ffn(g, prev_l, mw, nlayout, mscratch, routes[prev_l], p2_tn, false);
+                    const auto& proj = views[prev_l].projections;
+                    ffn.gate_sliced = proj[0];
+                    ffn.up_sliced = proj[1];
+                    ffn.down_sliced = proj[2];
+                    emit_moe_ffn_decode_onchip_4core(merged, ffn, msg);
+                } else {
+                    std::array<uint8_t, 8> gu_t = {16, 17, 18, 19, 20, 21, 22, 23};
+                    std::array<uint8_t, 8> dn_t = next_is_gdn
+                                                      ? std::array<uint8_t, 8>{24, 25, 26, 27, 28, 29, 5, 6}
+                                                      : std::array<uint8_t, 8>{24, 25, 26, 27, 28, 29, 14, 15};
+                    built.gu_tags[step] = gu_t;
+                    built.down_tags[step] = dn_t;
+
+                    MoeFfnDecodeConfig mc;
+                    mc.hidden_size = g.hidden_size;
+                    mc.ffn_exp_size = pl.moe.ffn_exp_size;
+                    mc.group_size = mw.group_size;
+                    mc.gate_bits = mw.gate_bits;
+                    mc.gate_sym_zp = mw.gate_sym_zp;
+                    mc.up_bits = mw.up_bits;
+                    mc.up_sym_zp = mw.up_sym_zp;
+                    mc.down_bits = mw.down_bits;
+                    mc.down_sym_zp = mw.down_sym_zp;
+                    mc.slots.resize(pl.moe.top_k);
+                    for (uint32_t s = 0; s < pl.moe.top_k; ++s) {
+                        auto& sl = mc.slots[s];
+                        sl.tag_gate_w = gu_t[s]; sl.tag_gate_q = gu_t[s];
+                        sl.tag_up_w   = gu_t[s]; sl.tag_up_q   = gu_t[s];
+                        sl.tag_down_w = dn_t[s]; sl.tag_down_q = dn_t[s];
+                        sl.offset_gate_w = mw.gate_w; sl.offset_gate_q = mw.gate_q;
+                        sl.offset_up_w   = mw.up_w;   sl.offset_up_q   = mw.up_q;
+                        sl.offset_down_w = mw.down_w; sl.offset_down_q = mw.down_q;
+                    }
+                    mc.tag_routing_w = kTagRopeMask;
+                    mc.offset_routing_w = routing_w_off;
+                    mc.routing_w_eu_padded = eu_pad_rw;
+                    mc.has_shared_expert = mw.has_shared;
+                    mc.has_shared_gate = mw.has_shared_gate;
+                    mc.ffn_shexp_size = pl.moe.ffn_shexp_size;
+                    mc.shexp_gate_bits = mw.sh_gate_bits;
+                    mc.shexp_gate_sym_zp = mw.sh_gate_sym_zp;
+                    mc.shexp_up_bits = mw.sh_up_bits;
+                    mc.shexp_up_sym_zp = mw.sh_up_sym_zp;
+                    mc.shexp_down_bits = mw.sh_down_bits;
+                    mc.shexp_down_sym_zp = mw.sh_down_sym_zp;
+                    mc.tag_shexp_weights = kTagLayerWeights;
+                    mc.offset_shexp_gate_w = mw.sh_gate_w; mc.offset_shexp_gate_q = mw.sh_gate_q;
+                    mc.offset_shexp_up_w   = mw.sh_up_w;   mc.offset_shexp_up_q   = mw.sh_up_q;
+                    mc.offset_shexp_down_w = mw.sh_down_w; mc.offset_shexp_down_q = mw.sh_down_q;
+                    mc.offset_shexp_gate_inp = mw.sh_gate_inp;
+                    mc.tag_act = kTagActNeuron;
+                    mc.offset_norm_x = nlayout.norm;
+                    mc.offset_hidden = nlayout.hidden;
+                    mc.offset_out = nlayout.hidden; // Pure FFN output (no plain residual add — HcCombine does it!)
+                    mc.offset_moe_swiglu = moe_base + mscratch.packed_swiglu;
+                    mc.offset_shexp_swiglu = moe_base + mscratch.shexp_swiglu;
+                    mc.offset_ep_partial = moe_base + mscratch.ep_partial;
+                    mc.fuse_residual_add = false;
+                    mc.decode_mode = dec_mode;
+                    mc.max_phase2_tn = p2_tn;
+                    mc.emit_start_barrier = false;
+                    mc.emit_end_barrier = true;
+                    mc.base_msg_id = 0x18;
+
+                    emit_moe_ffn_decode_4core(merged, mc);
+                }
 
                 // HcCombine_ffn_{prev_l}: fuse next Grouped RMSNorm unless next_has_ple!
                 {
@@ -1701,7 +1772,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                         pc.offset_norm_conv = wbuf0->offset_of(ple.ple_norm_conv);
                         pc.tag_conv_w = 13u;
                         pc.offset_conv_w = aux.layers[step].ple_conv_w_off;
-                        pc.tag_conv_state = 12u; // Dedicated Tag 12 = ple_conv_run_base!
+                        pc.tag_conv_state = gather ? 16u : 12u;
                         pc.offset_conv_state = 0;
                         pc.emit_end_barrier = true;
                         pc.base_msg_id = msg;
@@ -1725,11 +1796,11 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                         gc.dst_max_seq = qsa_sparse_kv_b;
                         gc.tag_src_k = kTagKvKRead; gc.offset_src_k = kv_buf->offset_of(ql.k_cache);
                         gc.tag_src_v = kTagKvVRead; gc.offset_src_v = kv_buf->offset_of(ql.v_cache);
-                        gc.tag_dst_k = gc.tag_dst_v = 12u;
+                        gc.tag_dst_k = gc.tag_dst_v = sparse_tag;
                         gc.offset_dst_v = sp_one;
                         gc.emit_end_barrier = true;
                         gc.barrier_msg_id = pmsg++;
-                        emit_qsa_indexed_gather_kv(pcmd, gc, 12u, 2u * sp_one);
+                        emit_qsa_indexed_gather_kv(pcmd, gc, sparse_tag, 2u * sp_one);
                         GqaAttentionConfig ac;
                         ac.M = 1u;
                         ac.kv_bucket = qsa_sparse_kv_b;
@@ -1751,8 +1822,8 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                         ac.tag_qk_norm_w = kTagLayerWeights;
                         if (ql.q_norm_w) ac.offset_q_norm_w = wbuf0->offset_of(ql.q_norm_w);
                         if (ql.k_norm_w) ac.offset_k_norm_w = wbuf0->offset_of(ql.k_norm_w);
-                        ac.tag_kv_k_read = 12u; ac.offset_kv_k_read = 0ULL;
-                        ac.tag_kv_v_read = 12u; ac.offset_kv_v_read = sp_one;
+                        ac.tag_kv_k_read = sparse_tag; ac.offset_kv_k_read = 0ULL;
+                        ac.tag_kv_v_read = sparse_tag; ac.offset_kv_v_read = sp_one;
                         ac.tag_rope_mask = kTagRopeMask;
                         ac.offset_rope_cos = rlayout.cos_off;
                         ac.offset_rope_sin = rlayout.sin_off;
@@ -1761,7 +1832,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                         ac.barrier_msg_id = pmsg++;
                         emit_gqa_attention_4core(pcmd, ac);
                         emit_qwen4_post_attn_to_router_4core(pcmd, g, step, 1u, nlayout, q4, q4_base,
-                                                             wbuf0, aux, /*emit_wo=*/true, pmsg);
+                                                             wbuf0, aux, /*emit_wo=*/true, pmsg, gather ? &routes[step] : nullptr);
                         pcmd.finalize();
                     }
                 } else {
@@ -1811,11 +1882,26 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
             g_thread_pool().parallel_for(n_layers, 1u, [&](size_t first, size_t last) {
                 for (size_t i = first; i < last; ++i) build_step(i + 1u);
             });
+            // Sparse post-attention consumes the rows selected at the
+            // preceding boundary. Join it to the next group rather than
+            // synchronizing after the router.
+            std::vector<const MultiCoreCmdBuffer*> span;
+            if (gather) span.push_back(&first_stage);
             for (size_t step = 1; step <= n_layers; ++step) {
-                built.q4_stages[step] = upload_program(stages[step - 1u]);
-                if (use_qsa_sparse && step < n_layers && !g.layers[step].is_gdn && g.layers[step].qsa.active) {
-                    built.qsa_post_cmds[step] = upload_program(posts[step]);
+                const bool post = use_qsa_sparse && step < n_layers &&
+                                  !g.layers[step].is_gdn && g.layers[step].qsa.active;
+                if (!gather) {
+                    built.q4_stages[step] = upload_program(stages[step - 1]);
+                    if (post) built.qsa_post_cmds[step] = upload_program(posts[step]);
+                    continue;
                 }
+                span.push_back(&stages[step - 1]);
+                if (!boundary(step)) continue;
+                built.q4_stages[step] = detail::StaticProgram::upload_groups(
+                    *rt, span, ctx.opt_mmap_ion, g_thread_pool(),
+                    [](size_t, const CoreCmdStream&, uint8_t*) {});
+                span.clear();
+                if (post) span.push_back(&posts[step]);
             }
 
             auto ins = ctx.moe_decode_plans.emplace(plan_key, std::move(built));
@@ -1828,104 +1914,118 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
         std::vector<float> host_router_scores(max_experts, 0.0f);
         std::vector<float> eu_rw(static_cast<size_t>(max_top_k) * 8u, 0.0f);
 
+        bool pending_sparse = false;
         for (size_t step = 0; step <= n_layers; ++step) {
-            auto req = plan->q4_stages[step].request;
-            const bool has_next = (step < n_layers);
+            const bool has_next = step < n_layers;
             const bool next_is_gdn = has_next && g.layers[step].is_gdn;
             const bool next_has_ple = has_next && g.layers[step].ple.active;
 
-            req.inputs.push_back({ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
-            req.inputs.push_back({wbuf0->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
-            req.inputs.push_back({ctx.rope_mask_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0});
-            req.inputs.push_back({aux_base, make_tagged_addr(13u, 0), 0});
-            if (has_next) {
-                req.inputs.push_back({ctx.router_ion.device_addr(), make_tagged_addr(11u, 0), 0});
-                if (next_is_gdn) {
-                    req.inputs.push_back({gdn_conv4_run_base, make_tagged_addr(kTagGdnConvState, 0), 0});
-                    req.inputs.push_back({gdn_rec_run_base, make_tagged_addr(kTagGdnRecState, 0), 0});
-                    if (next_has_ple) {
-                        req.inputs.push_back({ple_conv_run_base, make_tagged_addr(12u, 0), 0});
-                    }
-                } else {
-                    req.inputs.push_back({kv_buf->base_addr + kv_stream_off0, make_tagged_addr(kTagKvKRead, 0), 0});
-                    req.inputs.push_back({kv_buf->base_addr + kv_stream_off0, make_tagged_addr(kTagKvVRead, 0), 0});
-                    req.inputs.push_back({kv_buf->base_addr + kv_stream_off0 + kv_w_shift, make_tagged_addr(kTagKvKWrite, 0), 0});
-                    req.inputs.push_back({kv_buf->base_addr + kv_stream_off0 + kv_w_shift, make_tagged_addr(kTagKvVWrite, 0), 0});
+            if (gather) {
+                if (one_launch ? step == 0 : boundary(step)) {
+                    const size_t end = one_launch ? n_layers : step;
+                    auto req = plan->q4_stages[end].request;
+                    req.inputs = make_base_inputs(true, true, false, false, end == n_layers, kv_w_shift);
+                    if (g.has_ple)
+                        req.inputs.push_back({ple_conv_run_base, make_tagged_addr(16u, 0), 0});
+                    if (pending_sparse)
+                        req.inputs.push_back({ctx.qsa_sparse_kv_ion.device_addr(), make_tagged_addr(sparse_tag, 0), 0});
+                    rt->launch_sync(req);
+                    ctx.stats.multi_fullnet_launches++;
+                    pending_sparse = false;
                 }
             } else {
-                req.inputs.push_back({ctx.logits_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
-            }
-
-            if (step > 0u) {
-                // Route prev_l from router_ion scores
-                const size_t prev_l = step - 1u;
-                const auto& pl = g.layers[prev_l];
-                const auto& mw = moe_w[prev_l];
-                const size_t r_bytes = static_cast<size_t>(pl.moe.n_experts) * sizeof(float);
-                if (ctx.opt_mmap_ion && ctx.router_ion.is_mapped()) {
-                    ctx.router_ion.invalidate(0, r_bytes);
-                    std::memcpy(host_router_scores.data(), ctx.router_ion.map(), r_bytes);
-                } else {
-                    ctx.router_ion.download(host_router_scores.data(), r_bytes, 0);
-                }
-                MoeRoutingParams rp;
-                rp.n_experts = pl.moe.n_experts;
-                rp.top_k = pl.moe.top_k;
-                rp.gating_func = pl.moe.gating_func;
-                rp.normalize_weights = pl.moe.normalize_weights;
-                rp.norm_eps = pl.moe.norm_eps;
-                rp.clamp_min = pl.moe.clamp_min;
-                rp.weights_scale = pl.moe.weights_scale;
-                const bool probs_on_npu = (rp.gating_func == MoeGatingFunc::Softmax ||
-                                           rp.gating_func == MoeGatingFunc::Sigmoid);
-                const float* bias_p = aux.layers[prev_l].exp_probs_b_host.empty()
-                                          ? nullptr
-                                          : aux.layers[prev_l].exp_probs_b_host.data();
-                MoeRouteResult route = moe_route_tokens(host_router_scores.data(), 1u, rp, probs_on_npu, bias_p);
-
-                // Upload routing weights
-                if (eu_pad_rw) {
-                    for (uint32_t s = 0; s < pl.moe.top_k; ++s) {
-                        for (uint32_t lane = 0; lane < 8u; ++lane) {
-                            eu_rw[s * 8u + lane] = route.expert_weights[s];
+                auto req = plan->q4_stages[step].request;
+                req.inputs.push_back({ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
+                req.inputs.push_back({wbuf0->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
+                req.inputs.push_back({ctx.rope_mask_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0});
+                req.inputs.push_back({aux_base, make_tagged_addr(13u, 0), 0});
+                if (has_next) {
+                    req.inputs.push_back({ctx.router_ion.device_addr(), make_tagged_addr(11u, 0), 0});
+                    if (next_is_gdn) {
+                        req.inputs.push_back({gdn_conv4_run_base, make_tagged_addr(kTagGdnConvState, 0), 0});
+                        req.inputs.push_back({gdn_rec_run_base, make_tagged_addr(kTagGdnRecState, 0), 0});
+                        if (next_has_ple) {
+                            req.inputs.push_back({ple_conv_run_base, make_tagged_addr(12u, 0), 0});
                         }
-                    }
-                    const size_t wb = static_cast<size_t>(pl.moe.top_k) * kEuBytes;
-                    if (ctx.opt_mmap_ion && ctx.rope_mask_ion.is_mapped()) {
-                        uint8_t* p = static_cast<uint8_t*>(ctx.rope_mask_ion.map());
-                        std::memcpy(p + routing_w_off, eu_rw.data(), wb);
-                        ctx.rope_mask_ion.flush(static_cast<size_t>(routing_w_off), wb);
                     } else {
-                        ctx.rope_mask_ion.upload(eu_rw.data(), wb, static_cast<size_t>(routing_w_off));
+                        req.inputs.push_back({kv_buf->base_addr + kv_stream_off0, make_tagged_addr(kTagKvKRead, 0), 0});
+                        req.inputs.push_back({kv_buf->base_addr + kv_stream_off0, make_tagged_addr(kTagKvVRead, 0), 0});
+                        req.inputs.push_back({kv_buf->base_addr + kv_stream_off0 + kv_w_shift, make_tagged_addr(kTagKvKWrite, 0), 0});
+                        req.inputs.push_back({kv_buf->base_addr + kv_stream_off0 + kv_w_shift, make_tagged_addr(kTagKvVWrite, 0), 0});
                     }
                 } else {
-                    const size_t wb = static_cast<size_t>(pl.moe.top_k) * sizeof(float);
-                    ctx.rope_mask_ion.upload(route.expert_weights.data(), wb, static_cast<size_t>(routing_w_off));
+                    req.inputs.push_back({ctx.logits_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
                 }
 
-                // Bind active expert Tag shifts!
-                for (uint32_t s = 0; s < pl.moe.top_k; ++s) {
-                    const uint32_t eid = route.expert_ids[s];
-                    req.inputs.push_back({wbuf0->base_addr + static_cast<uint64_t>(eid) * mw.stride_gate,
-                                          make_tagged_addr(plan->gu_tags[step][s], 0), 0});
-                    req.inputs.push_back({wbuf0->base_addr + static_cast<uint64_t>(eid) * mw.stride_down,
-                                          make_tagged_addr(plan->down_tags[step][s], 0), 0});
+                if (step > 0u) {
+                    // Route prev_l from router_ion scores
+                    const size_t prev_l = step - 1u;
+                    const auto& pl = g.layers[prev_l];
+                    const auto& mw = moe_w[prev_l];
+                    const size_t r_bytes = static_cast<size_t>(pl.moe.n_experts) * sizeof(float);
+                    if (ctx.opt_mmap_ion && ctx.router_ion.is_mapped()) {
+                        ctx.router_ion.invalidate(0, r_bytes);
+                        std::memcpy(host_router_scores.data(), ctx.router_ion.map(), r_bytes);
+                    } else {
+                        ctx.router_ion.download(host_router_scores.data(), r_bytes, 0);
+                    }
+                    MoeRoutingParams rp;
+                    rp.n_experts = pl.moe.n_experts;
+                    rp.top_k = pl.moe.top_k;
+                    rp.gating_func = pl.moe.gating_func;
+                    rp.normalize_weights = pl.moe.normalize_weights;
+                    rp.norm_eps = pl.moe.norm_eps;
+                    rp.clamp_min = pl.moe.clamp_min;
+                    rp.weights_scale = pl.moe.weights_scale;
+                    const bool probs_on_npu = (rp.gating_func == MoeGatingFunc::Softmax ||
+                                               rp.gating_func == MoeGatingFunc::Sigmoid);
+                    const float* bias_p = aux.layers[prev_l].exp_probs_b_host.empty()
+                                              ? nullptr
+                                              : aux.layers[prev_l].exp_probs_b_host.data();
+                    MoeRouteResult route = moe_route_tokens(host_router_scores.data(), 1u, rp, probs_on_npu, bias_p);
+
+                    // Upload routing weights
+                    if (eu_pad_rw) {
+                        for (uint32_t s = 0; s < pl.moe.top_k; ++s) {
+                            for (uint32_t lane = 0; lane < 8u; ++lane) {
+                                eu_rw[s * 8u + lane] = route.expert_weights[s];
+                            }
+                        }
+                        const size_t wb = static_cast<size_t>(pl.moe.top_k) * kEuBytes;
+                        if (ctx.opt_mmap_ion && ctx.rope_mask_ion.is_mapped()) {
+                            uint8_t* p = static_cast<uint8_t*>(ctx.rope_mask_ion.map());
+                            std::memcpy(p + routing_w_off, eu_rw.data(), wb);
+                            ctx.rope_mask_ion.flush(static_cast<size_t>(routing_w_off), wb);
+                        } else {
+                            ctx.rope_mask_ion.upload(eu_rw.data(), wb, static_cast<size_t>(routing_w_off));
+                        }
+                    } else {
+                        const size_t wb = static_cast<size_t>(pl.moe.top_k) * sizeof(float);
+                        ctx.rope_mask_ion.upload(route.expert_weights.data(), wb, static_cast<size_t>(routing_w_off));
+                    }
+
+                    // Bind active expert Tag shifts!
+                    for (uint32_t s = 0; s < pl.moe.top_k; ++s) {
+                        const uint32_t eid = route.expert_ids[s];
+                        req.inputs.push_back({wbuf0->base_addr + static_cast<uint64_t>(eid) * mw.stride_gate,
+                                              make_tagged_addr(plan->gu_tags[step][s], 0), 0});
+                        req.inputs.push_back({wbuf0->base_addr + static_cast<uint64_t>(eid) * mw.stride_down,
+                                              make_tagged_addr(plan->down_tags[step][s], 0), 0});
+                    }
                 }
+                rt->launch_sync(req);
+                ctx.stats.multi_fullnet_launches++;
             }
 
-            rt->launch_sync(req);
-            ctx.stats.multi_fullnet_launches++;
-
-            // Keep host QSA idx_cache mirror 100% up-to-date after each FA layer!
             if (has_next && !next_is_gdn && g.layers[step].qsa.active) {
                 const auto& ql = g.layers[step];
                 uint16_t k_raw_h[256];
                 const size_t kb = static_cast<size_t>(idx_head_dim) * sizeof(uint16_t);
                 if (ctx.opt_mmap_ion && ctx.neuron_ion.is_mapped()) {
-                    ctx.neuron_ion.invalidate(static_cast<size_t>(q4_base + q4.qsa_kraw), kb);
-                    std::memcpy(k_raw_h, static_cast<const uint8_t*>(ctx.neuron_ion.map()) + q4_base + q4.qsa_kraw, kb);
+                    ctx.neuron_ion.invalidate(static_cast<size_t>(raw_offset(step)), kb);
+                    std::memcpy(k_raw_h, static_cast<const uint8_t*>(ctx.neuron_ion.map()) + raw_offset(step), kb);
                 } else {
-                    ctx.neuron_ion.download(k_raw_h, kb, static_cast<size_t>(q4_base + q4.qsa_kraw));
+                    ctx.neuron_ion.download(k_raw_h, kb, static_cast<size_t>(raw_offset(step)));
                 }
                 update_qsa_idx_cache_layer(ctx, ql, 1u, max_seq, n_kv_streams,
                                            k_raw_h, host_idx_k_idxs.data(),
@@ -2000,8 +2100,9 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                     const size_t sp_one = align_up_sz(
                         static_cast<size_t>(ql.n_kv_heads) * fixed_kv_b * ql.head_dim * 2u, 4096u);
                     stage_indices(gs, fixed_kv_b, 2u * sp_one);
-                    // Cached gather + FA + output projection + HC + router.
-                    {
+                    if (gather) {
+                        pending_sparse = true;
+                    } else {
                         auto preq = plan->qsa_post_cmds[step].request;
                         preq.inputs = make_base_inputs(true, false, false, true, false);
                         preq.inputs.push_back({ctx.qsa_sparse_kv_ion.device_addr(), make_tagged_addr(12u, 0), 0});
@@ -2013,6 +2114,18 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
         }
 
         // Deliver logits / sampling tail
+
+        if (gather) {
+            if (ctx.opt_mmap_ion && ctx.neuron_ion.is_mapped()) {
+                ctx.neuron_ion.invalidate(guard_base, guard_bytes);
+                const auto* ptr = static_cast<const uint8_t*>(ctx.neuron_ion.map()) + guard_base;
+                check_route_guard(g, reinterpret_cast<const float*>(ptr), route_score_bytes, guard_stride);
+            } else {
+                host_router_scores.resize(guard_bytes / sizeof(float));
+                ctx.neuron_ion.download(host_router_scores.data(), guard_bytes, guard_base);
+                check_route_guard(g, host_router_scores.data(), route_score_bytes, guard_stride);
+            }
+        }
         const size_t logits_bytes = static_cast<size_t>(g.vocab_size) * sizeof(uint16_t);
         if (g.sampling_tail.valid && ctx.opt_stoch_sampling) {
             const uint16_t* mapped = ctx.opt_mmap_ion ? static_cast<const uint16_t*>(ctx.logits_ion.map()) : nullptr;
