@@ -5112,13 +5112,17 @@ uint32_t emit_moe_ffn_prefill_4core(
         BatchedS4Raw r;
         r.nb = nb;
         uint32_t sc = 0;
-        const uint32_t v_acc = sc;  sc += align64(nb * w_lane_f32_bytes);
-        const uint32_t v_tmpf = sc; sc += align64(nb * w_lane_f32_bytes);
-        const uint32_t bf_sz = align64(nb * w_lane_bf_bytes);
+        // Keep the same LMEM addresses for a full tile and its tail. The
+        // first weight DMA for tile i overlaps the output store for i-1.
+        // Shrinking allocations to nb can overwrite that live output (e.g.
+        // 64 + 48 rows per core, H=2048). Only transfer extents may shrink.
+        const uint32_t v_acc = sc;  sc += align64(s4_nb * w_lane_f32_bytes);
+        const uint32_t v_tmpf = sc; sc += align64(s4_nb * w_lane_f32_bytes);
+        const uint32_t bf_sz = align64(s4_nb * w_lane_bf_bytes);
         r.v_tmpbf[0] = sc; sc += bf_sz;
         r.v_tmpbf[1] = sc; sc += bf_sz;
         const uint32_t v_outbf[2] = {sc, sc + bf_sz}; sc += 2u * bf_sz;
-        const uint32_t w_sz = align64(f32_eu_stride(nb) * 4u);
+        const uint32_t w_sz = align64(f32_eu_stride(s4_nb) * 4u);
         const uint32_t v_w0[2] = {sc, sc + w_sz}; sc += 2u * w_sz;
         const uint32_t v_wbc[2] = {sc, sc + w_sz}; sc += 2u * w_sz;
         out_peak = std::max(out_peak, sc);

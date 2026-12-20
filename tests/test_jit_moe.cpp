@@ -353,6 +353,45 @@ TEST_CASE(emit_moe_ffn_decode_4core_sparse_active_only) {
     }
 }
 
+TEST_CASE(scatter_tail_does_not_move_weight_dma_into_previous_output) {
+    for (uint32_t nc : {1u, 2u, 4u}) {
+        // 64 + 48 rows. A compact tail placed the weight DMA at 96 KiB,
+        // which was still live as the first block's output.
+        MoeRouteResult rows;
+        rows.M = nc * 112u;
+        rows.top_k = 2;
+        MoeFfnPrefillConfig cfg;
+        cfg.M = rows.M;
+        cfg.hidden_size = 2048;
+        cfg.ffn_exp_size = 512;
+        cfg.emit_stage1_gather = false;
+        cfg.vectorize_scatter_64lane = true;
+        cfg.offset_routing_w_t = 64ull << 20;
+        cfg.offset_scatter_t = 65ull << 20;
+        MultiCoreCmdBuffer cmd(nc);
+        ASSERT_TRUE(emit_moe_ffn_prefill_4core(cmd, cfg, rows) <= kLaneSize);
+        for (uint32_t c = 0; c < nc; ++c) {
+            const auto& bytes = cmd.core(c).gdma_bytes();
+            std::vector<uint64_t> weight_dst;
+            for (size_t pos = 0; pos < bytes.size();) {
+                const auto* d = bytes.data() + pos;
+                if (d[0] & 8u) { pos += DmaSysDesc::kSize; continue; }
+                pos += DmaTensorDesc::kSize;
+                uint64_t src, dst;
+                std::memcpy(&src, d + 64, sizeof(src));
+                std::memcpy(&dst, d + 72, sizeof(dst));
+                src &= kAddrMask45;
+                const uint64_t begin = make_tagged_addr(cfg.tag_act, cfg.offset_routing_w_t);
+                if (src >= begin && src < begin + rows.M * rows.top_k * 4u)
+                    weight_dst.push_back(dst & kAddrMask45);
+            }
+            ASSERT_EQ(weight_dst.size(), 4u);
+            ASSERT_EQ(weight_dst[0], weight_dst[2]);
+            ASSERT_EQ(weight_dst[1], weight_dst[3]);
+        }
+    }
+}
+
 TEST_CASE(prefill_indexed_rows_keep_compute_while_removing_token_dmas) {
     for (const uint32_t m : {32u, 67u}) {
         MoeRoutingParams rp;
