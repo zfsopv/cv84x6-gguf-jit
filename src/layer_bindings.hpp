@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cv84x6/jit_layer.hpp"
+#include "dma_binding.hpp"
 
 #include <array>
 #include <cstring>
@@ -28,18 +29,7 @@ struct LayerBindings {
             if (s.role == PatchRole::None || s.slot_id > kSlotGdnSpgb) continue;
             const auto& e = entries[index(s.role, s.slot_id)];
             if (e.role != s.role) continue;
-            if (size_t(s.gdma_byte_offset) + DmaTensorDesc::kSize > core.gdma_size())
-                throw std::out_of_range("invalid layer patch offset");
-            const uint8_t tag = e.tag == kKeepExistingTag ? extract_tag(s.base_addr45) : e.tag;
-            const uint64_t addr = make_tagged_addr(tag, extract_offset(s.base_addr45) + e.offset);
-            // The two tagged address fields occupy the low 45 bits of
-            // separate words. Keep the upper bits and avoid a byte loop.
-            const size_t bit = s.is_dst ? DmaTensorDesc::kDstAddrBitOffset : DmaTensorDesc::kSrcAddrBitOffset;
-            auto* field = dst + s.gdma_byte_offset + bit / 8u;
-            uint64_t word;
-            std::memcpy(&word, field, sizeof(word));
-            word = (word & ~kAddrMask45) | addr;
-            std::memcpy(field, &word, sizeof(word));
+            bind_dma(core, dst, s, e.tag, e.offset);
             ++count;
         }
         return count;

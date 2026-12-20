@@ -2061,6 +2061,10 @@ uint32_t emit_bf16_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
     const uint32_t num_cores = cmd_buf.num_cores();
     const bool has_post = cfg.has_bias || cfg.post_act != MatMulPostAct::None || cfg.fuse_residual;
     const bool decode_path = (cfg.M == 1u) || (cfg.M <= kNpuNum && !has_post);
+    const uint32_t rows = cfg.rows_per_item ? cfg.rows_per_item : cfg.M;
+    if (cfg.M % rows || (rows < cfg.M && (rows == 1 || (!has_post && rows <= kNpuNum)))) {
+        throw std::invalid_argument("Bf16MatMulConfig: invalid packed prefill shape");
+    }
     uint32_t core_n_start[kCoreNum] = {0}, core_n_len[kCoreNum] = {0};
     partition_n_cores(cfg.N, num_cores, core_n_start, core_n_len);
     const uint32_t max_core_n = *std::max_element(core_n_len, core_n_len + num_cores);
@@ -2194,10 +2198,10 @@ uint32_t emit_bf16_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
 
     std::vector<uint32_t> tm_cands;
     if (decode_path) {
-        tm_cands.push_back(cfg.M);
+        tm_cands.push_back(rows);
     } else {
         for (uint32_t c : {512u, 256u, 192u, 128u, 64u, 32u, 16u, 1u}) {
-            uint32_t v = std::min(cfg.M, c);
+            uint32_t v = std::min(rows, c);
             if (v > 0 && std::find(tm_cands.begin(), tm_cands.end(), v) == tm_cands.end()) {
                 tm_cands.push_back(v);
             }
@@ -2261,7 +2265,7 @@ uint32_t emit_bf16_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
     }
 
     // 2. If single-K couldn't fit all M rows (e.g. ViT fc2/merger K=4096, M=576+), try K-outer resident-Y!
-    if (!decode_path && (chosen_tm == 0 || div_up(cfg.M, chosen_tm) > 1u)) {
+    if (!decode_path && (chosen_tm == 0 || div_up(rows, chosen_tm) > 1u)) {
         std::vector<uint32_t> k_cands;
         for (uint32_t d : {2u, 3u, 4u, 8u}) {
             if (cfg.K % d == 0 && (cfg.K / d) >= 256u && ((cfg.K / d) % 16u) == 0) {
@@ -2274,10 +2278,10 @@ uint32_t emit_bf16_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
             }
         }
         std::sort(k_cands.begin(), k_cands.end(), std::greater<uint32_t>());
-        uint32_t std_passes = (chosen_tm > 0) ? div_up(cfg.M, chosen_tm) : UINT32_MAX;
+        uint32_t std_passes = (chosen_tm > 0) ? div_up(rows, chosen_tm) : UINT32_MAX;
 
         for (uint32_t tm : tm_cands) {
-            if (div_up(cfg.M, tm) >= std_passes) continue;
+            if (div_up(rows, tm) >= std_passes) continue;
             uint32_t post_tm = (tm <= 64u) ? tm : 64u;
             for (uint32_t tk : k_cands) {
                 for (uint32_t tn : tn_cands) {
@@ -2300,6 +2304,25 @@ uint32_t emit_bf16_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
 
     if (chosen_tm == 0) {
         throw std::runtime_error("emit_bf16_matmul_4core: failed to find LMEM tiling");
+    }
+
+    // Share W over more input rows only if the same K tiles fit. Changing
+    // K partitions changes the association of the FP32 partial sums.
+    if (rows < cfg.M) {
+        for (uint32_t cap : {512u, 256u, 192u, 128u, 64u, 32u, 16u}) {
+            const uint32_t tm = std::min(cap, cfg.M);
+            if (tm <= chosen_tm || div_up(cfg.M, tm) >= div_up(cfg.M, chosen_tm)) break;
+            const uint32_t post_tm = std::min(tm, 64u);
+            for (uint32_t tn : tn_cands) {
+                const auto cand = build_bf16_lmem(tm, chosen_tk, tn, post_tm, chosen_k_outer);
+                if (cand.total_bytes > kLaneSize) continue;
+                chosen_tm = tm;
+                chosen_tn = tn;
+                chosen_post_tm = post_tm;
+                lmem = cand;
+                break;
+            }
+        }
     }
 
     auto emit_post_ops = [&](CoreCmdStream& st, uint32_t tm, uint32_t tn,

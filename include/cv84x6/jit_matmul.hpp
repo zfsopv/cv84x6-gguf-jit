@@ -187,6 +187,9 @@ struct Bf16MatMulConfig {
     bool emit_barriers = false;
     uint16_t start_msg_id = 0x18;
     uint16_t end_msg_id = 0x18;
+
+    // Row-concatenated inputs retain the reduction order of a single item.
+    uint32_t rows_per_item = 0;
 };
 
 // Compute optimal 1/2/4-core LMEM double-buffered tiling for any (M, K, N)
