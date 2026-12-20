@@ -1,5 +1,7 @@
 # 分阶段复用与增量更新
 
+[最新跨架构结果和 Google T4 精度对照](cross-architecture-performance.md)
+
 本轮对照为同一 PR 的 `282921b` 和 `f18b13c`。两侧均包含 KV 尾块修复以及上一轮的索引 gather，详见[前一轮对照](sparse-attention-performance.md)。只改外置后端，保留上游 llama.cpp `7b923e60`、原 GGUF、CPU 选专家及双精度归一化、KV 精度、运算顺序和每步读回。没有采用改变 logits 的片上路由试验。
 
 ## 哪些工作能复用
