@@ -54,6 +54,22 @@ TEST_CASE(layer_bindings_match_independent_descriptor_rewrites) {
     }
 }
 
+TEST_CASE(recurrent_image_keys_include_state_weights_scales_and_tags) {
+    LayerWeightOffsets w;
+    const auto a = detail::LayerBindings::recurrent(w, 10, 20);
+    ASSERT_TRUE(a == detail::LayerBindings::recurrent(w, 10, 20));
+    ASSERT_TRUE(!(a == detail::LayerBindings::recurrent(w, 11, 20)));
+    ASSERT_TRUE(!(a == detail::LayerBindings::recurrent(w, 10, 21)));
+    w.down_w = 1;
+    ASSERT_TRUE(!(a == detail::LayerBindings::recurrent(w, 10, 20)));
+    w.down_w = 0;
+    w.down_q = 1;
+    ASSERT_TRUE(!(a == detail::LayerBindings::recurrent(w, 10, 20)));
+    auto b = a;
+    b.set(PatchRole::Weight, 17, 0, kSlotGdnConvW);
+    ASSERT_TRUE(!(a == b));
+}
+
 TEST_CASE(test_noncontiguous_kv_write_ranges) {
     const int64_t cells[] = {0, 1, 2, 509, 510, 8, 511};
     auto runs = detail::kv_write_runs(7, [&](uint32_t i) { return cells[i]; });

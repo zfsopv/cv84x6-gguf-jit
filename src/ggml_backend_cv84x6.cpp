@@ -2032,7 +2032,7 @@ struct DenseLayerTemplate {
     // build. Recurrent templates retained across builds also check the owner.
     bool matches(const TransformerLayerConfig& b) const {
         const auto& a = cfg;
-        return a.quant == b.quant && a.ffn_size == b.ffn_size &&
+        return a.is_gdn == b.is_gdn && a.quant == b.quant && a.ffn_size == b.ffn_size &&
                a.has_q_bias == b.has_q_bias && a.has_k_bias == b.has_k_bias &&
                a.has_v_bias == b.has_v_bias && a.has_o_bias == b.has_o_bias &&
                a.has_qk_norm == b.has_qk_norm && a.has_full_qk_norm == b.has_full_qk_norm &&
@@ -2046,14 +2046,53 @@ struct DenseLayerTemplate {
     }
 };
 
+// A recurrent run is independent of the attention window. Keep its exact
+// template identity (including quantization) and relative tensor bindings.
+// Execution always supplies the current bases, including recurrent state.
+using ProgramPtr = std::shared_ptr<const detail::StaticProgram>;
+struct RecurrentRun {
+    std::vector<const MultiCoreCmdBuffer*> code;
+    std::vector<detail::LayerBindings> bindings;
+    ProgramPtr image;
+};
+
 struct RecurrentTemplates {
     using Key = std::array<uint64_t, 8>;
     Key owner{};
     std::vector<std::shared_ptr<const DenseLayerTemplate>> layers;
+    std::vector<RecurrentRun> runs; // pointers owned by layers
 };
 
 struct CachedLlmPlan {
     detail::StaticProgram cmd;
+    std::vector<ProgramPtr> runs;
+
+    // Keep one launch for decode, verification and non-hybrid models.
+    // Submit prefill spans to the same ordered queue, bounding outstanding
+    // requests. On submission failure drain earlier work before returning.
+    size_t launch_prefill(BareRuntime& rt, MultiFullnetRequest& req) const {
+        if (runs.empty()) {
+            cmd.fill_request(req);
+            rt.launch_sync(req);
+            return 1;
+        }
+        size_t pending = 0;
+        try {
+            for (const auto& run : runs) {
+                run->fill_request(req);
+                rt.launch_async(req);
+                if (++pending == 8) {
+                    pending = 0;
+                    rt.sync();
+                }
+            }
+        } catch (...) {
+            if (pending) rt.sync();
+            throw;
+        }
+        if (pending) rt.sync();
+        return runs.size();
+    }
     NeuronLayout neuron_layout;
     RopeMaskLayout rope_layout;
     uint32_t chunk_M = 1;
@@ -3635,6 +3674,7 @@ struct LlmPlanExecConfig {
     bool fa_per_stream_kv_read = false;
     std::vector<KvWriteRun> fa_kv_write_runs;
     bool fa_causal_suffix = false;
+    bool share_recurrent_runs = false;
     uint32_t gdn_n_seqs = 1;
     uint64_t gdn_conv_slot_stride = 0;
     uint64_t gdn_rec_slot_stride = 0;
@@ -3897,10 +3937,6 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
             t.code = jit_transformer_layer_4core(t.cfg, rt.num_cores(), rt.core_start());
         }
     });
-    if (use_cache) {
-        cache.owner = owner;
-        cache.layers = std::move(recurrent);
-    }
 
     MultiCoreCmdBuffer head_cmd(rt.topology());
     if (fuse_head && g.has_output_norm && g.has_lm_head) {
@@ -3939,11 +3975,45 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
     }
 
     CachedLlmPlan plan;
-    plan.cmd = detail::StaticProgram::upload_groups(
-        rt, cmd_ptrs, ctx.opt_mmap_ion, g_thread_pool(),
-        [&](size_t i, const CoreCmdStream& core, uint8_t* gdma) {
-            if (i < bindings.size()) bindings[i].apply(core, gdma);
-        });
+    auto upload = [&](const auto& groups, size_t offset) {
+        return detail::StaticProgram::upload_groups(
+            rt, groups, ctx.opt_mmap_ion, g_thread_pool(),
+            [&](size_t i, const CoreCmdStream& core, uint8_t* gdma) {
+                if (offset + i < bindings.size()) bindings[offset + i].apply(core, gdma);
+            });
+    };
+    std::vector<RecurrentRun> next;
+    if (use_cache && pcfg.share_recurrent_runs && !fuse_head && M >= 256 &&
+        pcfg.gdn_n_seqs == 1 && !env_flag("CV84X6_NO_GDN_RUN_CACHE")) {
+        // Previous templates live until comparison and upload have succeeded.
+        for (size_t first = 0, end; first < g.layers.size(); first = end) {
+            const bool is_gdn = g.layers[first].is_gdn;
+            end = first + 1;
+            while (end < g.layers.size() && g.layers[end].is_gdn == is_gdn) ++end;
+            std::vector<const MultiCoreCmdBuffer*> groups(cmd_ptrs.begin() + first, cmd_ptrs.begin() + end);
+            if (!is_gdn) {
+                plan.runs.push_back(std::make_shared<detail::StaticProgram>(upload(groups, first)));
+                continue;
+            }
+            RecurrentRun run;
+            run.code = std::move(groups);
+            run.bindings.assign(bindings.begin() + first, bindings.begin() + end);
+            if (owner == cache.owner && next.size() < cache.runs.size()) {
+                const auto& prev = cache.runs[next.size()];
+                if (prev.code == run.code && prev.bindings == run.bindings) run.image = prev.image;
+            }
+            if (!run.image) run.image = std::make_shared<detail::StaticProgram>(upload(run.code, first));
+            plan.runs.push_back(run.image);
+            next.push_back(std::move(run));
+        }
+    } else {
+        plan.cmd = upload(cmd_ptrs, 0);
+    }
+    if (use_cache) {
+        cache.runs = std::move(next);
+        cache.layers = std::move(recurrent);
+        cache.owner = owner;
+    }
     plan.neuron_layout = nlayout;
     plan.rope_layout = rlayout;
     plan.chunk_M = M;
@@ -9612,11 +9682,8 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
                     req.inputs.push_back({gdn_spgb_run_base, make_tagged_addr(kTagGdnSpgb, 0), 0});
                 }
             }
-            plan->cmd.fill_request(req);
-
             auto tp_pnpu = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            rt->launch_sync(req);
-            ctx.stats.multi_fullnet_launches++;
+            ctx.stats.multi_fullnet_launches += plan->launch_prefill(*rt, req);
             if (prof) ctx.prof.pp_npu_us += us_since(tp_pnpu);
 
             auto tp_ppost = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -9723,11 +9790,8 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
                 req.inputs.push_back({gdn_spv_run_base, make_tagged_addr(kTagGdnSpv, 0), 0});
                 req.inputs.push_back({gdn_spgb_run_base, make_tagged_addr(kTagGdnSpgb, 0), 0});
             }
-            plan->cmd.fill_request(req);
-
             auto tp_pnpu = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            rt->launch_sync(req);
-            ctx.stats.multi_fullnet_launches++;
+            ctx.stats.multi_fullnet_launches += plan->launch_prefill(*rt, req);
             if (prof) ctx.prof.pp_npu_us += us_since(tp_pnpu);
 
             auto tp_ppost = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -9804,6 +9868,7 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
                     ctx.prefill_plans.erase(evict);
                 }
                 LlmPlanExecConfig pcfg;
+                pcfg.share_recurrent_runs = true;
                 pcfg.M = cur_M;
                 pcfg.kv_bucket = kv_bucket;
                 pcfg.max_seq = max_seq;
@@ -9910,11 +9975,8 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
                 req.inputs.push_back({gdn_spgb_run_base, make_tagged_addr(kTagGdnSpgb, 0), 0});
             }
         }
-        plan->cmd.fill_request(req);
-
         auto tp_pnpu = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        rt->launch_sync(req);
-        ctx.stats.multi_fullnet_launches++;
+        ctx.stats.multi_fullnet_launches += plan->launch_prefill(*rt, req);
         if (prof) ctx.prof.pp_npu_us += us_since(tp_pnpu);
 
         auto tp_ppost = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};

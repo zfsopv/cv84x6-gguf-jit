@@ -18,6 +18,8 @@ struct LayerBindings {
         entries.at(index(role, slot)) = {offset, role, tag};
     }
 
+    bool operator==(const LayerBindings& other) const { return entries == other.entries; }
+
     // Read relative offsets from the immutable template, never from a previously
     // patched image. The caller has copied this core's bytes to dst.
     size_t apply(const CoreCmdStream& core, uint8_t* dst) const {
@@ -57,6 +59,9 @@ private:
         uint64_t offset;
         PatchRole role;
         uint8_t tag;
+        bool operator==(const Entry& other) const {
+            return offset == other.offset && role == other.role && tag == other.tag;
+        }
     };
     static size_t index(PatchRole role, uint32_t slot) {
         return size_t(slot) * 2 + (role == PatchRole::ScaleZp);
