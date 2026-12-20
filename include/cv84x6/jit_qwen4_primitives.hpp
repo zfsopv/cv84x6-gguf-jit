@@ -85,6 +85,7 @@ struct HcMixConfig {
 
     bool emit_end_barrier = true;
     uint16_t base_msg_id = 0x18;
+    bool group_streams = true;
 };
 
 // Hyper-Connections Post-Combiner (dsv4_hc_post, identity comb) + optional fused next Grouped RMSNorm:
@@ -193,6 +194,7 @@ struct QsaIndexerScoreConfig {
 
     bool emit_end_barrier = true;
     uint16_t barrier_msg_id = 0x18;
+    bool group_heads = true;
 };
 
 // Coalesced contiguous KV cell run for sparse NPU GDMA gather

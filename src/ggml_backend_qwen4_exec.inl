@@ -60,6 +60,7 @@ void bind_hc_mix_weights(const MatchedHcMix& hm,
                          HcMixConfig& cfg) {
     cfg.hidden_size = static_cast<uint32_t>(hm.w_norm->ne[0]);
     cfg.hc_mult = hm.hc_mult;
+    cfg.group_streams = !env_flag("CV84X6_NO_HC_GROUP");
     cfg.hc_low_rank = hm.hc_low_rank;
     cfg.rms_eps = hm.rms_eps;
     cfg.tag_weights = kTagLayerWeights;
@@ -1307,6 +1308,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
             QsaIndexerScoreConfig sc;
             sc.M = M;
             sc.n_pool = width;
+            sc.group_heads = !env_flag("CV84X6_NO_IDX_GROUP");
             sc.idx_n_heads = idx_n_heads;
             sc.idx_head_dim = idx_head_dim;
             sc.tag_q_idx = kTagActNeuron;

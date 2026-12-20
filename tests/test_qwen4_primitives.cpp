@@ -269,6 +269,37 @@ TEST_CASE(qsa_batch_preserves_rows_tails_and_effective_width) {
     ASSERT_EQ(seen, 1023u);
 }
 
+TEST_CASE(folded_hc_and_index_scores_need_fewer_descriptors) {
+    for (const auto& topo : all_topologies()) {
+        HcMixConfig hc;
+        hc.skip_grouped_rmsnorm = true;
+        hc.up_sym_zp = hc.down_sym_zp = hc.inject_sym_zp = kSymZpQ8_0;
+        MultiCoreCmdBuffer base(topo), fast(topo);
+        hc.group_streams = false;
+        verify_cmd_valid(base, emit_hc_mix_4core(base, hc));
+        hc.group_streams = true;
+        verify_cmd_valid(fast, emit_hc_mix_4core(fast, hc));
+        for (uint32_t c = 0; c < fast.num_cores(); ++c) {
+            ASSERT_TRUE(fast.core(c).bdc_cmd_count() < base.core(c).bdc_cmd_count());
+            ASSERT_TRUE(fast.core(c).gdma_cmd_count() < base.core(c).gdma_cmd_count());
+        }
+        for (uint32_t rows : {1u, 16u, 64u, 137u}) {
+            QsaIndexerScoreConfig score;
+            score.M = rows;
+            score.n_pool = 2048;
+            MultiCoreCmdBuffer single(topo), folded(topo);
+            score.group_heads = false;
+            verify_cmd_valid(single, emit_qsa_indexer_score_4core(single, score));
+            score.group_heads = true;
+            verify_cmd_valid(folded, emit_qsa_indexer_score_4core(folded, score));
+            for (uint32_t c = 0; c < folded.num_cores(); ++c) {
+                ASSERT_TRUE(folded.core(c).gdma_cmd_count() < single.core(c).gdma_cmd_count());
+                ASSERT_TRUE(folded.core(c).bdc_cmd_count() < single.core(c).bdc_cmd_count());
+            }
+        }
+    }
+}
+
 TEST_CASE(qsa_compact_membership_matches_sort) {
     std::mt19937 rand(3645);
     constexpr uint32_t m = 17, pools = 39, k = 4, cap = 173;
