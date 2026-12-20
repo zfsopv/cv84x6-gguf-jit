@@ -920,15 +920,12 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
             return GGML_STATUS_FAILED;
         }
         host_ple_bf16.resize(static_cast<size_t>(g.M) * ple_emb_dim);
-        ple_lookup_rows_to_bf16(static_cast<const uint8_t*>(g.ple_table_w->data),
-                                ple_gt,
-                                static_cast<uint64_t>(g.ple_table_w->ne[1]),
-                                g.ple_head_dim,
-                                g.ple_n_heads,
-                                ple_rows.data(),
-                                g.M,
-                                g.ple_table_scale,
-                                host_ple_bf16.data());
+        const auto* table = g.ple_table_w;
+        if (ple_rows.size() > UINT32_MAX || table->ne[0] != g.ple_head_dim) return GGML_STATUS_FAILED;
+        detail::gather_embedding_rows(g_thread_pool(), static_cast<const uint8_t*>(table->data),
+                                      table->ne[1], table->nb[1], ple_gt, ple_rows.data(),
+                                      uint32_t(ple_rows.size()), g.ple_head_dim, g.ple_table_scale,
+                                      host_ple_bf16.data(), !env_flag("CV84X6_NO_ROW_REUSE"));
     }
 
     // Read inp_out_ids if present

@@ -1,6 +1,8 @@
 #include "attention_plan.hpp"
 #include "bounded_cache.hpp"
 #include "parallel.hpp"
+#include "bf16_neon.hpp"
+#include "embedding_rows.hpp"
 #include "qsa_pool.hpp"
 #include "static_program.hpp"
 #include "layer_bindings.hpp"
@@ -107,18 +109,8 @@ inline int16_t bf16_order_key(uint16_t b) {
 void f32_to_bf16_range(const float* src, uint16_t* dst, size_t n) {
     size_t i = 0;
 #if defined(__aarch64__)
-    const uint32x4_t bias_base = vdupq_n_u32(0x7FFFu);
-    const uint32x4_t one = vdupq_n_u32(1u);
-    const uint32x4_t abs_mask = vdupq_n_u32(0x7FFFFFFFu);
-    const uint32x4_t inf_bits = vdupq_n_u32(0x7F800000u);
     for (; i + 4 <= n; i += 4) {
-        uint32x4_t u = vld1q_u32(reinterpret_cast<const uint32_t*>(src + i));
-        uint32x4_t is_nan = vcgtq_u32(vandq_u32(u, abs_mask), inf_bits);
-        uint32x4_t lsb = vandq_u32(vshrq_n_u32(u, 16), one);
-        uint32x4_t rounded = vshrq_n_u32(vaddq_u32(u, vaddq_u32(bias_base, lsb)), 16);
-        uint32x4_t nan_val = vorrq_u32(vshrq_n_u32(u, 16), vdupq_n_u32(0x0040u));
-        uint32x4_t res32 = vbslq_u32(is_nan, nan_val, rounded);
-        vst1_u16(dst + i, vmovn_u32(res32));
+        vst1_u16(dst + i, detail::round_bf16(vld1q_f32(src + i)));
     }
 #endif
     for (; i < n; ++i) {
@@ -4209,26 +4201,9 @@ void dequant_embd_rows_to_bf16(const ggml_tensor* embd_w,
                                uint32_t hidden_size,
                                float scale,
                                uint16_t* dst_bf16) {
-    const uint8_t* base_p = static_cast<const uint8_t*>(embd_w->data);
-    const size_t row_stride = static_cast<size_t>(embd_w->nb[1]);
-    const uint64_t max_rows = static_cast<uint64_t>(embd_w->ne[1]);
-    auto run_range = [&](size_t r_begin, size_t r_end) {
-        for (size_t r = r_begin; r < r_end; ++r) {
-            int32_t tid = tok_ids[r];
-            uint16_t* out_row = dst_bf16 + r * hidden_size;
-            if (tid < 0 || static_cast<uint64_t>(tid) >= max_rows) {
-                std::memset(out_row, 0, static_cast<size_t>(hidden_size) * sizeof(uint16_t));
-                continue;
-            }
-            const uint8_t* row_p = base_p + static_cast<size_t>(tid) * row_stride;
-            dequantize_raw_to_bf16(row_p, hidden_size, gt, out_row, scale);
-        }
-    };
-    if (n_rows >= 32u) {
-        g_thread_pool().parallel_for(n_rows, 16u, run_range);
-    } else {
-        run_range(0, n_rows);
-    }
+    detail::gather_embedding_rows(g_thread_pool(), static_cast<const uint8_t*>(embd_w->data),
+                                  embd_w->ne[1], embd_w->nb[1], gt, tok_ids, n_rows, hidden_size,
+                                  scale, dst_bf16, n_rows < 96 || !env_flag("CV84X6_NO_ROW_REUSE"));
 }
 
 // Fast NEON BF16 backend sampling chain (Greedy + Stochastic: TopK / MinP / TopP / Temp / Dist in ANY order)

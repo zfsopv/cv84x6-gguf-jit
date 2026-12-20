@@ -1,4 +1,5 @@
 #include "cv84x6/gguf.hpp"
+#include "bf16_neon.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -1087,9 +1088,14 @@ void dequantize_raw_to_bf16(const uint8_t* raw, size_t numel, GgmlType type,
                 const float d = f16_to_f32(read_u16_le(blk)) * scale;
                 const auto* qs = reinterpret_cast<const int8_t*>(blk + 2);
                 uint16_t* out = dst + b * 32;
+#if defined(__aarch64__)
+                detail::scaled_s8_to_bf16(out, vld1q_s8(qs), d);
+                detail::scaled_s8_to_bf16(out + 16, vld1q_s8(qs + 16), d);
+#else
                 for (size_t i = 0; i < 32; ++i) {
                     out[i] = f32_to_bf16(d * static_cast<float>(qs[i]));
                 }
+#endif
             }
             return;
         }
@@ -1100,12 +1106,20 @@ void dequantize_raw_to_bf16(const uint8_t* raw, size_t numel, GgmlType type,
                 const float d = f16_to_f32(read_u16_le(blk)) * scale;
                 const uint8_t* qs = blk + 2;
                 uint16_t* out = dst + b * 32;
+#if defined(__aarch64__)
+                const auto packed = vld1q_u8(qs);
+                const auto lo = vandq_u8(packed, vdupq_n_u8(15));
+                const auto hi = vshrq_n_u8(packed, 4);
+                detail::scaled_s8_to_bf16(out, vsubq_s8(vreinterpretq_s8_u8(lo), vdupq_n_s8(8)), d);
+                detail::scaled_s8_to_bf16(out + 16, vsubq_s8(vreinterpretq_s8_u8(hi), vdupq_n_s8(8)), d);
+#else
                 for (size_t i = 0; i < 16; ++i) {
                     int lo = static_cast<int>(qs[i] & 0x0Fu) - 8;
                     int hi = static_cast<int>((qs[i] >> 4) & 0x0Fu) - 8;
                     out[i] = f32_to_bf16(d * static_cast<float>(lo));
                     out[16 + i] = f32_to_bf16(d * static_cast<float>(hi));
                 }
+#endif
             }
             return;
         }
@@ -1236,10 +1250,19 @@ void dequantize_raw_to_bf16(const uint8_t* raw, size_t numel, GgmlType type,
                 const float d = f16_to_f32(read_u16_le(blk)) * scale;
                 const uint8_t* qs = blk + 2;
                 uint16_t* o = dst + b * 32;
+#if defined(__aarch64__)
+                const auto packed = vld1q_u8(qs);
+                const auto lut = vld1q_s8(kIq4Nl);
+                const auto lo = vqtbl1q_s8(lut, vandq_u8(packed, vdupq_n_u8(15)));
+                const auto hi = vqtbl1q_s8(lut, vshrq_n_u8(packed, 4));
+                detail::scaled_s8_to_bf16(o, lo, d);
+                detail::scaled_s8_to_bf16(o + 16, hi, d);
+#else
                 for (int j = 0; j < 16; ++j) {
                     o[j]      = f32_to_bf16(d * static_cast<float>(kIq4Nl[qs[j] & 0x0Fu]));
                     o[j + 16] = f32_to_bf16(d * static_cast<float>(kIq4Nl[qs[j] >> 4]));
                 }
+#endif
             }
             return;
         }

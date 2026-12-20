@@ -1,4 +1,5 @@
 #include "cv84x6/gguf.hpp"
+#include "../src/embedding_rows.hpp"
 #include "test_framework.hpp"
 
 #include <cmath>
@@ -9,6 +10,48 @@
 #include <vector>
 
 using namespace cv84x6;
+
+TEST_CASE(lookup_rows_keep_rne_scaling_padding_and_original_order) {
+    detail::WorkerPool workers;
+    std::mt19937 rng(3645);
+    constexpr uint32_t width = 128, rows = 353;
+    for (auto type : {GgmlType::Q4_0, GgmlType::Q8_0, GgmlType::IQ4_NL}) {
+        size_t elems, bytes;
+        ggml_type_block_info(type, elems, bytes);
+        const size_t stride = width / elems * bytes + 8;
+        std::vector<uint8_t> table(rows * stride, 0xff);
+        for (size_t row = 0; row < rows; ++row) {
+            for (size_t b = 0; b < width / elems; ++b) {
+                auto* block = table.data() + row * stride + b * bytes;
+                // Include signed zeros and subnormal scales.
+                uint16_t h = uint16_t((rng() % 0x7c00u) | ((b & 1u) << 15));
+                if (row < 2) h = uint16_t(row | ((b & 1u) << 15));
+                std::memcpy(block, &h, 2);
+                for (size_t i = 2; i < bytes; ++i) block[i] = uint8_t(i + row + b);
+            }
+        }
+        for (uint32_t len : {1u, 17u, 32u, 95u, 96u, 2049u}) {
+            std::vector<int32_t> ids(len);
+            for (uint32_t i = 0; i < len; ++i)
+                ids[i] = i % 5 == 0 ? 1 : (i % 5 == 1 ? 0 : int32_t(rng() % (rows + 30)) - 15);
+            for (float scale : {1.0f, -0.03125f}) {
+                std::vector<uint16_t> out(size_t(len) * width, 0x7fff);
+                detail::gather_embedding_rows(workers, table.data(), rows, stride, type,
+                                              ids.data(), len, width, scale, out.data());
+                for (size_t i = 0; i < len; ++i) {
+                    const bool ok = ids[i] >= 0 && uint32_t(ids[i]) < rows;
+                    if (ok) {
+                        const auto ref = dequantize_raw_to_f32(table.data() + ids[i] * stride, width, type);
+                        for (uint32_t j = 0; j < width; ++j)
+                            ASSERT_EQ(out[i * width + j], f32_to_bf16(ref[j] * scale));
+                    } else {
+                        for (uint32_t j = 0; j < width; ++j) ASSERT_EQ(out[i * width + j], 0u);
+                    }
+                }
+            }
+        }
+    }
+}
 
 namespace {
 
