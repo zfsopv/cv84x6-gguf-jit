@@ -848,6 +848,20 @@ Dq2MatMulTilingInfo plan_dq2_matmul_tiling(const Dq2MatMulConfig& cfg,
     //    reducing full weight passes from 4x-8x down to 1x (e.g., down_proj K=9216, M=512 -> tm=512, tk=2304)!
     if (cfg.allow_k_outer_resident_y && !info.use_decode_transpose_path && cfg.force_tk == 0 &&
         (!found_std || best_std.tk < cfg.K || div_up(cfg.M, best_std.tm) > 1u)) {
+        // Grouping independent requests can make a previously single-K
+        // projection spill. K-outer adds rounded partial results, so that
+        // change alone can alter the next token of an existing request.
+        // Retain the widest legal full-K panel, or the serial multi-K plan.
+        // A multi-K plan never preloads a mutable scale slab.
+        if (cfg.rows_per_sequence && cfg.rows_per_sequence < cfg.M &&
+            cfg.M % cfg.rows_per_sequence == 0 && !cfg.force_tm && !cfg.force_tn) {
+            auto single = cfg;
+            single.M = cfg.rows_per_sequence;
+            single.rows_per_sequence = 0;
+            const auto ref = plan_dq2_matmul_tiling(single, num_cores);
+            if (ref.tk == cfg.K && found_std && best_std.tk == cfg.K) return best_std;
+            if (ref.tk != cfg.K && !ref.use_decode_transpose_path) return ref;
+        }
         std::vector<uint32_t> kouter_tks;
         for (uint32_t d : {2u, 3u, 4u, 6u, 8u}) {
             if (cfg.K % d == 0) {

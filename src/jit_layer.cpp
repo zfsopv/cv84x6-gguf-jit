@@ -125,6 +125,9 @@ static auto layer_projection(MultiCoreCmdBuffer& cmd, const TransformerLayerConf
             mm.tag_scale_zp = kTagLayerWeights;
             mm.offset_scale_zp = q_off;
             mm.allow_k_outer_resident_y = cfg.use_k_outer_resident_y;
+            const auto streams = std::max(cfg.gdn_n_seqs, cfg.fa_n_streams);
+            if (streams > 1 && cfg.M % streams == 0)
+                mm.rows_per_sequence = cfg.M / streams;
             emit_dq2_matmul_4core(cmd, mm);
         }
         if (end_barrier) cmd.emit_all_cores_barrier(next_msg());

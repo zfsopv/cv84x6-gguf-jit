@@ -52,6 +52,9 @@ struct Dq2MatMulConfig {
     uint64_t scale_core_stride = 0;
     uint32_t out_n_stride = 0;     // 0 = cfg.N; >0 = full output DDR row stride
     uint32_t out_n_offset = 0;     // Starting column offset in output DDR row
+    // Equal-length, independent sequences share weight loads, but their
+    // reduction order must remain the same as in a single request.
+    uint32_t rows_per_sequence = 0;
 };
 
 struct Dq2MatMulTilingInfo {

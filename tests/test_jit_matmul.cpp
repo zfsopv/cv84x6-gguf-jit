@@ -504,6 +504,28 @@ TEST_CASE(test_short_k_prefill_widens_only_the_output_stripe) {
     }
 }
 
+TEST_CASE(test_parallel_requests_keep_their_reduction_order) {
+    for (uint32_t nc : {1u, 2u, 4u}) {
+        for (uint32_t k : {4096u, 9216u, 12288u}) {
+            for (uint32_t rows : {8u, 64u, 128u, 256u}) {
+                Dq2MatMulConfig cfg;
+                cfg.M = rows;
+                cfg.N = 2048;
+                cfg.K = k;
+                const auto ref = plan_dq2_matmul_tiling(cfg, nc);
+                cfg.rows_per_sequence = rows;
+                for (uint32_t count : {2u, 5u, 7u, 8u}) {
+                    cfg.M = count * rows;
+                    auto plan = plan_dq2_matmul_tiling(cfg, nc);
+                    ASSERT_EQ(plan.tk, ref.tk);
+                    ASSERT_EQ(plan.use_k_outer_resident_y, ref.use_k_outer_resident_y);
+                    ASSERT_TRUE(plan.peak_lmem_bytes_per_lane <= kLaneSize);
+                }
+            }
+        }
+    }
+}
+
 TEST_CASE(test_wide_prefill_stripes_preserve_k_partition) {
     for (uint32_t nc : {1u, 2u, 4u}) {
         for (uint32_t bits : {4u, 5u, 6u, 8u}) {
