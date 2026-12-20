@@ -109,6 +109,15 @@ bool is_quantized_mm_weight(const ggml_tensor* w) {
     }
 }
 
+// BF16 row-major [N,K] is already the native layout of the TIU weight
+// operand. Restrict the new path to the dense embedding planner. The MoE,
+// MTP and output-head planners still require repacked DQ2 metadata.
+bool is_dense_projection(const ggml_tensor* w, bool native_bf16) {
+    if (is_quantized_mm_weight(w)) return true;
+    return native_bf16 && w && w->type == GGML_TYPE_BF16 && ggml_is_matrix(w) &&
+           ggml_is_contiguous(w) && w->ne[0] % 16 == 0 && w->ne[1] % 16 == 0;
+}
+
 void hash_combine(uint64_t& h, uint64_t v) {
     h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
 }
@@ -246,7 +255,8 @@ bool match_swiglu_ffn(const ggml_tensor* ffn_out,
                       const ggml_tensor*& out_w_up,
                       const ggml_tensor*& out_w_gate,
                       const ggml_tensor*& out_w_down,
-                      uint32_t& out_ffn_size) {
+                      uint32_t& out_ffn_size,
+                      bool native_bf16 = false) {
     const ggml_tensor* w_down = nullptr;
     const ggml_tensor* b_down = nullptr;
     const ggml_tensor* down_in = nullptr;
@@ -284,7 +294,8 @@ bool match_swiglu_ffn(const ggml_tensor* ffn_out,
     if (b_gate != nullptr || b_up != nullptr) return false;
     if (unwrap_single_view(x_gate) != unwrap_single_view(expected_inp)) return false;
     if (unwrap_single_view(x_up) != unwrap_single_view(expected_inp)) return false;
-    if (!is_quantized_mm_weight(w_gate) || !is_quantized_mm_weight(w_up) || !is_quantized_mm_weight(w_down)) {
+    if (!is_dense_projection(w_gate, native_bf16) || !is_dense_projection(w_up, native_bf16) ||
+        !is_dense_projection(w_down, native_bf16)) {
         return false;
     }
     if (w_gate->ne[1] != w_up->ne[1] || w_down->ne[0] != w_gate->ne[1]) return false;
@@ -1051,14 +1062,15 @@ bool match_full_attention_branch(const ggml_tensor* attn_out,
                                  const std::unordered_map<const ggml_tensor*, const ggml_tensor*>& cache_set_rows,
                                  const std::unordered_map<const ggml_tensor*, const ggml_tensor*>& idx_scatter_rows,
                                  MatchedLlmLayer& layer,
-                                 const ggml_tensor*& out_crop_ids) {
+                                 const ggml_tensor*& out_crop_ids,
+                                 bool native_bf16 = false) {
     // 1. Optional crop at very end (after wo) in llama/qwen2/qwen3 last layer
     const ggml_tensor* cur = unwrap_optional_crop(attn_out, out_crop_ids);
 
     // 2. O-proj: MUL_MAT(wo, pre_o) (+ optional wo_b)
     const ggml_tensor *wo = nullptr, *wo_b = nullptr, *pre_o = nullptr;
     if (!match_linear(cur, wo, wo_b, pre_o)) return false;
-    if (!is_quantized_mm_weight(wo)) return false;
+    if (!is_dense_projection(wo, native_bf16)) return false;
     layer.wo = wo;
     layer.wo_b = wo_b;
 
@@ -1137,7 +1149,7 @@ bool match_full_attention_branch(const ggml_tensor* attn_out,
 
     const ggml_tensor *wq = nullptr, *wq_b = nullptr, *x_q = nullptr;
     if (!match_linear(q_proj_node, wq, wq_b, x_q)) return false;
-    if (!is_quantized_mm_weight(wq)) return false;
+    if (!is_dense_projection(wq, native_bf16)) return false;
     if (unwrap_single_view(x_q) != unwrap_single_view(norm_inp)) return false;
 
     // 6. Trace K_cache & V_cache via cache_set_rows map
@@ -1192,7 +1204,7 @@ bool match_full_attention_branch(const ggml_tensor* attn_out,
     const ggml_tensor *wv = nullptr, *wv_b = nullptr, *x_v = nullptr;
     if (!match_linear(k_proj_node, wk, wk_b, x_k)) return false;
     if (!match_linear(v_proj_node, wv, wv_b, x_v)) return false;
-    if (!is_quantized_mm_weight(wk) || !is_quantized_mm_weight(wv)) return false;
+    if (!is_dense_projection(wk, native_bf16) || !is_dense_projection(wv, native_bf16)) return false;
     if (unwrap_single_view(x_k) != unwrap_single_view(norm_inp)) return false;
     if (unwrap_single_view(x_v) != unwrap_single_view(norm_inp)) return false;
 
@@ -1236,13 +1248,14 @@ bool match_gdn_attention_branch(const ggml_tensor* attn_out,
                                 const ggml_tensor* norm_inp,
                                 const GdnRsNodeMaps& rs_maps,
                                 MatchedLlmLayer& layer,
-                                const ggml_tensor*& out_crop_ids) {
+                                const ggml_tensor*& out_crop_ids,
+                                bool native_bf16 = false) {
     const ggml_tensor* cur = unwrap_optional_crop(attn_out, out_crop_ids);
 
     // 1. ssm_out projection: MUL_MAT(ssm_out, final_output)
     const ggml_tensor *wout = nullptr, *bout = nullptr, *out_in = nullptr;
     if (!match_linear(cur, wout, bout, out_in)) return false;
-    if (bout != nullptr || !is_quantized_mm_weight(wout)) return false;
+    if (bout != nullptr || !is_dense_projection(wout, native_bf16)) return false;
     layer.gdn_wout = wout;
 
     // 2. Gated RMSNorm: MUL(MUL(RMS_NORM(gdn_out), ssm_norm), SILU/SIGMOID(z_2d))
@@ -1282,7 +1295,7 @@ bool match_gdn_attention_branch(const ggml_tensor* attn_out,
     const ggml_tensor *wz = nullptr, *bz = nullptr, *xz = nullptr;
     const ggml_tensor* z_mm = strip_views(gate_z->src[0], /*strip_cont=*/true);
     if (!match_linear(z_mm, wz, bz, xz)) return false;
-    if (bz != nullptr || !is_quantized_mm_weight(wz)) return false;
+    if (bz != nullptr || !is_dense_projection(wz, native_bf16)) return false;
     if (unwrap_single_view(xz) != unwrap_single_view(norm_inp)) return false;
     layer.gdn_wz = wz;
 
@@ -1364,7 +1377,7 @@ bool match_gdn_attention_branch(const ggml_tensor* attn_out,
     if (b_node->op != GGML_OP_UNARY || ggml_get_unary_op(b_node) != GGML_UNARY_OP_SIGMOID) return false;
     const ggml_tensor *wb = nullptr, *bb = nullptr, *xb = nullptr;
     if (!match_linear(strip_views(b_node->src[0], /*strip_cont=*/true), wb, bb, xb)) return false;
-    if (bb != nullptr || !is_supported_mm_weight_type(wb->type)) return false;
+    if (bb != nullptr || !(native_bf16 ? is_dense_projection(wb, true) : is_supported_mm_weight_type(wb->type))) return false;
     if (unwrap_single_view(xb) != unwrap_single_view(norm_inp)) return false;
     layer.gdn_wbeta = wb;
 
@@ -1402,7 +1415,7 @@ bool match_gdn_attention_branch(const ggml_tensor* attn_out,
 
     const ggml_tensor *wa = nullptr, *ba = nullptr, *xa = nullptr;
     if (!match_linear(strip_views(alpha_lin, /*strip_cont=*/true), wa, ba, xa)) return false;
-    if (ba != nullptr || !is_supported_mm_weight_type(wa->type)) return false;
+    if (ba != nullptr || !(native_bf16 ? is_dense_projection(wa, true) : is_supported_mm_weight_type(wa->type))) return false;
     if (unwrap_single_view(xa) != unwrap_single_view(norm_inp)) return false;
     if (wa == wb && static_cast<uint32_t>(wa->ne[1]) == 2u * layer.gdn_num_v_heads) {
         layer.gdn_wbeta_alpha = wa;
@@ -1446,7 +1459,7 @@ bool match_gdn_attention_branch(const ggml_tensor* attn_out,
 
     const ggml_tensor *wqkv = nullptr, *bqkv = nullptr, *xqkv = nullptr;
     if (!match_linear(strip_views(conv_in->src[1], /*strip_cont=*/true), wqkv, bqkv, xqkv)) return false;
-    if (bqkv != nullptr || !is_quantized_mm_weight(wqkv)) return false;
+    if (bqkv != nullptr || !is_dense_projection(wqkv, native_bf16)) return false;
     if (unwrap_single_view(xqkv) != unwrap_single_view(norm_inp)) return false;
     const uint32_t conv_dim = layer.gdn_head_dim * layer.gdn_num_k_heads * 2u +
                               layer.gdn_head_dim * layer.gdn_num_v_heads;
@@ -2334,7 +2347,7 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
             if (!rn_node) return false;
 
             // 1. Try standard Dense SwiGLU FFN
-            if (match_swiglu_ffn(cand_ffn, rn_node, w_up, w_gate, w_down, ffn_size)) {
+            if (match_swiglu_ffn(cand_ffn, rn_node, w_up, w_gate, w_down, ffn_size, embedding)) {
                 is_moe_layer = false;
                 ffn_out = cand_ffn;
                 ffn_inp = cand_res;
@@ -2420,8 +2433,8 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
             tmp.attn_norm_w = attn_norm_w;
             tmp.attn_norm_eps = attn_norm_eps;
 
-            if (match_full_attention_branch(cand_attn, attn_norm_node, cache_set_rows, idx_scatter_rows, tmp, crop_attn) ||
-                match_gdn_attention_branch(cand_attn, attn_norm_node, rs_maps, tmp, crop_attn)) {
+            if (match_full_attention_branch(cand_attn, attn_norm_node, cache_set_rows, idx_scatter_rows, tmp, crop_attn, embedding) ||
+                match_gdn_attention_branch(cand_attn, attn_norm_node, rs_maps, tmp, crop_attn, embedding)) {
                 if (crop_sa || crop_attn) {
                     if (!rev_layers.empty()) return false; // Crop only allowed on last layer
                     out.crop_before_last_ffn = true;
@@ -2487,6 +2500,11 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
         }
     }
 
+    if (embedding) {
+        for (const auto& l : out.layers) {
+            if (l.gdn_wqkv_z || l.gdn_wbeta_alpha) return false;
+        }
+    }
     if (embedding && (out.has_moe || out.has_hc || !out.has_output_norm ||
                       out.has_lm_head || out.h_nextn_dev)) return false;
 

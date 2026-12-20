@@ -751,6 +751,24 @@ TEST_CASE(test_ncore_ops_and_layers_1_2_4_cores) {
 
                 MultiCoreCmdBuffer cmd = jit_transformer_layer_4core(cfg, nc);
                 ASSERT_EQ(cmd.num_cores(), nc);
+                if (M == 64u) {
+                    auto native = cfg;
+                    native.use_multi_proj = true;
+                    native.use_fused_swiglu = false;
+                    auto& q = native.quant;
+                    q.q_bits = q.k_bits = q.v_bits = q.o_bits = 16;
+                    q.qkv_bits = q.z_bits = q.ssm_out_bits = q.alpha_bits = q.beta_bits = 16;
+                    q.gate_bits = q.up_bits = q.down_bits = 16;
+                    const auto bf = jit_transformer_layer_4core(native, nc);
+                    bool gate = false, input = false;
+                    for (const auto& slot : bf.patch_table()) {
+                        ASSERT_TRUE(slot.role != PatchRole::ScaleZp);
+                        if (slot.role != PatchRole::Weight) continue;
+                        gate |= slot.slot_id == kSlotGateProj;
+                        input |= slot.slot_id == (is_gdn ? kSlotGdnAlphaProj : kSlotQProj);
+                    }
+                    ASSERT_TRUE(input && gate);
+                }
                 for (uint32_t c = 0; c < nc; ++c) {
                     ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 20u);
                     ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 10u);

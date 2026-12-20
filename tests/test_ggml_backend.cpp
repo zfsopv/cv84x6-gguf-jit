@@ -31,12 +31,14 @@ TEST_CASE(match_llama3_qwen25_qwen3_graphs) {
         int n_kv_heads;
         int head_dim;
         int rotary_dim;
+        bool native_bf16 = false;
     };
     const Case cases[] = {
         {"Llama-3.2-3B", GGML_ROPE_TYPE_NORMAL, true,  false, false, false, 24, 8, 128, 128},
         {"Qwen2.5-3B",   GGML_ROPE_TYPE_NEOX,   false, true,  false, false, 16, 2, 128, 128},
         {"Qwen3-0.6B",   GGML_ROPE_TYPE_NEOX,   false, false, true,  false, 16, 8, 128, 128},
         {"Qwen3.5-FA",   GGML_ROPE_TYPE_IMROPE, false, false, true,  true,  16, 4, 256, 64},
+        {"BF16-encoder", GGML_ROPE_TYPE_NEOX,   false, false, true,  false, 16, 8, 128, 128, true},
     };
 
     for (const auto& tc : cases) {
@@ -75,7 +77,8 @@ TEST_CASE(match_llama3_qwen25_qwen3_graphs) {
             ggml_tensor* an_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hidden);
             ggml_tensor* cur = ggml_mul(ctx, ggml_rms_norm(ctx, inpL, 1e-6f), an_w);
 
-            ggml_tensor* wq = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, hidden, q_proj_dim);
+            const auto weight = tc.native_bf16 ? GGML_TYPE_BF16 : GGML_TYPE_Q4_K;
+            ggml_tensor* wq = ggml_new_tensor_2d(ctx, weight, hidden, q_proj_dim);
             ggml_tensor* wk = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, hidden, kv_dim);
             ggml_tensor* wv = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, hidden, kv_dim);
             ggml_tensor* wo = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, q_dim, hidden);
@@ -157,7 +160,7 @@ TEST_CASE(match_llama3_qwen25_qwen3_graphs) {
             ggml_tensor* fn_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hidden);
             cur = ggml_mul(ctx, ggml_rms_norm(ctx, ffn_inp, 1e-6f), fn_w);
 
-            ggml_tensor* w_up = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, hidden, ffn);
+            ggml_tensor* w_up = ggml_new_tensor_2d(ctx, weight, hidden, ffn);
             ggml_tensor* w_gate = ggml_new_tensor_2d(ctx, GGML_TYPE_Q5_K, hidden, ffn);
             ggml_tensor* w_down = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, ffn, hidden);
             ggml_tensor* up = ggml_mul_mat(ctx, w_up, cur);
@@ -195,6 +198,13 @@ TEST_CASE(match_llama3_qwen25_qwen3_graphs) {
         ggml_build_forward_expand(gf, logits);
 
         MatchedLlmGraph matched;
+        if (tc.native_bf16) {
+            // A language model with the same mixed projections is outside
+            // the native embedding path, even with a quantized head.
+            ASSERT_TRUE(!match_transformer_llm_graph(gf, matched));
+            ggml_free(ctx);
+            continue;
+        }
         ASSERT_TRUE(match_transformer_llm_graph(gf, matched));
         ASSERT_EQ(matched.layers.size(), static_cast<size_t>(n_layers));
         ASSERT_EQ(matched.hidden_size, static_cast<uint32_t>(hidden));

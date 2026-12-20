@@ -3673,7 +3673,13 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
         }
     }
 
-    const bool alloc_gate_up = !ctx.opt_fused_swiglu;
+    // Fused SwiGLU dequantizes gate/up in local memory. Native BF16
+    // projections need separate output tensors for the pointwise stage.
+    const bool fused_swiglu = ctx.opt_fused_swiglu &&
+            std::all_of(g.layers.begin(), g.layers.end(), [](const auto& l) {
+                return l.w_gate->type != GGML_TYPE_BF16 && l.w_up->type != GGML_TYPE_BF16;
+            });
+    const bool alloc_gate_up = !fused_swiglu;
     NeuronLayout nlayout = plan_neuron_layout(M, g.hidden_size, max_ffn,
                                               n_heads ? n_heads : 16u,
                                               n_kv_heads ? n_kv_heads : 4u,
@@ -3742,6 +3748,14 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
         Cv84x6BufferContext* tmp_b = nullptr;
         RepackedTensorInfo mi;
         auto bind_q = [&](const ggml_tensor* t, uint64_t& ow, uint64_t& oq, uint32_t& bits, uint16_t& sym_zp) {
+            if (t && t->type == GGML_TYPE_BF16 && g.has_output_norm && !g.has_lm_head &&
+                    t->buffer == g.layers.front().attn_norm_w->buffer) {
+                ow = wbuf0->offset_of(t);
+                oq = 0;
+                bits = 16u;
+                sym_zp = 0;
+                return;
+            }
             if (!resolve_weight_meta(t, tmp_b, mi)) {
                 throw std::runtime_error("cv84x6-ggml: missing repacked weight meta");
             }
@@ -3796,7 +3810,7 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
         tcfg.gdn_spv_slot_stride = pcfg.gdn_spv_slot_stride;
         tcfg.gdn_spgb_slot_stride = pcfg.gdn_spgb_slot_stride;
         tcfg.use_multi_proj = ctx.opt_multi_proj;
-        tcfg.use_fused_swiglu = ctx.opt_fused_swiglu;
+        tcfg.use_fused_swiglu = fused_swiglu;
         tcfg.use_fused_res_norm = ctx.opt_fused_res_norm;
         tcfg.use_k_outer_resident_y = ctx.opt_k_outer;
         const bool do_interlayer = ctx.opt_interlayer_fusion && ctx.opt_fused_res_norm;
