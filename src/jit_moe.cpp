@@ -1,4 +1,5 @@
 #include "bounded_cache.hpp"
+#include "indexed_load.hpp"
 #include "parallel.hpp"
 #include "cv84x6/jit_moe.hpp"
 
@@ -614,6 +615,67 @@ void emit_lmem_fp32_softmax(CoreCmdStream& st, uint32_t c, uint32_t w,
     emit_ar_bcast_w(st, ArEuType::Div, TiuPrec::Fp32, c, w, out_addr, out_addr, red_col);
 }
 
+// Reuse the router's dead X and softmax scratch. Each channel is one token.
+// Keep probabilities as FP32 and perform the double-precision normalization
+// in the same order as the dense host implementation.
+void emit_selected_rows(CoreCmdStream& st, const MoeRouterConfig& cfg, uint32_t tm, uint32_t m_abs,
+                        uint32_t probs, uint32_t cand, uint32_t iota, uint32_t packed, uint32_t slots) {
+    const uint32_t e = cfg.n_experts, k = cfg.select_k, width = 2 * k + 1;
+    const uint32_t stride = div_up(tm, kNpuNum) * kEuBytes;
+    const auto slot = [&](uint32_t i) { return slots + i * stride; };
+    st.emit_dma_tensor(make_s2l_2d(tm, e, 0, DmaFormat::Int32, cfg.tag_output, cfg.offset_iota_u32, iota));
+    // A NaN in an unselected score must not silently disappear.
+    emit_reduce_w(st, ReduceEuType::Sum, TiuPrec::Fp32, tm, e, slot(2*k), probs);
+    for (uint32_t j = 0; j < k; ++j) {
+        emit_reduce_w(st, ReduceEuType::Max, TiuPrec::Fp32, tm, e, slot(k+j), probs);
+        CmpDesc eq;
+        eq.short_opd1_str = ShortStride::UserStride;
+        eq.opd1_c_str = kEuBytes / 4;
+        eq.res0_c = static_cast<uint16_t>(tm);
+        eq.res0_w = static_cast<uint16_t>(e);
+        eq.opd0_addr = probs;
+        eq.opd1_addr = slot(k+j);
+        eq.opd2_addr = iota;
+        eq.opt_opd3_const = 1;
+        eq.opd3_addr = e - 1;
+        eq.res0_addr = cand;
+        st.emit_cmp(eq);
+        // Ascending expert id for all ties including all-equal input rows.
+        emit_reduce_w(st, ReduceEuType::Min, TiuPrec::Int32, tm, e, slot(j), cand);
+        if (j + 1 == k) break;
+        eq.opt_opd0_prec = TiuPrec::Int32;
+        eq.opt_opd2_prec = TiuPrec::Fp32;
+        eq.opd0_addr = iota;
+        eq.opd1_addr = slot(j);
+        eq.opt_opd2_const = 1;
+        eq.opd2_addr = f32_bits(-1.0f);
+        eq.opt_opd3_const = 0;
+        eq.opd3_addr = probs;
+        eq.res0_addr = probs;
+        st.emit_cmp(eq);
+    }
+    // Copy as integers so that small IDs are never interpreted as denormals.
+    ArDesc pk;
+    pk.tsk_eu_typ = ArEuType::Copy;
+    pk.tsk_opd_num = 1;
+    pk.opt_res0_prec = pk.opt_opd0_prec = TiuPrec::Int32;
+    pk.short_res0_str = pk.short_opd0_str = ShortStride::UserStride;
+    pk.res0_c = static_cast<uint16_t>(tm);
+    pk.res0_h = static_cast<uint16_t>(width);
+    pk.res0_w = 1;
+    pk.res0_addr = packed;
+    pk.opd0_addr = slots;
+    pk.res0_c_str = f32_eu_stride(width);
+    pk.res0_h_str = pk.res0_w_str = 1;
+    pk.opd0_c_str = kEuBytes / 4;
+    pk.opd0_h_str = stride / 4;
+    pk.opd0_w_str = 1;
+    st.emit_ar(pk);
+    st.emit_dma_tensor(make_l2s_2d(tm, width, width, DmaFormat::Int32, packed, cfg.tag_output,
+                                  cfg.offset_output + uint64_t(m_abs) * width * 4),
+                       PatchRole::None, PatchRole::Output, cfg.patch_slot_id);
+}
+
 detail::WorkerPool& get_moe_4core_pool() {
     static detail::WorkerPool pool;
     return pool;
@@ -681,6 +743,61 @@ MoeRouteResult moe_bucket_topk(const void* ids, const void* weights, uint32_t M,
         }
     }
     bucket_selected_experts(res, n_experts, max_bucket_tm);
+    return res;
+}
+
+static void normalize_row(float* w_out, uint32_t K, const MoeRoutingParams& params) {
+    if (params.normalize_weights) {
+        double sum = 0.0;
+        for (uint32_t k = 0; k < K; ++k) sum += static_cast<double>(w_out[k]);
+        double denom = (params.norm_eps > 0.0f)
+                           ? (sum + static_cast<double>(params.norm_eps))
+                           : std::max(sum, static_cast<double>(params.clamp_min));
+        if (!(denom > 0.0)) throw std::domain_error("moe_route_tokens: invalid normalization");
+        float inv = static_cast<float>(1.0 / denom);
+        for (uint32_t k = 0; k < K; ++k) w_out[k] *= inv;
+    }
+
+    if (params.weights_scale != 0.0f && params.weights_scale != 1.0f) {
+        for (uint32_t k = 0; k < K; ++k) w_out[k] *= params.weights_scale;
+    }
+    for (uint32_t k = 0; k < K; ++k) {
+        if (!std::isfinite(w_out[k])) throw std::domain_error("moe_route_tokens: invalid weight");
+    }
+}
+
+MoeRouteResult moe_route_selected(const void* rows, uint32_t M, const MoeRoutingParams& params,
+                                  uint32_t max_bucket_tm) {
+    const uint32_t K = params.top_k, E = params.n_experts;
+    if (!rows || !M || !K || K > 16 || K > E || !max_bucket_tm || M > UINT32_MAX / K ||
+        !std::isfinite(params.norm_eps) || !std::isfinite(params.clamp_min) ||
+        !std::isfinite(params.weights_scale) ||
+        (params.gating_func != MoeGatingFunc::Softmax && params.gating_func != MoeGatingFunc::Sigmoid)) {
+        throw std::invalid_argument("moe_route_selected: invalid parameters");
+    }
+    MoeRouteResult res;
+    res.M = M;
+    res.top_k = K;
+    res.expert_ids.resize(size_t(M) * K);
+    res.expert_weights.resize(size_t(M) * K);
+    const auto* bytes = static_cast<const uint8_t*>(rows);
+    for (uint32_t m = 0; m < M; ++m, bytes += (2 * K + 1) * sizeof(float)) {
+        auto* ids = res.expert_ids.data() + size_t(m) * K;
+        auto* weights = res.expert_weights.data() + size_t(m) * K;
+        std::memcpy(ids, bytes, K * sizeof(uint32_t));
+        std::memcpy(weights, bytes + K * sizeof(float), K * sizeof(float));
+        float total;
+        std::memcpy(&total, bytes + 2 * K * sizeof(float), sizeof(float));
+        if (!std::isfinite(total) || total < 0.0f) throw std::domain_error("invalid router sum");
+        for (uint32_t j = 0; j < K; ++j) {
+            if (ids[j] >= E || !(weights[j] >= 0.0f) || weights[j] > 1.0f ||
+                (j && (weights[j-1] < weights[j] ||
+                       (weights[j-1] == weights[j] && ids[j-1] >= ids[j]))))
+                throw std::domain_error("invalid router selection");
+        }
+        normalize_row(weights, K, params);
+    }
+    bucket_selected_experts(res, E, max_bucket_tm);
     return res;
 }
 
@@ -815,23 +932,7 @@ MoeRouteResult moe_route_tokens(const float* scores_f32,
                 for (uint32_t k = 0; k < K; ++k) w_out[k] *= inv;
             }
 
-            if (params.normalize_weights) {
-                double sum = 0.0;
-                for (uint32_t k = 0; k < K; ++k) sum += static_cast<double>(w_out[k]);
-                double denom = (params.norm_eps > 0.0f)
-                                   ? (sum + static_cast<double>(params.norm_eps))
-                                   : std::max(sum, static_cast<double>(params.clamp_min));
-                if (!(denom > 0.0)) throw std::domain_error("moe_route_tokens: invalid normalization");
-                float inv = static_cast<float>(1.0 / denom);
-                for (uint32_t k = 0; k < K; ++k) w_out[k] *= inv;
-            }
-
-            if (params.weights_scale != 0.0f && params.weights_scale != 1.0f) {
-                for (uint32_t k = 0; k < K; ++k) w_out[k] *= params.weights_scale;
-            }
-            for (uint32_t k = 0; k < K; ++k) {
-                if (!std::isfinite(w_out[k])) throw std::domain_error("moe_route_tokens: invalid weight");
-            }
+            normalize_row(w_out, K, params);
         }
     };
 
@@ -866,6 +967,10 @@ uint32_t emit_moe_router_4core(MultiCoreCmdBuffer& cmd_buf, const MoeRouterConfi
     const uint32_t E = cfg.n_experts;
     const bool do_softmax = cfg.apply_gating_on_npu && (cfg.gating_func == MoeGatingFunc::Softmax);
     const bool do_sigmoid = cfg.apply_gating_on_npu && (cfg.gating_func == MoeGatingFunc::Sigmoid);
+    if (cfg.select_k && (M <= 1 || (!do_softmax && !do_sigmoid) || cfg.select_k > 16 ||
+                         E < 2 * cfg.select_k + 1 || E > 65535 || cfg.offset_iota_u32 % 4)) {
+        throw std::invalid_argument("MoeRouterConfig: unsupported selected output");
+    }
     const uint32_t p0_k = cfg.weight_is_quantized ? plane0_k_bytes(K, cfg.weight_bits) : (K * 2u);
     const uint32_t p1_k = cfg.weight_is_quantized ? plane1_k_bytes(K, cfg.weight_bits) : 0u;
     const uint32_t ng_total = cfg.weight_is_quantized ? (K / cfg.group_size) : 0u;
@@ -1256,6 +1361,18 @@ uint32_t emit_moe_router_4core(MultiCoreCmdBuffer& cmd_buf, const MoeRouterConfi
                 out_src = g_out;
             }
 
+            if (cfg.select_k) {
+                if ((2 * cfg.select_k + 1) * kEuBytes > g_t0)
+                    throw std::invalid_argument("MoeRouterConfig: insufficient top-k scratch");
+                // sCMP scalar broadcast is lane-local. Starting a fresh group
+                // prevents row 16 from comparing against row 0's maximum.
+                for (uint32_t start = 0; start < tm; start += kNpuNum) {
+                    const uint32_t src = out_src + (start / kNpuNum) * e_eu * sizeof(float);
+                    emit_selected_rows(st, cfg, std::min(tm-start, kNpuNum), m_abs + start,
+                                       src, g_t0, g_t1, g_t2, x_lmem);
+                }
+                continue;
+            }
             st.emit_dma_tensor(
                 make_l2s_2d(tm, E, E, DmaFormat::Fp32, out_src,
                             cfg.tag_output,
@@ -3734,12 +3851,13 @@ struct BucketTplKey {
     uint32_t bits_b = 4; // up_bits or 0
     uint16_t sym_a = 0;  // gate_sym_zp or down_sym_zp
     uint16_t sym_b = 0;  // up_sym_zp or 0
+    uint32_t input_rows = 0; // For indexed loads the source height is encoded in GDMA.
 
     bool operator==(const BucketTplKey& o) const {
         return kind == o.kind && sliced == o.sliced && num_cores == o.num_cores &&
                M == o.M && K == o.K && N == o.N && out_n_stride == o.out_n_stride &&
                group_size == o.group_size && bits_a == o.bits_a && bits_b == o.bits_b &&
-               sym_a == o.sym_a && sym_b == o.sym_b;
+               sym_a == o.sym_a && sym_b == o.sym_b && input_rows == o.input_rows;
     }
 };
 
@@ -3758,6 +3876,7 @@ struct BucketTplKeyHash {
         mix(k.bits_a);
         mix(k.bits_b);
         mix((static_cast<uint64_t>(k.sym_a) << 16) | k.sym_b);
+        mix(k.input_rows);
         return static_cast<size_t>(h);
     }
 };
@@ -3801,10 +3920,11 @@ void extract_core_template(const CoreCmdStream& st, uint8_t num_kinds, CoreCmdTe
             out.gdma_dep_offs.push_back(off);
         }
         if (cmd_sz == DmaTensorDesc::kSize) {
-            for (int side = 0; side < 2; ++side) {
-                const bool is_dst = (side == 1);
+            // DMA_gather has a third address, the permutation in activation memory.
+            const uint8_t words = (out.gdma_bytes[off + 4u] & 31u) == DmaGatherDesc{}.cmd_type ? 3u : 2u;
+            for (uint8_t side = 0; side < words; ++side) {
                 uint64_t w = 0;
-                std::memcpy(&w, out.gdma_bytes.data() + off + (is_dst ? 72u : 64u), sizeof(w));
+                std::memcpy(&w, out.gdma_bytes.data() + off + 64u + 8u * side, sizeof(w));
                 const uint64_t addr = w & kAddrMask45;
                 if (extract_tag(addr) != kTagLocalMem) {
                     const uint64_t raw_off = extract_offset(addr);
@@ -3812,7 +3932,7 @@ void extract_core_template(const CoreCmdStream& st, uint8_t num_kinds, CoreCmdTe
                     if (bucket >= 1u && bucket <= num_kinds) {
                         const uint8_t kind = static_cast<uint8_t>(bucket - 1u);
                         const uint64_t rel = raw_off - tpl_sentinel_base(kind);
-                        out.relocs.push_back(CoreCmdReloc{off, kind, is_dst, rel});
+                        out.relocs.push_back(CoreCmdReloc{off, kind, side, rel});
                     }
                 }
             }
@@ -3872,6 +3992,10 @@ std::unique_ptr<BucketTemplate4Core> build_bucket_template_uncached(const Bucket
             fsg.offset_gate_q = tpl_sentinel_base(3);
             fsg.offset_up_w = tpl_sentinel_base(4);
             fsg.offset_up_q = tpl_sentinel_base(5);
+        }
+        if (key.input_rows) {
+            fsg.input_rows = key.input_rows;
+            fsg.offset_input_indices = tpl_sentinel_base(num_kinds++);
         }
         fsg.emit_barriers = false;
         built->peak_lmem = emit_dq2_fused_swiglu_4core(tmp, fsg);
@@ -4174,6 +4298,7 @@ struct CbSwigluMicroKeyHash {
 };
 
 struct CbSwigluMicroSet {
+    uint32_t x_addr[2]{};
     CbBdcBlock phase_a[kNpuNum][2];    // [tm-1][x_buf]
     CbBdcBlock phase_b[kNpuNum][2][2]; // [tm-1][x_buf][oslot]
     std::array<uint8_t, DmaTensorDesc::kSize> dma_x[kNpuNum][2]{};
@@ -4199,6 +4324,7 @@ std::shared_ptr<const CbSwigluMicroSet> get_or_build_cb_swiglu_micro(const CbSwi
     uint32_t cur = 0;
     const uint32_t x_one = lmem_bytes(kNpuNum, H, TiuPrec::Bf16);
     const uint32_t x_addr[2] = {cur, cur + x_one}; cur += 2u * x_one;
+    std::copy_n(x_addr, 2, ms->x_addr);
     const uint32_t w_one = lmem_bytes(tn, max_p0, TiuPrec::Int8);
     const uint32_t w_addr[2] = {cur, cur + w_one}; cur += 2u * w_one;
     uint32_t whi_addr[2] = {0, 0}, u8q_addr = 0;
@@ -4383,6 +4509,11 @@ void emit_cb_small_buckets_swiglu_core(CoreCmdStream& st,
     std::array<uint8_t, DmaTensorDesc::kSize> dma_tmp{};
     auto load_x = [&](uint32_t bi) {
         const auto& bk = small_bks[bi];
+        if (cfg.direct_gather) {
+            st.emit_dma_gather(detail::indexed_bf16_rows(bk.count, H, cfg.M, cfg.tag_act, cfg.offset_norm_x,
+                cfg.offset_gather_tok + uint64_t(bk.row_offset) * 4, ms.x_addr[bi & 1u]));
+            return;
+        }
         dma_tmp = ms.dma_x[bk.count - 1u][bi & 1u];
         patch_dma_addr64(dma_tmp.data(), false,
                          make_tagged_addr(cfg.tag_act,
@@ -4630,7 +4761,8 @@ void estimate_moe_ffn_prefill_bytes(const MoeFfnPrefillConfig& cfg,
         if (!(bk.count <= kNpuNum && use_cb_sw && use_cb_dn)) {
             need_keys.push_back(BucketTplKey{0, sw_sliced ? uint8_t{1} : uint8_t{0}, num_cores,
                                              bk.count, H, sw_grp_n, cfg.ffn_exp_size, cfg.group_size,
-                                             cfg.gate_bits, cfg.up_bits, cfg.gate_sym_zp, cfg.up_sym_zp});
+                                             cfg.gate_bits, cfg.up_bits, cfg.gate_sym_zp, cfg.up_sym_zp,
+                                             cfg.direct_gather ? cfg.M : 0u});
             need_keys.push_back(BucketTplKey{1, dn_sliced ? uint8_t{1} : uint8_t{0}, num_cores,
                                              bk.count, cfg.ffn_exp_size, dn_grp_n, H, cfg.group_size,
                                              cfg.down_bits, 0, cfg.down_sym_zp, 0});
@@ -4652,7 +4784,7 @@ void estimate_moe_ffn_prefill_bytes(const MoeFfnPrefillConfig& cfg,
     for (uint32_t c = 0; c < num_cores; ++c) {
         size_t eb = 8192u;
         size_t eg = 8192u;
-        if (cfg.emit_stage1_gather) {
+        if (cfg.emit_stage1_gather && !cfg.direct_gather) {
             eg += static_cast<size_t>(p_len[c]) * 128u + 4096u;
         }
         if (cfg.emit_stage4_scatter) {
@@ -4723,7 +4855,12 @@ uint32_t emit_moe_ffn_prefill_4core(
     };
 
     const uint16_t msg_start = cfg.emit_start_barrier ? next_msg() : 0u;
-    const uint16_t msg_after_gather = cfg.emit_stage1_gather ? next_msg() : 0u;
+    if (cfg.direct_gather && (cfg.offset_gather_tok == UINT64_MAX || cfg.hidden_size > UINT16_MAX ||
+                              cfg.hidden_size % (kEuBytes / 2) || cfg.offset_gather_tok % 4)) {
+        throw std::invalid_argument("MoeFfnPrefillConfig: invalid indexed input layout");
+    }
+    const bool stage_input = cfg.emit_stage1_gather && !cfg.direct_gather;
+    const uint16_t msg_after_gather = stage_input ? next_msg() : 0u;
     const uint16_t msg_after_swiglu = next_msg();
     const uint16_t msg_after_down = cfg.emit_stage4_scatter ? next_msg() : 0u;
     const uint16_t msg_end = cfg.emit_end_barrier ? next_msg() : 0u;
@@ -4784,7 +4921,8 @@ uint32_t emit_moe_ffn_prefill_4core(
     for (const auto& bk : large_sw_bks) {
         need_keys.push_back(BucketTplKey{0, sw_sliced ? uint8_t{1} : uint8_t{0}, num_cores,
                                          bk.count, H, sw_grp_n, cfg.ffn_exp_size, cfg.group_size,
-                                         cfg.gate_bits, cfg.up_bits, cfg.gate_sym_zp, cfg.up_sym_zp});
+                                         cfg.gate_bits, cfg.up_bits, cfg.gate_sym_zp, cfg.up_sym_zp,
+                                         cfg.direct_gather ? cfg.M : 0u});
     }
     for (const auto& bk : large_dn_bks) {
         need_keys.push_back(BucketTplKey{1, dn_sliced ? uint8_t{1} : uint8_t{0}, num_cores,
@@ -4838,7 +4976,7 @@ uint32_t emit_moe_ffn_prefill_4core(
     const uint32_t row_lane_bytes = align64(w_lane_bf_eu * 2u);
     const uint32_t s1_batch_rows =
         std::max<uint32_t>(1u, std::min<uint32_t>(128u, (kLaneSize / 2u) / row_lane_bytes));
-    if (cfg.emit_stage1_gather) {
+    if (stage_input) {
         peak_lmem = std::max(peak_lmem, s1_batch_rows * row_lane_bytes);
     }
 
@@ -5180,7 +5318,7 @@ uint32_t emit_moe_ffn_prefill_4core(
         std::array<uint8_t, DmaTensorDesc::kSize> dma_tmp{};
 
         // Stage 1: 16-lane reshaped Gather (8x deeper batching, zero BitWriter!)
-        if (cfg.emit_stage1_gather) {
+        if (stage_input) {
             const uint32_t pb = p_start[c];
             const uint32_t pl = p_len[c];
             // The routing permutation is shared by all H columns. A single
@@ -5224,13 +5362,16 @@ uint32_t emit_moe_ffn_prefill_4core(
         if (!small_bks.empty()) {
             emit_cb_small_buckets_swiglu_core(st, c, num_cores, cfg, small_bks, cb_sw_tn, *cb_sw_ms);
         }
-        const uint8_t sw_tags[6] = {cfg.tag_act, cfg.tag_act, cfg.tag_weights,
-                                    cfg.tag_weights, cfg.tag_weights, cfg.tag_weights};
-        const uint8_t sw_tags8[8] = {cfg.tag_act, cfg.tag_act, cfg.tag_weights, cfg.tag_weights,
-                                     cfg.tag_weights, cfg.tag_weights, cfg.tag_weights, cfg.tag_weights};
+        const uint8_t sw_tags[7] = {cfg.tag_act, cfg.tag_act, cfg.tag_weights,
+                                    cfg.tag_weights, cfg.tag_weights, cfg.tag_weights, cfg.tag_act};
+        const uint8_t sw_tags8[9] = {cfg.tag_act, cfg.tag_act, cfg.tag_weights, cfg.tag_weights,
+                                     cfg.tag_weights, cfg.tag_weights, cfg.tag_weights, cfg.tag_weights, cfg.tag_act};
         for (size_t bi = 0; bi < large_sw_bks.size(); ++bi) {
             const auto& bk = large_sw_bks[bi];
             const uint64_t e = bk.expert_id;
+            const uint64_t in = cfg.direct_gather ? cfg.offset_norm_x
+                                                  : cfg.offset_packed_in + uint64_t(bk.row_offset) * H * 2;
+            const uint64_t ids = cfg.direct_gather ? cfg.offset_gather_tok + uint64_t(bk.row_offset) * 4 : 0;
             if (sw_sliced) {
                 const auto& gsl = cfg.gate_sliced;
                 const auto& usl = cfg.up_sliced;
@@ -5240,8 +5381,8 @@ uint32_t emit_moe_ffn_prefill_4core(
                     const uint32_t gln = n_abs % gsl.slice_n;
                     const uint32_t us_id = n_abs / usl.slice_n;
                     const uint32_t uln = n_abs % usl.slice_n;
-                    const uint64_t sw_bases8[8] = {
-                        cfg.offset_packed_in + static_cast<uint64_t>(bk.row_offset) * H * 2ULL,
+                    const uint64_t sw_bases8[9] = {
+                        in,
                         cfg.offset_packed_swiglu +
                             (static_cast<uint64_t>(bk.row_offset) * cfg.ffn_exp_size + grp * sw_grp_n) * 2ULL,
                         gsl.w0_base + static_cast<uint64_t>(gs_id) * gsl.w0_slice_stride +
@@ -5256,17 +5397,19 @@ uint32_t emit_moe_ffn_prefill_4core(
                             e * usl.w1_exp_stride + static_cast<uint64_t>(uln) * usl.p1_kb,
                         usl.q_base + static_cast<uint64_t>(us_id) * usl.q_slice_stride +
                             e * usl.q_exp_stride + static_cast<uint64_t>(uln) * usl.ng * usl.q_elem_bytes,
+                        ids,
                     };
                     st.append_template(swiglu_tpls[bi]->cores[c], sw_tags8, sw_bases8);
                 }
             } else {
-                const uint64_t sw_bases[6] = {
-                    cfg.offset_packed_in + static_cast<uint64_t>(bk.row_offset) * H * 2ULL,
+                const uint64_t sw_bases[7] = {
+                    in,
                     cfg.offset_packed_swiglu + static_cast<uint64_t>(bk.row_offset) * cfg.ffn_exp_size * 2ULL,
                     cfg.base_gate_w + e * cfg.stride_gate,
                     cfg.base_gate_q + e * cfg.stride_gate,
                     cfg.base_up_w + e * cfg.stride_up,
                     cfg.base_up_q + e * cfg.stride_up,
+                    ids,
                 };
                 st.append_template(swiglu_tpls[bi]->cores[c], sw_tags, sw_bases);
             }
@@ -5653,7 +5796,8 @@ MoeScratchLayout plan_moe_scratch_layout(uint32_t M,
                                          uint32_t hidden_size,
                                          uint32_t ffn_exp_size,
                                          uint32_t top_k,
-                                         uint32_t ffn_shexp_size) {
+                                         uint32_t ffn_shexp_size,
+                                         bool reuse_input_rows) {
     MoeScratchLayout l;
     uint64_t cur = 0;
     auto alloc_bytes = [&](size_t bytes) {
@@ -5663,10 +5807,14 @@ MoeScratchLayout plan_moe_scratch_layout(uint32_t M,
     };
     const uint64_t P = static_cast<uint64_t>(M) * top_k;
     l.packed_swiglu = alloc_bytes(static_cast<size_t>(P * ffn_exp_size * 2ULL));
-    l.packed_in = alloc_bytes(static_cast<size_t>(P * hidden_size * 2ULL));
+    // In bucketed prefill the down projection starts after the SwiGLU fence.
+    // It overwrites exactly the rows consumed by this wave, never another
+    // wave's input. Decode and CB router scratch have different lifetimes.
+    if (!reuse_input_rows) l.packed_in = alloc_bytes(static_cast<size_t>(P * hidden_size * 2ULL));
     const size_t ep_bytes = static_cast<size_t>(kCoreNum) * hidden_size * sizeof(float);
     const size_t pout_bytes = std::max(static_cast<size_t>(P * hidden_size * 2ULL), ep_bytes);
     l.packed_out = alloc_bytes(pout_bytes);
+    if (reuse_input_rows) l.packed_in = l.packed_out;
     l.ep_partial = l.packed_out; // Unused during M=1 decode -> safe alias for ExpertParallel partial sum
     if (ffn_shexp_size > 0) {
         l.shexp_swiglu = alloc_bytes(static_cast<size_t>(M) * ffn_shexp_size * 2ULL);

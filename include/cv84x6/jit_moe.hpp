@@ -76,6 +76,10 @@ MoeRouteResult moe_route_tokens(const float* scores_f32,
 MoeRouteResult moe_bucket_topk(const void* ids, const void* weights, uint32_t M,
                                uint32_t n_experts, uint32_t top_k, uint32_t max_bucket_tm);
 
+// Dense row [K u32 IDs, K unnormalized FP32 probabilities, FP32 sum over E].
+MoeRouteResult moe_route_selected(const void* rows, uint32_t M, const MoeRoutingParams& params,
+                                  uint32_t max_bucket_tm);
+
 // 4-Core Router Linear + Optional Softmax / Sigmoid Gating:
 //   Input:  X [M, hidden] BF16 at (tag_input, offset_input)
 //   Weight: W_router [n_experts, hidden] BF16 (when !weight_is_quantized) or dq2 quantized
@@ -108,6 +112,10 @@ struct MoeRouterConfig {
     uint32_t patch_slot_id = 0;
     bool emit_end_barrier = true;
     uint16_t barrier_msg_id = 0x18;
+
+    // Optional unbiased prefill. Instead of M*E scores write M*(2K+1) words.
+    uint32_t select_k = 0;
+    uint64_t offset_iota_u32 = 0; // [E] consecutive uint32_t in tag_output
 };
 
 // Emit 1/2/4-core Router MatMul (+ optional FP32 Softmax/Sigmoid) into an existing MultiCoreCmdBuffer
@@ -433,6 +441,7 @@ struct MoeFfnPrefillConfig {
     uint64_t offset_shexp_out = 0;    // Scratch [M, hidden] BF16
     uint64_t offset_shexp_gate_f = 0; // Scratch [M] F32
     uint64_t offset_gather_tok = UINT64_MAX; // [M * top_k] U32 -> token in norm_x
+    bool direct_gather = false; // Read normalized rows into the SwiGLU input tile without staging in DDR.
     uint64_t offset_scatter_t = UINT64_MAX;  // [top_k, M] U32 -> row in packed_out
     uint64_t offset_routing_w_t = UINT64_MAX; // Optional [top_k, M] F32 transposed routing weights for N-batched Stage 4!
 
@@ -495,6 +504,7 @@ MoeScratchLayout plan_moe_scratch_layout(uint32_t M,
                                          uint32_t hidden_size,
                                          uint32_t ffn_exp_size,
                                          uint32_t top_k,
-                                         uint32_t ffn_shexp_size = 0);
+                                         uint32_t ffn_shexp_size = 0,
+                                         bool reuse_input_rows = false);
 
 } // namespace cv84x6

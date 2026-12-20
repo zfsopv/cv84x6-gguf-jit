@@ -1,5 +1,6 @@
 #include "cv84x6/jit_matmul.hpp"
 #include "cv84x6/jit_ops.hpp"
+#include "indexed_load.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -1916,8 +1917,13 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
             const uint32_t tm = std::min(chosen_tm, cfg.M - m_off);
 
             // Load X[tm, K] ONCE for both gate and up across all N-tiles!
-            st.emit_dma_tensor(
-                make_s2l_x(tm, cfg.K, cfg.K, cfg.tag_input, cfg.offset_input, m_off, 0, lmem.x_addr));
+            if (cfg.input_rows) {
+                st.emit_dma_gather(detail::indexed_bf16_rows(tm, cfg.K, cfg.input_rows, cfg.tag_input,
+                    cfg.offset_input, cfg.offset_input_indices + uint64_t(m_off) * 4, lmem.x_addr));
+            } else {
+                st.emit_dma_tensor(
+                    make_s2l_x(tm, cfg.K, cfg.K, cfg.tag_input, cfg.offset_input, m_off, 0, lmem.x_addr));
+            }
 
             auto load_gate = [&](uint32_t t_idx) {
                 uint32_t local_n = t_idx * chosen_tn;

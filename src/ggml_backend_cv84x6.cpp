@@ -2200,6 +2200,8 @@ struct CachedMoePrefillAttnPlan {
     // router outputs and cannot lend their programs to a prefill request.
     using Owner = std::array<uint64_t, 12>;
     Owner prefill_owner{};
+    std::vector<uint32_t> prefill_selection;
+    uint64_t prefill_iota_offset = 0;
     using Program = std::shared_ptr<const detail::StaticProgram>;
     std::vector<Program> attn_router_cmds;
     std::vector<detail::MoeProgramBases> attn_bases;
@@ -4636,6 +4638,8 @@ void upload_moe_routes(Cv84x6BackendContext& ctx, const MoeRouteResult& route, u
     if (gather) {
         std::memcpy(mem + layout.gather_tok, route.gather_tok.data(), bytes);
         pc.offset_gather_tok = base + layout.gather_tok;
+        pc.direct_gather = M >= 64 && pc.hidden_size <= UINT16_MAX && pc.hidden_size % (kEuBytes / 2) == 0 &&
+                           !env_flag("CV84X6_MOE_NO_DIRECT_INPUT");
     }
     if (scatter) pc.offset_scatter_t = base + layout.scatter_t;
     if (mapped) {
@@ -7445,7 +7449,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             n_heads ? n_heads : 16u, n_kv_heads ? n_kv_heads : 4u, head_dim ? head_dim : 128u,
             any_attn_gate, gdn_nk, gdn_nv, gdn_hd, /*allocate_gate_up=*/false);
         MoeScratchLayout mscratch = plan_moe_scratch_layout(
-            cur_M, g.hidden_size, max_ffn_exp, max_top_k, max_ffn_shexp);
+            cur_M, g.hidden_size, max_ffn_exp, max_top_k, max_ffn_shexp, /*reuse_input_rows=*/true);
         RopeMaskLayout rlayout = plan_rope_mask_layout(cur_M, rotary_dim, kv_bucket, cb.fa_causal_suffix, cb.index_streams);
 
         CachedMoePrefillAttnPlan p;
@@ -7463,6 +7467,21 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
         p.attn_bases.resize(n_layers);
         p.shared_bases.resize(n_layers);
 
+        // This layout describes the bytes written by a program. Compute it
+        // also for layers borrowed from a previous KV window, which skip JIT.
+        p.prefill_selection.resize(n_layers);
+        if (cur_M >= 64 && g.hidden_size >= 1024 && !env_flag("CV84X6_MOE_NO_SELECT_ROWS")) {
+            for (size_t i = 0; i < n_layers; ++i) {
+                const auto& moe = g.layers[i].moe;
+                if ((moe.gating_func == MoeGatingFunc::Softmax || moe.gating_func == MoeGatingFunc::Sigmoid) &&
+                    aux.layers[i].exp_probs_b_host.empty() && moe.top_k && moe.top_k <= 16 &&
+                    moe.n_experts >= 64 && moe.n_experts <= 1024) {
+                    p.prefill_selection[i] = moe.top_k;
+                    p.prefill_iota_offset = align_up_sz(size_t(cur_M) * max_experts * 4, 64);
+                }
+            }
+        }
+
         // Recurrent layers and shared experts have no dependency on the KV
         // window. Share their immutable programs with a live, compatible plan.
         // No separate cache holds ION after the last referencing plan expires.
@@ -7472,7 +7491,8 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             aux.aux_ion.device_addr(), gdn_conv4_base};
         for (const auto& kv : ctx.moe_prefill_plans) {
             const auto& other = kv.second;
-            if (other.prefill_owner != p.prefill_owner || other.attn_router_cmds.size() != n_layers)
+            if (other.prefill_owner != p.prefill_owner || other.attn_router_cmds.size() != n_layers ||
+                other.prefill_selection != p.prefill_selection || other.prefill_iota_offset != p.prefill_iota_offset)
                 continue;
             for (size_t i = 0; i < n_layers; ++i) {
                 if (g.layers[i].is_gdn) {
@@ -7549,6 +7569,8 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                                     nlayout, rlayout, wbuf0, kv_buf, rec_buf,
                                     aux, gdn_conv4_layer_offs[i], cb, x.t);
             x.r = moe_router_config(g, i, cur_M, nlayout, aux);
+            x.r.select_k = p.prefill_selection[i];
+            x.r.offset_iota_u32 = p.prefill_iota_offset;
             x.conv = aux.layers[i].gdn_conv_w_off;
             if (rebase) key = Key::attention(x.t, x.r, x.conv, p.attn_bases[i]);
             return true;
@@ -7585,7 +7607,14 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
         const uint64_t moe_base = plan->neuron_layout.total_bytes;
         ensure_ion(ctx.neuron_ion, static_cast<size_t>(moe_base + plan->moe_scratch.total_bytes));
         ensure_ion(ctx.rope_mask_ion, plan->rope_layout.total_bytes);
-        ensure_ion(ctx.router_ion, static_cast<size_t>(cur_M) * plan->max_experts * sizeof(float));
+        if (plan->prefill_iota_offset) {
+            std::vector<uint32_t> iota(plan->max_experts);
+            for (uint32_t e = 0; e < iota.size(); ++e) iota[e] = e;
+            ensure_ion(ctx.router_ion, plan->prefill_iota_offset + iota.size() * sizeof(uint32_t));
+            ctx.router_ion.upload(iota.data(), iota.size() * sizeof(uint32_t), plan->prefill_iota_offset);
+        } else {
+            ensure_ion(ctx.router_ion, static_cast<size_t>(cur_M) * plan->max_experts * sizeof(float));
+        }
 
         if (n_gdn_layers > 0) {
             if (ctx.cached_gdn_wy_bytes.empty()) {
@@ -7737,7 +7766,8 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             // 2. Host Top-K routing + bucketing
             const double tr0 = do_prof ? now_ms() : 0.0;
             const float* scores_ptr = nullptr;
-            const size_t sc_cnt = static_cast<size_t>(cur_M) * E;
+            const uint32_t select_k = plan->prefill_selection[i];
+            const size_t sc_cnt = static_cast<size_t>(cur_M) * (select_k ? 2 * select_k + 1 : E);
             if (mapped_router) {
                 ctx.router_ion.invalidate(0, sc_cnt * sizeof(float));
                 scores_ptr = mapped_router;
@@ -7760,9 +7790,9 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             const float* bias_ptr = aux.layers[i].exp_probs_b_host.empty()
                                         ? nullptr
                                         : aux.layers[i].exp_probs_b_host.data();
-            MoeRouteResult route = moe_route_tokens(scores_ptr, cur_M, rp,
-                                                    /*scores_are_probs=*/npu_gated, bias_ptr,
-                                                    /*max_bucket_tm=*/2048u);
+            MoeRouteResult route = select_k
+                ? moe_route_selected(scores_ptr, cur_M, rp, 2048u)
+                : moe_route_tokens(scores_ptr, cur_M, rp, npu_gated, bias_ptr, 2048u);
             tot_buckets += route.buckets.size();
             if (do_prof) tp_route += now_ms() - tr0;
 

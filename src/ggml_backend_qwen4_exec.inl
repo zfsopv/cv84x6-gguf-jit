@@ -1041,7 +1041,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
         n_heads ? n_heads : 16u, n_kv_heads ? n_kv_heads : 2u, head_dim ? head_dim : 256u,
         any_attn_gate, gdn_nk, gdn_nv, gdn_hd, /*allocate_gate_up=*/false);
     MoeScratchLayout mscratch = plan_moe_scratch_layout(
-        M, g.hidden_size, max_ffn_exp, max_top_k, max_ffn_shexp);
+        M, g.hidden_size, max_ffn_exp, max_top_k, max_ffn_shexp, /*reuse_input_rows=*/M >= 8u);
     Qwen4ScratchLayout q4 = plan_qwen4_scratch_layout(
         M, g.hidden_size, g.hc_mult, g.hc_low_rank,
         ple_emb_dim, ple_hist, gdn_n_seqs, idx_n_heads, idx_head_dim);

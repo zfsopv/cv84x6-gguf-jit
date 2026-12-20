@@ -150,6 +150,9 @@ struct Dq2FusedSwiGluConfig {
     bool emit_barriers = false;
     uint16_t start_msg_id = 0x18;
     uint16_t end_msg_id = 0x18;
+
+    uint32_t input_rows = 0;    // Nonzero selects rows of a shared matrix using U32 indices.
+    uint64_t offset_input_indices = 0;
 };
 
 // Generic 4-Core BF16 Dense MatMul with optional F32 Bias, GELU(tanh)/GELU(erf), and Residual Add.

@@ -63,6 +63,7 @@ struct MoeProgramKey {
             router.n_experts, router.weight_is_quantized, router.weight_bits,
             router.group_size, router.sym_zp_bf16, router.apply_gating_on_npu,
             static_cast<uint64_t>(router.gating_func), router.tag_weight, router.tag_scale_zp,
+            router.select_k, router.offset_iota_u32,
         };
         k.fields.push_back(float_bits(cfg.rms_eps));
         k.fields.push_back(float_bits(cfg.attn_scale));
