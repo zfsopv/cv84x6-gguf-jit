@@ -1,3 +1,5 @@
+#include "bounded_cache.hpp"
+#include "parallel.hpp"
 #include "cv84x6/ggml_backend.hpp"
 #include "cv84x6/ggml_graph_plan.hpp"
 #include "cv84x6/gguf.hpp"
@@ -32,6 +34,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <future>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -79,120 +82,8 @@ static bool g_prof_enabled_global = false;
 // Lightweight 4-Worker C++17 Thread Pool (zero extra .so dep, RAII clean exit)
 // ============================================================================
 
-class SimpleThreadPool {
-public:
-    SimpleThreadPool() = default;
-    ~SimpleThreadPool() {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            stop_ = true;
-        }
-        cv_work_.notify_all();
-        for (auto& t : workers_) {
-            if (t.joinable()) t.join();
-        }
-    }
-
-    SimpleThreadPool(const SimpleThreadPool&) = delete;
-    SimpleThreadPool& operator=(const SimpleThreadPool&) = delete;
-
-    void parallel_for(size_t total, size_t min_chunk, const std::function<void(size_t, size_t)>& fn) {
-        if (total == 0) return;
-        const size_t max_threads = std::min<size_t>(4u, std::max<size_t>(1u, std::thread::hardware_concurrency()));
-        if (max_threads <= 1u || total < min_chunk * 2u) {
-            fn(0, total);
-            return;
-        }
-        const size_t n_chunks = std::min<size_t>(max_threads, (total + min_chunk - 1u) / min_chunk);
-        if (n_chunks <= 1u) {
-            fn(0, total);
-            return;
-        }
-
-        std::lock_guard<std::mutex> call_lk(call_mu_);
-        ensure_started(max_threads - 1u);
-
-        const size_t base = total / n_chunks;
-        const size_t rem = total % n_chunks;
-        auto range_of = [&](size_t idx, size_t& b, size_t& e) {
-            b = idx * base + std::min(idx, rem);
-            e = b + base + (idx < rem ? 1u : 0u);
-        };
-
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            cur_fn_ = &fn;
-            cur_total_ = total;
-            cur_n_chunks_ = n_chunks;
-            pending_ = n_chunks - 1u;
-            ++gen_;
-        }
-        cv_work_.notify_all();
-
-        // Calling thread executes chunk 0 while worker threads execute chunks 1..n_chunks-1
-        size_t b0 = 0, e0 = 0;
-        range_of(0, b0, e0);
-        fn(b0, e0);
-
-        std::unique_lock<std::mutex> lk(mu_);
-        cv_done_.wait(lk, [&]() { return pending_ == 0; });
-        cur_fn_ = nullptr;
-    }
-
-private:
-    void ensure_started(size_t n_bg) {
-        if (!workers_.empty()) return;
-        workers_.reserve(n_bg);
-        for (size_t wi = 0; wi < n_bg; ++wi) {
-            workers_.emplace_back([this, wi]() { worker_loop(wi + 1u); });
-        }
-    }
-
-    void worker_loop(size_t chunk_idx) {
-        uint64_t seen_gen = 0;
-        for (;;) {
-            const std::function<void(size_t, size_t)>* fn = nullptr;
-            size_t total = 0;
-            size_t n_chunks = 0;
-            {
-                std::unique_lock<std::mutex> lk(mu_);
-                cv_work_.wait(lk, [&]() { return stop_ || gen_ != seen_gen; });
-                if (stop_) return;
-                seen_gen = gen_;
-                if (chunk_idx >= cur_n_chunks_) continue;
-                fn = cur_fn_;
-                total = cur_total_;
-                n_chunks = cur_n_chunks_;
-            }
-            const size_t base = total / n_chunks;
-            const size_t rem = total % n_chunks;
-            const size_t b = chunk_idx * base + std::min(chunk_idx, rem);
-            const size_t e = b + base + (chunk_idx < rem ? 1u : 0u);
-            (*fn)(b, e);
-            {
-                std::lock_guard<std::mutex> lk(mu_);
-                if (--pending_ == 0) {
-                    cv_done_.notify_one();
-                }
-            }
-        }
-    }
-
-    std::mutex call_mu_;
-    std::mutex mu_;
-    std::condition_variable cv_work_;
-    std::condition_variable cv_done_;
-    std::vector<std::thread> workers_;
-    const std::function<void(size_t, size_t)>* cur_fn_ = nullptr;
-    size_t cur_total_ = 0;
-    size_t cur_n_chunks_ = 0;
-    size_t pending_ = 0;
-    uint64_t gen_ = 0;
-    bool stop_ = false;
-};
-
-SimpleThreadPool& g_thread_pool() {
-    static SimpleThreadPool pool;
+detail::WorkerPool& g_thread_pool() {
+    static detail::WorkerPool pool;
     return pool;
 }
 
@@ -1158,46 +1049,38 @@ bool pack_mapped_weight(IonBuffer& ion, const uint8_t* src, GgmlType type,
     const uint32_t slice_rows = sliced ? sl.slice_n : N;
     const uint32_t tiles = div_up(slice_rows, rows);
     const size_t jobs = static_cast<size_t>(E) * (N / slice_rows) * tiles;
-    std::exception_ptr failure;
-    std::mutex error_mu;
     g_thread_pool().parallel_for(jobs, 1u, [&](size_t begin, size_t end) {
-        try {
-            GgufTensorInfo info;
-            info.ndim = 2;
-            info.type = type;
-            for (size_t job = begin; job < end; ++job) {
-                const size_t e = job / tiles % E, slice = job / tiles / E;
-                const uint32_t r = (job % tiles) * rows;
-                const uint32_t nr = std::min(rows, slice_rows - r);
-                info.shape = {nr, K};
-                info.gguf_dims = {K, nr};
-                info.nbytes = nr * row_bytes;
-                info.data = src + ((e * N + slice * slice_rows) + r) * row_bytes;
-                const auto part = repack_tensor_to_dq2(info, options);
-                if (part.weight_bits != meta.weight_bits || part.sym_zp_bf16 != meta.sym_zp_bf16) {
-                    throw std::logic_error("repacked weight layout mismatch");
-                }
-                const size_t p0 = part.plane0_k_bytes(), p1 = part.plane1_k_bytes();
-                const size_t qb = part.num_groups() * part.scale_elem_bytes();
-                const size_t off = e * meta.expert_stride;
-                const size_t w0 = sliced ? sl.w0_base + slice * sl.w0_slice_stride + e * sl.w0_exp_stride
-                                         : base + off;
-                const size_t w1 = sliced ? sl.w1_base + slice * sl.w1_slice_stride + e * sl.w1_exp_stride
-                                         : w0 + N * p0;
-                const size_t q = sliced ? sl.q_base + slice * sl.q_slice_stride + e * sl.q_exp_stride
-                                        : meta.q_offset + off;
-                std::memcpy(dst + w0 + r * p0, part.weights.data(), nr * p0);
-                if (p1) std::memcpy(dst + w1 + r * p1, part.weights.data() + nr * p0, nr * p1);
-                const void* scales = part.has_sym_scale_2b() ? static_cast<const void*>(part.scale_bf16.data())
-                                                            : static_cast<const void*>(part.scale_zp.data());
-                std::memcpy(dst + q + r * qb, scales, nr * qb);
+        GgufTensorInfo info;
+        info.ndim = 2;
+        info.type = type;
+        for (size_t job = begin; job < end; ++job) {
+            const size_t e = job / tiles % E, slice = job / tiles / E;
+            const uint32_t r = (job % tiles) * rows;
+            const uint32_t nr = std::min(rows, slice_rows - r);
+            info.shape = {nr, K};
+            info.gguf_dims = {K, nr};
+            info.nbytes = nr * row_bytes;
+            info.data = src + ((e * N + slice * slice_rows) + r) * row_bytes;
+            const auto part = repack_tensor_to_dq2(info, options);
+            if (part.weight_bits != meta.weight_bits || part.sym_zp_bf16 != meta.sym_zp_bf16) {
+                throw std::logic_error("repacked weight layout mismatch");
             }
-        } catch (...) {
-            std::lock_guard<std::mutex> guard(error_mu);
-            if (!failure) failure = std::current_exception();
+            const size_t p0 = part.plane0_k_bytes(), p1 = part.plane1_k_bytes();
+            const size_t qb = part.num_groups() * part.scale_elem_bytes();
+            const size_t off = e * meta.expert_stride;
+            const size_t w0 = sliced ? sl.w0_base + slice * sl.w0_slice_stride + e * sl.w0_exp_stride
+                                     : base + off;
+            const size_t w1 = sliced ? sl.w1_base + slice * sl.w1_slice_stride + e * sl.w1_exp_stride
+                                     : w0 + N * p0;
+            const size_t q = sliced ? sl.q_base + slice * sl.q_slice_stride + e * sl.q_exp_stride
+                                    : meta.q_offset + off;
+            std::memcpy(dst + w0 + r * p0, part.weights.data(), nr * p0);
+            if (p1) std::memcpy(dst + w1 + r * p1, part.weights.data() + nr * p0, nr * p1);
+            const void* scales = part.has_sym_scale_2b() ? static_cast<const void*>(part.scale_bf16.data())
+                                                        : static_cast<const void*>(part.scale_zp.data());
+            std::memcpy(dst + q + r * qb, scales, nr * qb);
         }
     });
-    if (failure) std::rethrow_exception(failure);
     ion.flush(base, total);
     return true;
 }
@@ -1299,10 +1182,10 @@ void repack_and_upload_tensor(Cv84x6BufferContext* ctx, ggml_tensor* tensor, con
                 const uint32_t cur_e = std::min(chunk_e, E - e0);
                 std::atomic<uint32_t> next_idx{0};
                 const uint32_t workers = std::min<uint32_t>(static_cast<uint32_t>(n_threads), cur_e);
-                std::vector<std::thread> pool;
+                std::vector<std::future<void>> pool;
                 pool.reserve(workers);
                 for (uint32_t t = 0; t < workers; ++t) {
-                    pool.emplace_back([&]() {
+                    pool.emplace_back(std::async(std::launch::async, [&]() {
                         while (true) {
                             uint32_t le = next_idx.fetch_add(1u);
                             if (le >= cur_e) break;
@@ -1341,9 +1224,9 @@ void repack_and_upload_tensor(Cv84x6BufferContext* ctx, ggml_tensor* tensor, con
                             meta.host_packed_exps[e] = std::move(packed);
 #endif
                         }
-                    });
+                    }));
                 }
-                for (auto& th : pool) th.join();
+                for (auto& job : pool) job.get();
                 for (uint32_t s = 0; s < sl.n_slices; ++s) {
                     ctx->write_raw(base_off + sl.w0_base + static_cast<uint64_t>(s) * sl.w0_slice_stride +
                                        static_cast<uint64_t>(e0) * sl.w0_exp_stride,
@@ -1371,10 +1254,10 @@ void repack_and_upload_tensor(Cv84x6BufferContext* ctx, ggml_tensor* tensor, con
                 const uint32_t cur_e = std::min(chunk_e, E - e0);
                 std::atomic<uint32_t> next_idx{0};
                 const uint32_t workers = std::min<uint32_t>(static_cast<uint32_t>(n_threads), cur_e);
-                std::vector<std::thread> pool;
+                std::vector<std::future<void>> pool;
                 pool.reserve(workers);
                 for (uint32_t t = 0; t < workers; ++t) {
-                    pool.emplace_back([&]() {
+                    pool.emplace_back(std::async(std::launch::async, [&]() {
                         while (true) {
                             uint32_t le = next_idx.fetch_add(1u);
                             if (le >= cur_e) break;
@@ -1401,9 +1284,9 @@ void repack_and_upload_tensor(Cv84x6BufferContext* ctx, ggml_tensor* tensor, con
                             meta.host_packed_exps[e] = std::move(packed);
 #endif
                         }
-                    });
+                    }));
                 }
-                for (auto& th : pool) th.join();
+                for (auto& job : pool) job.get();
                 ctx->write_raw(base_off + static_cast<uint64_t>(e0) * exp_stride,
                                chunk_buf.data(), static_cast<size_t>(cur_e) * exp_stride);
             }
@@ -2287,7 +2170,15 @@ struct Cv84x6BackendContext {
         uint32_t kpool_packed_cap = 0;
     };
     std::unordered_map<const ggml_tensor*, QsaIdxMirror> qsa_idx_mirrors;
-    std::unordered_map<uint64_t, UploadedCmdBuffer> qsa_score_cmd_cache;
+    using ScoreKey = std::array<uint64_t, 5>;
+    struct ScoreHash {
+        size_t operator()(const ScoreKey& key) const noexcept {
+            size_t hash = 0;
+            for (const auto field : key) hash = (hash ^ field) * 1099511628211ULL;
+            return hash;
+        }
+    };
+    detail::BoundedCache<ScoreKey, UploadedCmdBuffer, ScoreHash> qsa_score_cmd_cache{32, 16u << 20};
 
     // Reusable scratch ION buffers (grown on demand, mmap'd when opt_mmap_ion is ON)
     IonBuffer neuron_ion;
@@ -4365,83 +4256,91 @@ bool resolve_moe_layer_weights(const MatchedLlmLayer& l,
                                Cv84x6BufferContext* wbuf0,
                                ResolvedMoeWeights& out) {
     out = ResolvedMoeWeights{};
-    Cv84x6BufferContext* tmp_b = nullptr;
-    RepackedTensorInfo dm;
-    if (!resolve_weight_meta(l.moe.down_exps_w, tmp_b, dm)) return false;
-    out.down_w = dm.w_offset;
-    out.down_q = dm.q_offset;
-    out.stride_down = dm.expert_stride;
-    out.down_bits = dm.weight_bits;
-    out.down_sym_zp = dm.sym_zp_bf16;
-    out.down_sliced = dm.moe_sliced;
-    out.group_size = dm.group_size;
+    // All projections are addressed relative to one weight tag. Resolve
+    // their offsets under one lock without copying the packed metadata.
+    std::lock_guard<std::mutex> lock(wbuf0->mu);
+    auto lookup = [&](const ggml_tensor* t) -> const RepackedTensorInfo* {
+        if (!t || t->buffer != l.attn_norm_w->buffer) return nullptr;
+        auto it = wbuf0->repacked_map.find(wbuf0->offset_of(t));
+        return it == wbuf0->repacked_map.end() ? nullptr : &it->second;
+    };
+    const auto* dm = lookup(l.moe.down_exps_w);
+    if (!dm) return false;
+    out.down_w = dm->w_offset;
+    out.down_q = dm->q_offset;
+    out.stride_down = dm->expert_stride;
+    out.down_bits = dm->weight_bits;
+    out.down_sym_zp = dm->sym_zp_bf16;
+    out.down_sliced = dm->moe_sliced;
+    out.group_size = dm->group_size;
 
     if (l.moe.gate_up_exps_w != nullptr) {
-        RepackedTensorInfo gum;
-        if (!resolve_weight_meta(l.moe.gate_up_exps_w, tmp_b, gum)) return false;
-        if (gum.weight_bits == 5u || gum.weight_bits == 6u) return false; // split-plane merged unsupported
-        const uint32_t p0 = (gum.weight_bits == 8u) ? gum.K : (gum.K / 2u);
-        const uint32_t ng = gum.K / gum.group_size;
-        const uint64_t q_eb = (gum.sym_zp_bf16 != 0) ? 2ULL : 4ULL;
-        out.gate_w = gum.w_offset;
-        out.gate_q = gum.q_offset;
-        out.stride_gate = gum.expert_stride;
-        out.up_w = gum.w_offset + static_cast<uint64_t>(l.moe.ffn_exp_size) * p0;
-        out.up_q = gum.q_offset + static_cast<uint64_t>(l.moe.ffn_exp_size) * ng * q_eb;
-        out.stride_up = gum.expert_stride;
-        out.gate_bits = gum.weight_bits;
-        out.up_bits = gum.weight_bits;
-        out.gate_sym_zp = gum.sym_zp_bf16;
-        out.up_sym_zp = gum.sym_zp_bf16;
-        if (gum.moe_sliced.enabled() && (gum.moe_sliced.n_slices % 2u) == 0 &&
-            ((gum.moe_sliced.n_slices / 2u) % kCoreNum) == 0) {
-            const uint32_t half_s = gum.moe_sliced.n_slices / 2u;
-            out.gate_sliced = gum.moe_sliced;
+        const auto* gum = lookup(l.moe.gate_up_exps_w);
+        if (!gum || gum->group_size != dm->group_size) return false;
+        if (gum->weight_bits == 5u || gum->weight_bits == 6u) return false; // split-plane merged unsupported
+        const uint32_t p0 = (gum->weight_bits == 8u) ? gum->K : (gum->K / 2u);
+        const uint32_t ng = gum->K / gum->group_size;
+        const uint64_t q_eb = (gum->sym_zp_bf16 != 0) ? 2ULL : 4ULL;
+        out.gate_w = gum->w_offset;
+        out.gate_q = gum->q_offset;
+        out.stride_gate = gum->expert_stride;
+        out.up_w = gum->w_offset + static_cast<uint64_t>(l.moe.ffn_exp_size) * p0;
+        out.up_q = gum->q_offset + static_cast<uint64_t>(l.moe.ffn_exp_size) * ng * q_eb;
+        out.stride_up = gum->expert_stride;
+        out.gate_bits = gum->weight_bits;
+        out.up_bits = gum->weight_bits;
+        out.gate_sym_zp = gum->sym_zp_bf16;
+        out.up_sym_zp = gum->sym_zp_bf16;
+        if (gum->moe_sliced.enabled() && (gum->moe_sliced.n_slices % 2u) == 0 &&
+            ((gum->moe_sliced.n_slices / 2u) % kCoreNum) == 0) {
+            const uint32_t half_s = gum->moe_sliced.n_slices / 2u;
+            out.gate_sliced = gum->moe_sliced;
             out.gate_sliced.n_slices = half_s;
-            out.up_sliced = gum.moe_sliced;
+            out.up_sliced = gum->moe_sliced;
             out.up_sliced.n_slices = half_s;
-            out.up_sliced.w0_base += static_cast<uint64_t>(half_s) * gum.moe_sliced.w0_slice_stride;
-            if (gum.moe_sliced.p1_kb > 0) {
-                out.up_sliced.w1_base += static_cast<uint64_t>(half_s) * gum.moe_sliced.w1_slice_stride;
+            out.up_sliced.w0_base += static_cast<uint64_t>(half_s) * gum->moe_sliced.w0_slice_stride;
+            if (gum->moe_sliced.p1_kb > 0) {
+                out.up_sliced.w1_base += static_cast<uint64_t>(half_s) * gum->moe_sliced.w1_slice_stride;
             }
-            out.up_sliced.q_base += static_cast<uint64_t>(half_s) * gum.moe_sliced.q_slice_stride;
+            out.up_sliced.q_base += static_cast<uint64_t>(half_s) * gum->moe_sliced.q_slice_stride;
         }
     } else {
-        RepackedTensorInfo gm, um;
-        if (!resolve_weight_meta(l.moe.gate_exps_w, tmp_b, gm)) return false;
-        if (!resolve_weight_meta(l.moe.up_exps_w, tmp_b, um)) return false;
-        out.gate_w = gm.w_offset;
-        out.gate_q = gm.q_offset;
-        out.stride_gate = gm.expert_stride;
-        out.gate_bits = gm.weight_bits;
-        out.gate_sym_zp = gm.sym_zp_bf16;
-        out.gate_sliced = gm.moe_sliced;
-        out.up_w = um.w_offset;
-        out.up_q = um.q_offset;
-        out.stride_up = um.expert_stride;
-        out.up_bits = um.weight_bits;
-        out.up_sym_zp = um.sym_zp_bf16;
-        out.up_sliced = um.moe_sliced;
+        const auto* gm = lookup(l.moe.gate_exps_w);
+        const auto* um = lookup(l.moe.up_exps_w);
+        if (!gm || gm->group_size != dm->group_size || !um || um->group_size != dm->group_size) return false;
+        out.gate_w = gm->w_offset;
+        out.gate_q = gm->q_offset;
+        out.stride_gate = gm->expert_stride;
+        out.gate_bits = gm->weight_bits;
+        out.gate_sym_zp = gm->sym_zp_bf16;
+        out.gate_sliced = gm->moe_sliced;
+        out.up_w = um->w_offset;
+        out.up_q = um->q_offset;
+        out.stride_up = um->expert_stride;
+        out.up_bits = um->weight_bits;
+        out.up_sym_zp = um->sym_zp_bf16;
+        out.up_sliced = um->moe_sliced;
     }
 
     if (l.moe.has_shared_expert) {
-        RepackedTensorInfo sgm, sum, sdm;
-        if (!resolve_weight_meta(l.moe.shexp_gate_w, tmp_b, sgm)) return false;
-        if (!resolve_weight_meta(l.moe.shexp_up_w, tmp_b, sum)) return false;
-        if (!resolve_weight_meta(l.moe.shexp_down_w, tmp_b, sdm)) return false;
+        const auto* sgm = lookup(l.moe.shexp_gate_w);
+        const auto* sum = lookup(l.moe.shexp_up_w);
+        const auto* sdm = lookup(l.moe.shexp_down_w);
+        if (!sgm || !sum || !sdm || sgm->group_size != dm->group_size ||
+            sum->group_size != dm->group_size || sdm->group_size != dm->group_size) return false;
         out.has_shared = true;
-        out.sh_gate_w = sgm.w_offset;
-        out.sh_gate_q = sgm.q_offset;
-        out.sh_gate_bits = sgm.weight_bits;
-        out.sh_gate_sym_zp = sgm.sym_zp_bf16;
-        out.sh_up_w = sum.w_offset;
-        out.sh_up_q = sum.q_offset;
-        out.sh_up_bits = sum.weight_bits;
-        out.sh_up_sym_zp = sum.sym_zp_bf16;
-        out.sh_down_w = sdm.w_offset;
-        out.sh_down_q = sdm.q_offset;
-        out.sh_down_bits = sdm.weight_bits;
-        out.sh_down_sym_zp = sdm.sym_zp_bf16;
+        out.sh_gate_w = sgm->w_offset;
+        out.sh_gate_q = sgm->q_offset;
+        out.sh_gate_bits = sgm->weight_bits;
+        out.sh_gate_sym_zp = sgm->sym_zp_bf16;
+        out.sh_up_w = sum->w_offset;
+        out.sh_up_q = sum->q_offset;
+        out.sh_up_bits = sum->weight_bits;
+        out.sh_up_sym_zp = sum->sym_zp_bf16;
+        out.sh_down_w = sdm->w_offset;
+        out.sh_down_q = sdm->q_offset;
+        out.sh_down_bits = sdm->weight_bits;
+        out.sh_down_sym_zp = sdm->sym_zp_bf16;
         if (l.moe.shexp_gate_inp_w != nullptr) {
             out.has_shared_gate = true;
             out.sh_gate_inp = wbuf0->offset_of(l.moe.shexp_gate_inp_w);
@@ -4565,7 +4464,12 @@ const MoeAuxPack& ensure_moe_aux_pack(Cv84x6BufferContext* wbuf0,
             if (o.router_is_bf16) upload_float_as_bf16(l.moe.gate_inp_w, o.router_w_bf16_off);
             if (l.moe.exp_probs_b != nullptr) {
                 o.exp_probs_b_host = fetch_tensor_as_f32_flat(l.moe.exp_probs_b);
-                if (o.has_exp_probs_b && o.exp_probs_b_host.size() >= l.moe.n_experts) {
+                if (o.exp_probs_b_host.size() < l.moe.n_experts ||
+                    !std::all_of(o.exp_probs_b_host.begin(), o.exp_probs_b_host.end(),
+                                 [](float v) { return std::isfinite(v); })) {
+                    throw std::domain_error("invalid MoE router bias");
+                }
+                if (o.has_exp_probs_b) {
                     aux_ion.upload(o.exp_probs_b_host.data(),
                                    static_cast<size_t>(l.moe.n_experts) * sizeof(float),
                                    static_cast<size_t>(o.exp_probs_b_off));
@@ -5454,6 +5358,46 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
     };
 
     // ========================================================================
+    auto make_router_topk = [&](size_t i, const NeuronLayout& nlayout) {
+        const auto& l = g.layers[i];
+        const auto& ao = aux.layers[i];
+        MoeRouterTopKConfig rtk;
+        rtk.hidden_size = g.hidden_size;
+        rtk.n_experts = l.moe.n_experts;
+        rtk.top_k = l.moe.top_k;
+        rtk.gating_func = l.moe.gating_func;
+        rtk.normalize_weights = l.moe.normalize_weights;
+        rtk.norm_eps = l.moe.norm_eps;
+        rtk.clamp_min = l.moe.clamp_min;
+        rtk.weights_scale = l.moe.weights_scale;
+        rtk.has_exp_probs_bias = ao.has_exp_probs_b;
+        rtk.tag_input = kTagActNeuron;
+        rtk.offset_input = nlayout.norm;
+        if (ao.router_is_bf16) {
+            rtk.weight_is_quantized = false;
+            rtk.tag_weight = 13u;
+            rtk.offset_weight = ao.router_w_bf16_off;
+        } else {
+            Cv84x6BufferContext* tb = nullptr;
+            RepackedTensorInfo rm;
+            if (!resolve_weight_meta(l.moe.gate_inp_w, tb, rm)) {
+                throw std::runtime_error("cv84x6-ggml-moe: missing router weight meta");
+            }
+            rtk.weight_is_quantized = true;
+            rtk.weight_bits = rm.weight_bits;
+            rtk.group_size = rm.group_size;
+            rtk.sym_zp_bf16 = rm.sym_zp_bf16;
+            rtk.tag_weight = kTagLayerWeights;
+            rtk.tag_scale_zp = kTagLayerWeights;
+            rtk.offset_weight = rm.w_offset;
+            rtk.offset_scale_zp = rm.q_offset;
+        }
+        rtk.tag_aux = 13u;
+        rtk.offset_iota_u32 = aux.iota_u32_off;
+        rtk.offset_exp_probs_bias = ao.exp_probs_b_off;
+        return rtk;
+    };
+
     // FAST PATH 1A: 1-Launch On-Chip Iterative Top-K + GDMA_gather MoE Decode (M == 1)!
     //   - Chains ALL N layers (Attn/GDN + RouterTopK + OnChip GDMA_gather MoE) + OutputHead
     //     into ONE SINGLE MULTI_FULLNET launch (eliminates 40x launch wall & Host route!)
@@ -5461,6 +5405,11 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
     // ========================================================================
     if (g.M == 1u && g.has_output_norm && g.has_lm_head && g.n_outputs == 1u &&
         all_moe_sliced && !env_flag("CV84X6_MOE_HOST_ROUTE")) {
+        // Keep each layer's raw scores and selected weights until the single
+        // sync. A shared scratch row would only let us validate the last layer.
+        const size_t score_bytes = align_up_sz(max_experts * sizeof(float), 64u);
+        const size_t guard_stride = score_bytes + align_up_sz(max_top_k * kEuBytes, 64u);
+        const size_t guard_bytes = n_layers * guard_stride;
         const std::vector<uint32_t> tok0 = {0u};
         const uint32_t max_active_col = compute_max_active_kv_for_tokens(tok0);
         const uint32_t kv_bucket = choose_kv_bucket(max_active_col + 1u, max_seq);
@@ -5522,44 +5471,11 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                 emit_transformer_attn_and_resnorm_4core(cmd, tcfg, msg);
 
                 // 2. On-Chip Router + Gating + Exact Iterative Top-K + Renorm -> scratch
-                MoeRouterTopKConfig rtk;
-                rtk.hidden_size = g.hidden_size;
-                rtk.n_experts = l.moe.n_experts;
-                rtk.top_k = l.moe.top_k;
-                rtk.gating_func = l.moe.gating_func;
-                rtk.normalize_weights = l.moe.normalize_weights;
-                rtk.norm_eps = l.moe.norm_eps;
-                rtk.clamp_min = l.moe.clamp_min;
-                rtk.weights_scale = l.moe.weights_scale;
-                rtk.has_exp_probs_bias = ao.has_exp_probs_b;
-                rtk.tag_input = kTagActNeuron;
-                rtk.offset_input = nlayout.norm;
-                if (ao.router_is_bf16) {
-                    rtk.weight_is_quantized = false;
-                    rtk.tag_weight = 13u;
-                    rtk.offset_weight = ao.router_w_bf16_off;
-                } else {
-                    Cv84x6BufferContext* tb = nullptr;
-                    RepackedTensorInfo rm;
-                    if (!resolve_weight_meta(l.moe.gate_inp_w, tb, rm)) {
-                        throw std::runtime_error("cv84x6-ggml-moe: missing router weight meta");
-                    }
-                    rtk.weight_is_quantized = true;
-                    rtk.weight_bits = rm.weight_bits;
-                    rtk.group_size = rm.group_size;
-                    rtk.sym_zp_bf16 = rm.sym_zp_bf16;
-                    rtk.tag_weight = kTagLayerWeights;
-                    rtk.tag_scale_zp = kTagLayerWeights;
-                    rtk.offset_weight = rm.w_offset;
-                    rtk.offset_scale_zp = rm.q_offset;
-                }
-                rtk.tag_aux = 13u;
-                rtk.offset_iota_u32 = aux.iota_u32_off;
-                rtk.offset_exp_probs_bias = ao.exp_probs_b_off;
+                auto rtk = make_router_topk(i, nlayout);
                 rtk.tag_scratch = kTagActNeuron;
-                rtk.offset_router_scores = moe_base + mscratch.router_scores;
+                rtk.offset_router_scores = moe_base + mscratch.total_bytes + i * guard_stride;
                 rtk.offset_top_idx_eu = moe_base + mscratch.top_idx_eu;
-                rtk.offset_top_w_eu = moe_base + mscratch.top_w_eu;
+                rtk.offset_top_w_eu = rtk.offset_router_scores + score_bytes;
                 rtk.emit_end_barrier = true;
                 emit_moe_router_topk_4core(cmd, rtk, msg);
 
@@ -5582,7 +5498,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                 omc.down_sliced = mw.down_sliced;
                 omc.tag_routing = kTagActNeuron;
                 omc.offset_top_idx_eu = moe_base + mscratch.top_idx_eu;
-                omc.offset_top_w_eu = moe_base + mscratch.top_w_eu;
+                omc.offset_top_w_eu = rtk.offset_top_w_eu;
                 omc.has_shared_expert = mw.has_shared;
                 omc.has_shared_gate = mw.has_shared_gate;
                 omc.ffn_shexp_size = l.moe.ffn_shexp_size;
@@ -5658,7 +5574,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
         }
 
         const size_t need_neuron = static_cast<size_t>(plan->neuron_layout.total_bytes + plan->moe_scratch.total_bytes);
-        ensure_ion(ctx.neuron_ion, need_neuron);
+        ensure_ion(ctx.neuron_ion, need_neuron + guard_bytes);
         ensure_ion(ctx.rope_mask_ion, plan->rope_layout.total_bytes);
         ensure_ion(ctx.logits_ion, static_cast<size_t>(g.vocab_size) * sizeof(uint16_t));
 
@@ -5816,6 +5732,25 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
         rt->sync();
         ctx.stats.multi_fullnet_launches++;
         const double total_ms = (do_prof || do_wf) ? (now_ms() - t0) : 0.0;
+
+        const float* guard;
+        if (mapped_neuron) {
+            ctx.neuron_ion.invalidate(need_neuron, guard_bytes);
+            guard = reinterpret_cast<const float*>(mapped_neuron + need_neuron);
+        } else {
+            host_router_scores.resize(guard_bytes / sizeof(float));
+            ctx.neuron_ion.download(host_router_scores.data(), guard_bytes, need_neuron);
+            guard = host_router_scores.data();
+        }
+        const auto finite = [](float v) { return std::isfinite(v); };
+        for (const auto& layer : g.layers) {
+            const float* weights = guard + score_bytes / sizeof(float);
+            if (!std::all_of(guard, guard + layer.moe.n_experts, finite) ||
+                !std::all_of(weights, weights + layer.moe.top_k * (kEuBytes / sizeof(float)), finite)) {
+                throw std::domain_error("non-finite on-chip MoE route");
+            }
+            guard += guard_stride / sizeof(float);
+        }
 
         if (do_prof || do_wf) {
             std::fprintf(stderr,
@@ -6745,6 +6680,11 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
         const bool static_shexp = !env_flag("CV84X6_MOE_CB_NO_STATIC_SHEXP");
         // At larger B the extra command-copy traffic can cost more than the
         // submission it replaces. Preserve FIFO overlap for those batches.
+        const bool device_topk = all_moe_sliced && !env_flag("CV84X6_MOE_HOST_ROUTE") &&
+                                 !env_flag("CV84X6_MOE_CB_HOST_TOPK");
+        const size_t id_base = align_up_sz(static_cast<size_t>(g.M) * max_experts * sizeof(float), 64u);
+        const size_t weight_base = id_base + static_cast<size_t>(g.M) * max_top_k * kEuBytes;
+        const size_t route_bytes = device_topk ? weight_base + (weight_base - id_base) : id_base;
         const bool pair_cb = g.M <= 4u && ctx.opt_mmap_ion && !env_flag("CV84X6_MOE_NO_MMAP_CMD") &&
                              !env_flag("CV84X6_MOE_NO_CB_PAIR");
 
@@ -6755,6 +6695,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                             (static_cast<uint64_t>(gdn_fp32 ? 1u : 0u) << 50) ^
                             (static_cast<uint64_t>(static_shexp ? 1u : 0u) << 51) ^
                             (static_cast<uint64_t>(pair_cb) << 52) ^
+                            (static_cast<uint64_t>(device_topk) << 53) ^
                             0x4D4F4543ULL;
 
         CachedMoePrefillAttnPlan* plan = nullptr;
@@ -6811,7 +6752,16 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                                         nlayout, rlayout, wbuf0, kv_buf, rec_buf,
                                         aux, gdn_conv4_layer_offs[i], cb, tcfg);
                 emit_transformer_attn_and_resnorm_4core(cmd, tcfg, msg);
-                emit_moe_layer_router_step(cmd, g, i, g.M, nlayout, aux, msg);
+                if (device_topk) {
+                    auto rtk = make_router_topk(i, nlayout);
+                    rtk.M = g.M;
+                    rtk.tag_scratch = 11u;
+                    rtk.offset_top_idx_eu = id_base;
+                    rtk.offset_top_w_eu = weight_base;
+                    emit_moe_router_topk_4core(cmd, rtk, msg);
+                } else {
+                    emit_moe_layer_router_step(cmd, g, i, g.M, nlayout, aux, msg);
+                }
                 cmd.finalize();
                 if (g.layers[i].is_gdn) {
                     cmd.patch_addresses(PatchRole::Weight, 13u, aux.layers[i].gdn_conv_w_off, kSlotGdnConvW);
@@ -6897,7 +6847,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
         const uint64_t moe_base = plan->neuron_layout.total_bytes;
         ensure_ion(ctx.neuron_ion, static_cast<size_t>(moe_base + plan->moe_scratch.total_bytes));
         ensure_ion(ctx.rope_mask_ion, plan->rope_layout.total_bytes);
-        ensure_ion(ctx.router_ion, static_cast<size_t>(g.M) * plan->max_experts * sizeof(float));
+        ensure_ion(ctx.router_ion, route_bytes);
         ensure_ion(ctx.logits_ion, static_cast<size_t>(g.M) * g.vocab_size * sizeof(uint16_t));
         ctx.last_mask_kv_bucket = 0;
 
@@ -7022,7 +6972,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
 
             const double tr0 = do_prof ? now_ms() : 0.0;
             const float* scores_ptr = nullptr;
-            const size_t sc_cnt = static_cast<size_t>(g.M) * E;
+            const size_t sc_cnt = route_bytes / sizeof(float);
             if (mapped_router) {
                 ctx.router_ion.invalidate(0, sc_cnt * sizeof(float));
                 scores_ptr = mapped_router;
@@ -7032,22 +6982,32 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                 scores_ptr = host_router_scores.data();
             }
 
-            MoeRoutingParams rp;
-            rp.n_experts = E;
-            rp.top_k = l.moe.top_k;
-            rp.gating_func = l.moe.gating_func;
-            rp.normalize_weights = l.moe.normalize_weights;
-            rp.norm_eps = l.moe.norm_eps;
-            rp.clamp_min = l.moe.clamp_min;
-            rp.weights_scale = l.moe.weights_scale;
-            const bool npu_gated = (rp.gating_func == MoeGatingFunc::Softmax ||
-                                    rp.gating_func == MoeGatingFunc::Sigmoid);
-            const float* bias_ptr = aux.layers[i].exp_probs_b_host.empty()
-                                        ? nullptr
-                                        : aux.layers[i].exp_probs_b_host.data();
-            MoeRouteResult route = moe_route_tokens(scores_ptr, g.M, rp,
-                                                    /*scores_are_probs=*/npu_gated, bias_ptr,
-                                                    /*max_bucket_tm=*/16u);
+            MoeRouteResult route;
+            if (device_topk) {
+                if (!std::all_of(scores_ptr, scores_ptr + static_cast<size_t>(g.M) * E,
+                                 [](float v) { return std::isfinite(v); })) {
+                    throw std::domain_error("non-finite batched MoE route");
+                }
+                const auto* data = reinterpret_cast<const uint8_t*>(scores_ptr);
+                route = moe_bucket_topk(data + id_base, data + weight_base, g.M, E, l.moe.top_k, 16u);
+            } else {
+                MoeRoutingParams rp;
+                rp.n_experts = E;
+                rp.top_k = l.moe.top_k;
+                rp.gating_func = l.moe.gating_func;
+                rp.normalize_weights = l.moe.normalize_weights;
+                rp.norm_eps = l.moe.norm_eps;
+                rp.clamp_min = l.moe.clamp_min;
+                rp.weights_scale = l.moe.weights_scale;
+                const bool npu_gated = (rp.gating_func == MoeGatingFunc::Softmax ||
+                                        rp.gating_func == MoeGatingFunc::Sigmoid);
+                const float* bias_ptr = aux.layers[i].exp_probs_b_host.empty()
+                                            ? nullptr
+                                            : aux.layers[i].exp_probs_b_host.data();
+                route = moe_route_tokens(scores_ptr, g.M, rp,
+                                                        /*scores_are_probs=*/npu_gated, bias_ptr,
+                                                        /*max_bucket_tm=*/16u);
+            }
             tot_buckets += route.buckets.size();
             if (do_prof) tp_jit += now_ms() - tr0;
 
@@ -7183,6 +7143,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
     const bool gdn_fp32 = env_flag("CV84X6_GDN_FP32_STATE");
     const bool static_shexp = !env_flag("CV84X6_MOE_NO_STATIC_SHEXP");
     const bool wave_split_en = !env_flag("CV84X6_MOE_NO_WAVE_SPLIT");
+    const size_t wave_div = static_cast<size_t>(std::clamp(env_int("CV84X6_MOE_WAVE_DIV", 4), 2, 16));
     const bool vec_s4 = !env_flag("CV84X6_MOE_NO_VEC_SCATTER");
     const bool cb_zb = !env_flag("CV84X6_MOE_NO_CB_ZEROBUBBLE");
 
@@ -7560,13 +7521,13 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             pc.base_msg_id = 0x18;
 
             // 3. Wave-split CPU/NPU async overlap when >= 16 buckets:
-            //    Wave 0 (slot 0): Gather + first 1/4 buckets -> launch_async IMMEDIATELY!
-            //    Wave 1 (slot 1): remaining 3/4 buckets + 64-lane Batched Scatter-Reduce built WHILE NPU runs Wave 0!
+            //    Wave 0 (slot 0): Gather + first 1/4 buckets by default -> launch_async IMMEDIATELY!
+            //    Wave 1 (slot 1): remaining buckets + 64-lane Batched Scatter-Reduce built WHILE NPU runs Wave 0!
             //    Next layer Attn_{i+1}+Router_{i+1} is queued directly onto C906 FIFO ring behind Wave 1!
             const bool do_wave_split = wave_split_en && (route.buckets.size() >= 16u);
             if (do_wave_split) {
                 const uint32_t split_idx = static_cast<uint32_t>(
-                    std::max<size_t>(2u, route.buckets.size() / 4u));
+                    std::max<size_t>(2u, route.buckets.size() / wave_div));
                 MoeFfnPrefillConfig w0 = pc;
                 w0.bucket_begin = 0u;
                 w0.bucket_end = split_idx;
@@ -11821,10 +11782,14 @@ enum ggml_status cv84x6_backend_graph_compute(ggml_backend_t backend, ggml_cgrap
     }
 
 #ifdef CV84X6_ENABLE_BMLIB
+    // Both caches validate their probes. Skip the full MTP DAG search on
+    // repeated ordinary decode graphs, preserving MTP priority on misses.
+    const CachedCgraphMtpEntry* mcached = lookup_cgraph_mtp_cache(*ctx, cgraph, n_nodes);
+    const CachedCgraphLlmEntry* cached = mcached ? nullptr : lookup_cgraph_llm_cache(*ctx, cgraph, n_nodes);
+
     // 0. Try Pure-DAG MTP (LLM_GRAPH_TYPE_DECODER_MTP) Single-Launch 4-Core Super-Fusion FIRST!
     {
-        const CachedCgraphMtpEntry* mcached = lookup_cgraph_mtp_cache(*ctx, cgraph, n_nodes);
-        if (!mcached) {
+        if (!mcached && !cached) {
             MatchedMtpGraph mtp;
             if (match_mtp_graph(cgraph, mtp)) {
                 int prefix_end = 0;
@@ -11881,7 +11846,6 @@ enum ggml_status cv84x6_backend_graph_compute(ggml_backend_t backend, ggml_cgrap
     // 1. Try generic Transformer / Hybrid-GDN LLM Graph-Level Super-Fusion (O(1) cached match!)
     {
         auto tp_m = ctx->profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        const CachedCgraphLlmEntry* cached = lookup_cgraph_llm_cache(*ctx, cgraph, n_nodes);
         if (!cached) {
             MatchedLlmGraph llm;
             if (match_transformer_llm_graph(cgraph, llm)) {
@@ -11959,6 +11923,15 @@ enum ggml_status cv84x6_backend_graph_compute(ggml_backend_t backend, ggml_cgrap
                     return GGML_STATUS_SUCCESS;
                 }
             } catch (const std::exception& e) {
+                // Routing or JIT can fail while a shared expert is in flight.
+                // Drain it before ggml may reuse the buffers on the error path.
+                if (ctx->dev_ctx->rt) {
+                    try {
+                        ctx->dev_ctx->rt->sync();
+                    } catch (const std::exception& sync_error) {
+                        std::fprintf(stderr, "[cv84x6-ggml] drain failed: %s\n", sync_error.what());
+                    }
+                }
                 std::fprintf(stderr, "[cv84x6-ggml] fused LLM execution error: %s\n", e.what());
                 return GGML_STATUS_FAILED;
             }

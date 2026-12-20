@@ -1255,7 +1255,7 @@ std::vector<QsaGroupSelection> qsa_select_top_k_groups(
     uint32_t top_k_tokens,
     uint32_t n_kv_sentinel,
     uint32_t n_group) {
-    if (M == 0 || kpool < 2u || n_group == 0) {
+    if (M == 0 || kpool < 2u || n_group == 0 || (n_pool && (!scores_f32 || !pool_idxs))) {
         throw std::invalid_argument("qsa_select_top_k_groups: invalid parameters");
     }
     const uint32_t top_k_pools = std::min<uint32_t>(n_pool, top_k_tokens / kpool);
@@ -1280,8 +1280,15 @@ std::vector<QsaGroupSelection> qsa_select_top_k_groups(
             tc.clear();
             tc.reserve(top_k_pools * kpool + n_tail);
 
-            const float* srow = scores_f32 + static_cast<size_t>(m) * n_pool;
             if (n_pool > 0 && top_k_pools > 0) {
+                const float* srow = scores_f32 + static_cast<size_t>(m) * n_pool;
+                // Negative infinity masks an invisible pool. NaN would violate
+                // the strict weak ordering required by nth_element.
+                for (uint32_t j = 0; j < n_pool; ++j) {
+                    if (std::isnan(srow[j]) || (std::isinf(srow[j]) && srow[j] > 0)) {
+                        throw std::domain_error("invalid QSA score");
+                    }
+                }
                 std::iota(order.begin(), order.end(), 0u);
                 auto cmp = [&](uint32_t a, uint32_t b) {
                     float sa = srow[a];

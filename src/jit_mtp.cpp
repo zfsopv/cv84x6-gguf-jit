@@ -184,12 +184,6 @@ bool match_mtp_graph(const ggml_cgraph* cgraph, MatchedMtpGraph& out) {
     const int n_nodes = cgraph ? ggml_graph_n_nodes(const_cast<ggml_cgraph*>(cgraph)) : 0;
     if (n_nodes < 12) return false;
 
-    std::unordered_map<const ggml_tensor*, int> node_idx;
-    node_idx.reserve(static_cast<size_t>(n_nodes) * 2u);
-    for (int i = 0; i < n_nodes; ++i) {
-        node_idx[ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), i)] = i;
-    }
-
     // Fast pre-filter: an MTP graph MUST contain CONCAT(dim=0) feeding a linear (eh_proj).
     // Regular LLM/ViT graphs never have this prologue, so non-MTP cgraphs exit in O(N) ns.
     bool has_concat_dim0 = false;
@@ -306,6 +300,12 @@ bool match_mtp_graph(const ggml_cgraph* cgraph, MatchedMtpGraph& out) {
         last_layer_out = unwrap_views(rx, false);
     }
     if (!last_layer_out || last_layer_out->op != GGML_OP_ADD) return false;
+
+    std::unordered_map<const ggml_tensor*, int> node_idx;
+    node_idx.reserve(static_cast<size_t>(n_nodes) * 2u);
+    for (int i = 0; i < n_nodes; ++i) {
+        node_idx[ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), i)] = i;
+    }
 
     auto it_last_layer = node_idx.find(last_layer_out);
     if (it_last_layer == node_idx.end()) return false;

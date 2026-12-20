@@ -283,6 +283,18 @@ TEST_CASE(qsa_indexer_emit_and_topk_selection) {
         20, 24, 24,
         20, 21, 24,
     };
+    for (float bad : {NAN, INFINITY}) {
+        scores.back() = bad;
+        bool rejected = false;
+        try {
+            qsa_select_top_k_groups(scores.data(), pool_idxs.data(), tail_idxs.data(),
+                                    M, n_pool, kpool, top_k_tokens, n_kv, 2);
+        } catch (const std::domain_error&) {
+            rejected = true;
+        }
+        ASSERT_TRUE(rejected);
+    }
+    scores.back() = -INFINITY;
     auto groups = qsa_select_top_k_groups(scores.data(), pool_idxs.data(), tail_idxs.data(),
                                           M, n_pool, kpool, top_k_tokens, n_kv, /*n_group=*/2);
     ASSERT_EQ(groups.size(), static_cast<size_t>(1));

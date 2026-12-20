@@ -1,6 +1,11 @@
 #include "cv84x6/jit_moe.hpp"
 #include "cv84x6/gguf.hpp"
 #include "test_framework.hpp"
+#include "../src/bounded_cache.hpp"
+#include "../src/parallel.hpp"
+
+#include <atomic>
+#include <limits>
 
 #include <cmath>
 #include <cstdint>
@@ -949,27 +954,30 @@ TEST_CASE(test_moe_sliced_layout_router_topk_and_onchip_decode_ncores) {
     for (uint32_t nc : {1u, 2u, 4u}) {
         for (MoeGatingFunc gf : {MoeGatingFunc::Softmax, MoeGatingFunc::Sigmoid, MoeGatingFunc::SoftmaxWeight}) {
             for (bool bias : {false, true}) {
-                MultiCoreCmdBuffer cmd(nc);
-                MoeRouterTopKConfig rcfg;
-                rcfg.hidden_size = 2048;
-                rcfg.n_experts = (gf == MoeGatingFunc::Sigmoid) ? 64u : 256u;
-                rcfg.top_k = 8;
-                rcfg.gating_func = gf;
-                rcfg.normalize_weights = (gf != MoeGatingFunc::SoftmaxWeight);
-                rcfg.has_exp_probs_bias = bias;
-                rcfg.weights_scale = (gf == MoeGatingFunc::Sigmoid) ? 2.5f : 1.0f;
-                rcfg.norm_eps = 1e-20f;
-                uint16_t msg = 0x18;
-                uint32_t peak = emit_moe_router_topk_4core(cmd, rcfg, msg);
-                ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
-                cmd.finalize();
-                for (uint32_t c = 0; c < nc; ++c) {
-                    ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 0);
-                    ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 0);
-                }
-                for (uint32_t c = nc; c < kCoreNum; ++c) {
-                    ASSERT_EQ(cmd.core(c).bdc_cmd_count(), 0u);
-                    ASSERT_EQ(cmd.core(c).gdma_cmd_count(), 0u);
+                for (uint32_t width : {1u, 2u, 3u, 4u, 8u}) {
+                    MultiCoreCmdBuffer cmd(nc);
+                    MoeRouterTopKConfig rcfg;
+                    rcfg.M = width;
+                    rcfg.hidden_size = 2048;
+                    rcfg.n_experts = (gf == MoeGatingFunc::Sigmoid) ? 64u : 256u;
+                    rcfg.top_k = 8;
+                    rcfg.gating_func = gf;
+                    rcfg.normalize_weights = (gf != MoeGatingFunc::SoftmaxWeight);
+                    rcfg.has_exp_probs_bias = bias;
+                    rcfg.weights_scale = (gf == MoeGatingFunc::Sigmoid) ? 2.5f : 1.0f;
+                    rcfg.norm_eps = 1e-20f;
+                    uint16_t msg = 0x18;
+                    uint32_t peak = emit_moe_router_topk_4core(cmd, rcfg, msg);
+                    ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
+                    cmd.finalize();
+                    for (uint32_t c = 0; c < nc; ++c) {
+                        ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 0);
+                        ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 0);
+                    }
+                    for (uint32_t c = nc; c < kCoreNum; ++c) {
+                        ASSERT_EQ(cmd.core(c).bdc_cmd_count(), 0u);
+                        ASSERT_EQ(cmd.core(c).gdma_cmd_count(), 0u);
+                    }
                 }
             }
         }
@@ -1059,6 +1067,115 @@ TEST_CASE(test_moe_sliced_layout_router_topk_and_onchip_decode_ncores) {
             ASSERT_EQ(cmd.core(c).bdc_cmd_count(), 0u);
         }
     }
+}
+
+namespace {
+template<class Exception, class F>
+void expect_failure(F fn) {
+    bool caught = false;
+    try {
+        fn();
+    } catch (const Exception&) {
+        caught = true;
+    }
+    ASSERT_TRUE(caught);
+}
+}
+
+TEST_CASE(worker_pool_joins_failures_and_recovers) {
+    detail::WorkerPool pool;
+    std::atomic<unsigned> done{0};
+    for (uint32_t failing : {0u, 3u}) {
+        done = 0;
+        expect_failure<std::domain_error>([&] {
+            pool.run_4core([&](uint32_t slot) {
+                if (slot == failing) throw std::domain_error("injected");
+                ++done;
+            });
+        });
+        ASSERT_EQ(done.load(), 3u);
+        pool.run_ncore(2, [&](uint32_t) { ++done; });
+        ASSERT_EQ(done.load(), 5u);
+    }
+    expect_failure<std::domain_error>([&] {
+        pool.run_4core([](uint32_t slot) {
+            if (slot == 0) throw std::domain_error("first");
+            throw std::runtime_error("later");
+        });
+    });
+    done = 0;
+    pool.parallel_for(41, 4, [&](size_t b, size_t e) { done += e - b; });
+    ASSERT_EQ(done.load(), 41u);
+    expect_failure<std::invalid_argument>([&] { pool.run_ncore(0, [](uint32_t) {}); });
+}
+
+TEST_CASE(template_cache_counts_bytes_and_pins_active_plans) {
+    detail::BoundedCache<int, int> cache(2, 10);
+    auto put = [&](int key, size_t bytes) {
+        return cache.insert(key, std::make_shared<int>(key), bytes);
+    };
+    auto a = put(1, 4);
+    auto b = put(2, 4);
+    ASSERT_TRUE(put(1, 4) == a);
+    put(3, 1);
+    ASSERT_TRUE(!cache.find(2) && cache.find(1) == a);
+    ASSERT_EQ(*b, 2);
+    put(4, 10);
+    ASSERT_TRUE(!cache.find(1) && !cache.find(3));
+    ASSERT_EQ(*put(5, 11), 5);
+    ASSERT_TRUE(!cache.find(5) && cache.find(4));
+    ASSERT_EQ(*a, 1);
+}
+
+TEST_CASE(moe_invalid_scores_worker_and_partial_sort) {
+    MoeRoutingParams rp;
+    rp.n_experts = 32;
+    rp.normalize_weights = true;
+    std::vector<float> rows(64 * rp.n_experts, 1.0f);
+    std::vector<float> bias(rp.n_experts, 0.0f);
+    for (uint32_t k : {2u, 17u}) {
+        rp.top_k = k;
+        for (size_t idx : {size_t(0), rows.size() - 1}) {
+            for (float bad : {INFINITY, -INFINITY, std::numeric_limits<float>::quiet_NaN()}) {
+                rows[idx] = bad;
+                expect_failure<std::domain_error>([&] { moe_route_tokens(rows.data(), 64, rp, false); });
+                rows[idx] = 1.0f;
+                bias.back() = bad;
+                expect_failure<std::domain_error>([&] { moe_route_tokens(rows.data(), 1, rp, true, bias.data()); });
+                bias.back() = 0.0f;
+            }
+        }
+        const auto ok = moe_route_tokens(rows.data(), 64, rp, false);
+        ASSERT_EQ(ok.expert_ids.back(), k - 1);
+    }
+    expect_failure<std::invalid_argument>([&] { moe_route_tokens(nullptr, 1, rp, false); });
+    rp.clamp_min = rp.norm_eps = 0;
+    std::fill(rows.begin(), rows.end(), 0.0f);
+    expect_failure<std::domain_error>([&] { moe_route_tokens(rows.data(), 1, rp, true); });
+}
+
+TEST_CASE(moe_eu_padded_batched_routing) {
+    const float rows[] = {0.125f, 0.25f, 0.625f, 0.5f, 0.125f, 0.375f};
+    MoeRoutingParams rp;
+    rp.n_experts = 3;
+    rp.top_k = 2;
+    const auto reference = moe_route_tokens(rows, 2, rp, true, nullptr, 16);
+    constexpr size_t stride = kEuBytes / 4;
+    std::vector<uint32_t> ids(4 * stride, UINT32_MAX);
+    std::vector<float> weights(4 * stride, NAN);
+    for (size_t i = 0; i < 4; ++i) {
+        ids[i * stride] = reference.expert_ids[i];
+        weights[i * stride] = reference.expert_weights[i];
+    }
+    auto bucket = [&] { return moe_bucket_topk(ids.data(), weights.data(), 2, 3, 2, 16); };
+    auto got = bucket();
+    ASSERT_TRUE(reference.expert_ids == got.expert_ids && reference.expert_weights == got.expert_weights);
+    ASSERT_TRUE(reference.scatter_pos == got.scatter_pos && reference.gather_tok == got.gather_tok);
+    ids[stride] = 3;
+    expect_failure<std::domain_error>(bucket);
+    ids[stride] = reference.expert_ids[1];
+    weights[3 * stride] = NAN;
+    expect_failure<std::domain_error>(bucket);
 }
 
 int main() {

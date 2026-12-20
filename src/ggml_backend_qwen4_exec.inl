@@ -2024,12 +2024,10 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                     const size_t sc_bytes = static_cast<size_t>(n_pool_b) * sizeof(float);
                     ensure_ion(ctx.qsa_scores_ion, sc_bytes);
                     {
-                        const uint64_t skey = (static_cast<uint64_t>(n_pool_b) << 32) ^
-                                              (static_cast<uint64_t>(idx_n_heads) << 20) ^
-                                              (static_cast<uint64_t>(idx_head_dim) << 8) ^
-                                              (q4_base + q4.qsa_qidx) ^ (rlayout.mask_off * 0x9e3779b9ULL);
-                        auto sit = ctx.qsa_score_cmd_cache.find(skey);
-                        if (sit == ctx.qsa_score_cmd_cache.end()) {
+                        const Cv84x6BackendContext::ScoreKey skey{
+                            n_pool_b, idx_n_heads, idx_head_dim, q4_base + q4.qsa_qidx, rlayout.mask_off};
+                        auto compiled = ctx.qsa_score_cmd_cache.find(skey);
+                        if (!compiled) {
                             MultiCoreCmdBuffer cmd(rt->topology());
                             QsaIndexerScoreConfig sc;
                             sc.M = 1u;
@@ -2048,11 +2046,16 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                             sc.barrier_msg_id = 0x18;
                             emit_qsa_indexer_score_4core(cmd, sc);
                             cmd.finalize();
-                            sit = ctx.qsa_score_cmd_cache.emplace(skey, rt->upload_cmd_buffer(cmd, 1)).first;
+                            auto plan = std::make_shared<UploadedCmdBuffer>(rt->upload_cmd_buffer(cmd, 1));
+                            size_t bytes = 0;
+                            for (uint32_t c = 0; c < nc; ++c) {
+                                bytes += plan->bdc[c].size() + plan->gdma[c].size();
+                            }
+                            compiled = ctx.qsa_score_cmd_cache.insert(skey, std::move(plan), bytes);
                         }
                         MultiFullnetRequest sreq;
                         sreq.num_cores = nc;
-                        sit->second.fill_request(sreq);
+                        compiled->fill_request(sreq);
                         sreq.inputs = {
                             {ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0},
                             {st.kpool_packed_ion.device_addr(), make_tagged_addr(12u, 0), 0},
@@ -2436,161 +2439,156 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                 sh_bufs.emplace_back(rt->topology());
             }
             const uint32_t n_thr = std::min<uint32_t>(4u, static_cast<uint32_t>(n_layers));
-            std::vector<std::thread> workers;
-            workers.reserve(n_thr);
-            for (uint32_t t = 0; t < n_thr; ++t) {
-                workers.emplace_back([&, t]() {
-                    for (size_t i = t; i < n_layers; i += n_thr) {
-                        const auto& l = g.layers[i];
-                        const auto& mw = moe_w[i];
-                        auto& cmd = attn_bufs[i];
-                        uint16_t msg = 0x18;
-                        const bool fuse_prev = (i > 0u && !l.ple.active);
-                        if (fuse_prev) {
-                            HcCombineConfig cc;
-                            cc.M = M;
-                            cc.hidden_size = g.hidden_size;
-                            cc.hc_mult = g.hc_mult;
-                            cc.tag_act = kTagActNeuron;
-                            cc.offset_res_hc = q4_base + q4.hc_res;
-                            cc.offset_block_out = nlayout.hidden;
-                            cc.offset_inject = q4_base + q4.hc_inj;
-                            cc.offset_res_out = q4_base + q4.hc_res;
-                            cc.fuse_next_rmsnorm = true;
-                            cc.next_rms_eps = l.hc_attn.rms_eps;
-                            cc.tag_next_norm_w = kTagLayerWeights;
-                            cc.offset_next_norm_w = wbuf0->offset_of(l.hc_attn.w_norm);
-                            cc.offset_next_xn = q4_base + q4.hc_xn;
-                            cc.emit_end_barrier = true;
-                            cc.barrier_msg_id = msg++;
-                            emit_hc_combine_4core(cmd, cc);
-                        }
-                        HcMixConfig mc;
-                        mc.M = M;
-                        mc.has_inject = true;
-                        mc.skip_grouped_rmsnorm = fuse_prev;
-                        mc.tag_act = kTagActNeuron;
-                        mc.offset_res_hc = q4_base + q4.hc_res;
-                        mc.offset_xn = q4_base + q4.hc_xn;
-                        mc.offset_lo = q4_base + q4.hc_lo;
-                        mc.offset_gate = q4_base + q4.hc_gate;
-                        mc.offset_mixed = nlayout.norm;
-                        mc.offset_inject = q4_base + q4.hc_inj;
-                        mc.emit_end_barrier = true;
-                        mc.base_msg_id = msg;
-                        bind_hc_mix_weights(l.hc_attn, wbuf0, mc);
-                        emit_hc_mix_4core(cmd, mc);
-                        msg = static_cast<uint16_t>(0x18u + ((msg - 0x18u + 6u) & 0x3Fu));
-
-                        if (l.is_gdn) {
-                            emit_qwen4_gdn_attn_4core(cmd, l, M, g.hidden_size, nlayout, wbuf0, rec_buf,
-                                                      aux.layers[i], gdn_conv4_layer_offs[i],
-                                                      gdn_n_seqs, gdn_conv4_slot_bytes, gdn_rec_slot_bytes, msg);
-                            emit_qwen4_post_attn_to_router_4core(cmd, g, i, M, nlayout, q4, q4_base,
-                                                                 wbuf0, aux, /*emit_wo=*/false, msg);
-                            cmd.finalize();
-                            cmd.patch_addresses(PatchRole::Weight, 13u, aux.layers[i].gdn_conv_w_off, kSlotGdnConvW);
-                        } else {
-                            if (l.qsa.active) {
-                                if (l.qsa.index_k_proj->type == GGML_TYPE_BF16) {
-                                    Bf16MatMulConfig mk;
-                                    mk.M = M; mk.K = g.hidden_size; mk.N = l.qsa.idx_head_dim;
-                                    mk.tag_input = kTagActNeuron; mk.offset_input = nlayout.norm;
-                                    mk.tag_output = kTagActNeuron; mk.offset_output = q4_base + q4.qsa_kraw;
-                                    mk.tag_weight = kTagLayerWeights; mk.offset_weight = wbuf0->offset_of(l.qsa.index_k_proj);
-                                    mk.emit_barriers = false;
-                                    emit_bf16_matmul_4core(cmd, mk);
-                                } else {
-                                    Cv84x6BufferContext* tb = nullptr;
-                                    RepackedTensorInfo mk_m;
-                                    if (!resolve_weight_meta(l.qsa.index_k_proj, tb, mk_m)) {
-                                        throw std::runtime_error("cv84x6-qwen4: missing indexer k_proj meta");
-                                    }
-                                    Dq2MatMulConfig mk;
-                                    mk.M = M; mk.K = g.hidden_size; mk.N = l.qsa.idx_head_dim;
-                                    mk.group_size = mk_m.group_size; mk.weight_bits = mk_m.weight_bits;
-                                    mk.sym_zp_bf16 = mk_m.sym_zp_bf16;
-                                    mk.tag_input = kTagActNeuron; mk.offset_input = nlayout.norm;
-                                    mk.tag_output = kTagActNeuron; mk.offset_output = q4_base + q4.qsa_kraw;
-                                    mk.tag_weight = kTagLayerWeights; mk.tag_scale_zp = kTagLayerWeights;
-                                    mk.offset_weight = mk_m.w_offset; mk.offset_scale_zp = mk_m.q_offset;
-                                    mk.emit_barriers = false;
-                                    emit_dq2_matmul_4core(cmd, mk);
-                                }
-                            }
-                            emit_qwen4_fa_qkv_proj_4core(cmd, l, M, g.hidden_size, nlayout, msg);
-                            GqaAttentionConfig ac;
-                            ac.M = M;
-                            ac.kv_bucket = kv_bucket_full;
-                            ac.max_seq = max_seq;
-                            ac.n_heads = l.n_heads;
-                            ac.n_kv_heads = l.n_kv_heads;
-                            ac.head_dim = l.head_dim;
-                            ac.rotary_dim = rotary_dim;
-                            ac.rope_interleaved = (l.rope.mode == GGML_ROPE_TYPE_NORMAL);
-                            ac.attn_scale = l.attn_scale;
-                            ac.has_qk_norm = (l.q_norm_w != nullptr);
-                            ac.attn_output_gate = l.attn_output_gate;
-                            ac.rms_eps = l.qk_norm_eps;
-                            // Tag-shifted write: kTagKvKWrite/kTagKvVWrite shifted by kv_pos_start * head_dim * 2!
-                            ac.kv_write_runs = {KvWriteRun{0u, M, 0u}};
-                            ac.tag_q = kTagActNeuron; ac.offset_q = nlayout.q;
-                            ac.tag_k = kTagActNeuron; ac.offset_k = nlayout.k;
-                            ac.tag_v = kTagActNeuron; ac.offset_v = nlayout.v;
-                            ac.tag_out = kTagActNeuron; ac.offset_out = nlayout.attn_out;
-                            ac.tag_qk_norm_w = kTagLayerWeights;
-                            if (l.q_norm_w) ac.offset_q_norm_w = wbuf0->offset_of(l.q_norm_w);
-                            if (l.k_norm_w) ac.offset_k_norm_w = wbuf0->offset_of(l.k_norm_w);
-                            ac.tag_kv_k_read = kTagKvKRead; ac.offset_kv_k_read = kv_buf->offset_of(l.k_cache);
-                            ac.tag_kv_v_read = kTagKvVRead; ac.offset_kv_v_read = kv_buf->offset_of(l.v_cache);
-                            ac.tag_kv_k_write = kTagKvKWrite; ac.offset_kv_k_write = kv_buf->offset_of(l.k_cache);
-                            ac.tag_kv_v_write = kTagKvVWrite; ac.offset_kv_v_write = kv_buf->offset_of(l.v_cache);
-                            ac.tag_rope_mask = kTagRopeMask;
-                            ac.offset_rope_cos = rlayout.cos_off;
-                            ac.offset_rope_sin = rlayout.sin_off;
-                            ac.offset_attn_mask = rlayout.mask_off;
-                            ac.emit_end_barrier = true;
-                            ac.barrier_msg_id = msg++;
-                            emit_gqa_attention_4core(cmd, ac);
-                            emit_qwen4_post_attn_to_router_4core(cmd, g, i, M, nlayout, q4, q4_base,
-                                                                 wbuf0, aux, /*emit_wo=*/true, msg);
-                            cmd.finalize();
-                        }
-
-                        if (static_shexp_en && mw.has_shared) {
-                            MoeFfnPrefillConfig sc;
-                            sc.M = M;
-                            sc.hidden_size = g.hidden_size;
-                            sc.ffn_exp_size = l.moe.ffn_exp_size;
-                            sc.group_size = mw.group_size;
-                            sc.tag_weights = kTagLayerWeights;
-                            sc.has_shared_expert = true;
-                            sc.has_shared_gate = mw.has_shared_gate;
-                            sc.ffn_shexp_size = l.moe.ffn_shexp_size;
-                            sc.shexp_gate_bits = mw.sh_gate_bits;
-                            sc.shexp_gate_sym_zp = mw.sh_gate_sym_zp;
-                            sc.shexp_up_bits = mw.sh_up_bits;
-                            sc.shexp_up_sym_zp = mw.sh_up_sym_zp;
-                            sc.shexp_down_bits = mw.sh_down_bits;
-                            sc.shexp_down_sym_zp = mw.sh_down_sym_zp;
-                            sc.offset_shexp_gate_w = mw.sh_gate_w; sc.offset_shexp_gate_q = mw.sh_gate_q;
-                            sc.offset_shexp_up_w   = mw.sh_up_w;   sc.offset_shexp_up_q   = mw.sh_up_q;
-                            sc.offset_shexp_down_w = mw.sh_down_w; sc.offset_shexp_down_q = mw.sh_down_q;
-                            sc.offset_shexp_gate_inp = mw.sh_gate_inp;
-                            sc.tag_act = kTagActNeuron;
-                            sc.offset_norm_x = nlayout.norm;
-                            sc.offset_shexp_swiglu = moe_base + mscratch.shexp_swiglu;
-                            sc.offset_shexp_out = moe_base + mscratch.shexp_out;
-                            sc.offset_shexp_gate_f = moe_base + mscratch.shexp_gate_f;
-                            sc.emit_start_barrier = false;
-                            sc.emit_end_barrier = true;
-                            emit_moe_shared_expert_prefill_4core(sh_bufs[i], sc);
-                            sh_bufs[i].finalize();
-                        }
+            g_thread_pool().run_ncore(n_thr, [&](uint32_t t) {
+                for (size_t i = t; i < n_layers; i += n_thr) {
+                    const auto& l = g.layers[i];
+                    const auto& mw = moe_w[i];
+                    auto& cmd = attn_bufs[i];
+                    uint16_t msg = 0x18;
+                    const bool fuse_prev = (i > 0u && !l.ple.active);
+                    if (fuse_prev) {
+                        HcCombineConfig cc;
+                        cc.M = M;
+                        cc.hidden_size = g.hidden_size;
+                        cc.hc_mult = g.hc_mult;
+                        cc.tag_act = kTagActNeuron;
+                        cc.offset_res_hc = q4_base + q4.hc_res;
+                        cc.offset_block_out = nlayout.hidden;
+                        cc.offset_inject = q4_base + q4.hc_inj;
+                        cc.offset_res_out = q4_base + q4.hc_res;
+                        cc.fuse_next_rmsnorm = true;
+                        cc.next_rms_eps = l.hc_attn.rms_eps;
+                        cc.tag_next_norm_w = kTagLayerWeights;
+                        cc.offset_next_norm_w = wbuf0->offset_of(l.hc_attn.w_norm);
+                        cc.offset_next_xn = q4_base + q4.hc_xn;
+                        cc.emit_end_barrier = true;
+                        cc.barrier_msg_id = msg++;
+                        emit_hc_combine_4core(cmd, cc);
                     }
-                });
-            }
-            for (auto& th : workers) th.join();
+                    HcMixConfig mc;
+                    mc.M = M;
+                    mc.has_inject = true;
+                    mc.skip_grouped_rmsnorm = fuse_prev;
+                    mc.tag_act = kTagActNeuron;
+                    mc.offset_res_hc = q4_base + q4.hc_res;
+                    mc.offset_xn = q4_base + q4.hc_xn;
+                    mc.offset_lo = q4_base + q4.hc_lo;
+                    mc.offset_gate = q4_base + q4.hc_gate;
+                    mc.offset_mixed = nlayout.norm;
+                    mc.offset_inject = q4_base + q4.hc_inj;
+                    mc.emit_end_barrier = true;
+                    mc.base_msg_id = msg;
+                    bind_hc_mix_weights(l.hc_attn, wbuf0, mc);
+                    emit_hc_mix_4core(cmd, mc);
+                    msg = static_cast<uint16_t>(0x18u + ((msg - 0x18u + 6u) & 0x3Fu));
+
+                    if (l.is_gdn) {
+                        emit_qwen4_gdn_attn_4core(cmd, l, M, g.hidden_size, nlayout, wbuf0, rec_buf,
+                                                  aux.layers[i], gdn_conv4_layer_offs[i],
+                                                  gdn_n_seqs, gdn_conv4_slot_bytes, gdn_rec_slot_bytes, msg);
+                        emit_qwen4_post_attn_to_router_4core(cmd, g, i, M, nlayout, q4, q4_base,
+                                                             wbuf0, aux, /*emit_wo=*/false, msg);
+                        cmd.finalize();
+                        cmd.patch_addresses(PatchRole::Weight, 13u, aux.layers[i].gdn_conv_w_off, kSlotGdnConvW);
+                    } else {
+                        if (l.qsa.active) {
+                            if (l.qsa.index_k_proj->type == GGML_TYPE_BF16) {
+                                Bf16MatMulConfig mk;
+                                mk.M = M; mk.K = g.hidden_size; mk.N = l.qsa.idx_head_dim;
+                                mk.tag_input = kTagActNeuron; mk.offset_input = nlayout.norm;
+                                mk.tag_output = kTagActNeuron; mk.offset_output = q4_base + q4.qsa_kraw;
+                                mk.tag_weight = kTagLayerWeights; mk.offset_weight = wbuf0->offset_of(l.qsa.index_k_proj);
+                                mk.emit_barriers = false;
+                                emit_bf16_matmul_4core(cmd, mk);
+                            } else {
+                                Cv84x6BufferContext* tb = nullptr;
+                                RepackedTensorInfo mk_m;
+                                if (!resolve_weight_meta(l.qsa.index_k_proj, tb, mk_m)) {
+                                    throw std::runtime_error("cv84x6-qwen4: missing indexer k_proj meta");
+                                }
+                                Dq2MatMulConfig mk;
+                                mk.M = M; mk.K = g.hidden_size; mk.N = l.qsa.idx_head_dim;
+                                mk.group_size = mk_m.group_size; mk.weight_bits = mk_m.weight_bits;
+                                mk.sym_zp_bf16 = mk_m.sym_zp_bf16;
+                                mk.tag_input = kTagActNeuron; mk.offset_input = nlayout.norm;
+                                mk.tag_output = kTagActNeuron; mk.offset_output = q4_base + q4.qsa_kraw;
+                                mk.tag_weight = kTagLayerWeights; mk.tag_scale_zp = kTagLayerWeights;
+                                mk.offset_weight = mk_m.w_offset; mk.offset_scale_zp = mk_m.q_offset;
+                                mk.emit_barriers = false;
+                                emit_dq2_matmul_4core(cmd, mk);
+                            }
+                        }
+                        emit_qwen4_fa_qkv_proj_4core(cmd, l, M, g.hidden_size, nlayout, msg);
+                        GqaAttentionConfig ac;
+                        ac.M = M;
+                        ac.kv_bucket = kv_bucket_full;
+                        ac.max_seq = max_seq;
+                        ac.n_heads = l.n_heads;
+                        ac.n_kv_heads = l.n_kv_heads;
+                        ac.head_dim = l.head_dim;
+                        ac.rotary_dim = rotary_dim;
+                        ac.rope_interleaved = (l.rope.mode == GGML_ROPE_TYPE_NORMAL);
+                        ac.attn_scale = l.attn_scale;
+                        ac.has_qk_norm = (l.q_norm_w != nullptr);
+                        ac.attn_output_gate = l.attn_output_gate;
+                        ac.rms_eps = l.qk_norm_eps;
+                        // Tag-shifted write: kTagKvKWrite/kTagKvVWrite shifted by kv_pos_start * head_dim * 2!
+                        ac.kv_write_runs = {KvWriteRun{0u, M, 0u}};
+                        ac.tag_q = kTagActNeuron; ac.offset_q = nlayout.q;
+                        ac.tag_k = kTagActNeuron; ac.offset_k = nlayout.k;
+                        ac.tag_v = kTagActNeuron; ac.offset_v = nlayout.v;
+                        ac.tag_out = kTagActNeuron; ac.offset_out = nlayout.attn_out;
+                        ac.tag_qk_norm_w = kTagLayerWeights;
+                        if (l.q_norm_w) ac.offset_q_norm_w = wbuf0->offset_of(l.q_norm_w);
+                        if (l.k_norm_w) ac.offset_k_norm_w = wbuf0->offset_of(l.k_norm_w);
+                        ac.tag_kv_k_read = kTagKvKRead; ac.offset_kv_k_read = kv_buf->offset_of(l.k_cache);
+                        ac.tag_kv_v_read = kTagKvVRead; ac.offset_kv_v_read = kv_buf->offset_of(l.v_cache);
+                        ac.tag_kv_k_write = kTagKvKWrite; ac.offset_kv_k_write = kv_buf->offset_of(l.k_cache);
+                        ac.tag_kv_v_write = kTagKvVWrite; ac.offset_kv_v_write = kv_buf->offset_of(l.v_cache);
+                        ac.tag_rope_mask = kTagRopeMask;
+                        ac.offset_rope_cos = rlayout.cos_off;
+                        ac.offset_rope_sin = rlayout.sin_off;
+                        ac.offset_attn_mask = rlayout.mask_off;
+                        ac.emit_end_barrier = true;
+                        ac.barrier_msg_id = msg++;
+                        emit_gqa_attention_4core(cmd, ac);
+                        emit_qwen4_post_attn_to_router_4core(cmd, g, i, M, nlayout, q4, q4_base,
+                                                             wbuf0, aux, /*emit_wo=*/true, msg);
+                        cmd.finalize();
+                    }
+
+                    if (static_shexp_en && mw.has_shared) {
+                        MoeFfnPrefillConfig sc;
+                        sc.M = M;
+                        sc.hidden_size = g.hidden_size;
+                        sc.ffn_exp_size = l.moe.ffn_exp_size;
+                        sc.group_size = mw.group_size;
+                        sc.tag_weights = kTagLayerWeights;
+                        sc.has_shared_expert = true;
+                        sc.has_shared_gate = mw.has_shared_gate;
+                        sc.ffn_shexp_size = l.moe.ffn_shexp_size;
+                        sc.shexp_gate_bits = mw.sh_gate_bits;
+                        sc.shexp_gate_sym_zp = mw.sh_gate_sym_zp;
+                        sc.shexp_up_bits = mw.sh_up_bits;
+                        sc.shexp_up_sym_zp = mw.sh_up_sym_zp;
+                        sc.shexp_down_bits = mw.sh_down_bits;
+                        sc.shexp_down_sym_zp = mw.sh_down_sym_zp;
+                        sc.offset_shexp_gate_w = mw.sh_gate_w; sc.offset_shexp_gate_q = mw.sh_gate_q;
+                        sc.offset_shexp_up_w   = mw.sh_up_w;   sc.offset_shexp_up_q   = mw.sh_up_q;
+                        sc.offset_shexp_down_w = mw.sh_down_w; sc.offset_shexp_down_q = mw.sh_down_q;
+                        sc.offset_shexp_gate_inp = mw.sh_gate_inp;
+                        sc.tag_act = kTagActNeuron;
+                        sc.offset_norm_x = nlayout.norm;
+                        sc.offset_shexp_swiglu = moe_base + mscratch.shexp_swiglu;
+                        sc.offset_shexp_out = moe_base + mscratch.shexp_out;
+                        sc.offset_shexp_gate_f = moe_base + mscratch.shexp_gate_f;
+                        sc.emit_start_barrier = false;
+                        sc.emit_end_barrier = true;
+                        emit_moe_shared_expert_prefill_4core(sh_bufs[i], sc);
+                        sh_bufs[i].finalize();
+                    }
+                }
+            });
             for (size_t i = 0; i < n_layers; ++i) {
                 built.attn_router_cmds[i] = rt->upload_cmd_buffer(attn_bufs[i], 1);
                 if (static_shexp_en && moe_w[i].has_shared) {

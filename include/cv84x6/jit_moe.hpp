@@ -71,6 +71,11 @@ MoeRouteResult moe_route_tokens(const float* scores_f32,
                                 const float* exp_probs_bias = nullptr,
                                 uint32_t max_bucket_tm = 64u);
 
+// EU-padded device selections. Each slot occupies eight 32-bit words.
+// Only the first word of an index slot is defined.
+MoeRouteResult moe_bucket_topk(const void* ids, const void* weights, uint32_t M,
+                               uint32_t n_experts, uint32_t top_k, uint32_t max_bucket_tm);
+
 // 4-Core Router Linear + Optional Softmax / Sigmoid Gating:
 //   Input:  X [M, hidden] BF16 at (tag_input, offset_input)
 //   Weight: W_router [n_experts, hidden] BF16 (when !weight_is_quantized) or dq2 quantized
@@ -144,9 +149,9 @@ bool plan_moe_sliced_weight_layout(uint32_t N, uint32_t K, uint32_t E,
                                    uint16_t sym_zp_bf16,
                                    MoeSlicedWeightLayout& out);
 
-// On-Chip 1/2/4-Core Router MatMul + Gating + Iterative Exact Top-K + Weight Renorm (M = 1):
-//   Eliminates Host D2S/Top-K/S2D round-trip completely!
-//   Outputs EU-padded top_idx_eu [top_k * 8] U32 and top_w_eu [top_k * 8] F32 directly to DDR scratch.
+// On-Chip 1/2/4-Core Router MatMul + Gating + Iterative Exact Top-K + Weight Renorm (M = 1..8):
+//   Single-token decode consumes selections on chip. CB reads them to bucket experts.
+//   Outputs EU-padded top_idx_eu [M, top_k * 8] U32 and top_w_eu [M, top_k * 8] F32 directly to DDR scratch.
 struct MoeRouterTopKConfig {
     uint32_t hidden_size = 2048; // Multiple of 16
     uint32_t n_experts = 256;    // >= 4
@@ -181,6 +186,7 @@ struct MoeRouterTopKConfig {
 
     bool emit_end_barrier = true;
     uint16_t base_msg_id = 0x18;
+    uint32_t M = 1; // Each row owns E scores and K EU-aligned index and weight slots.
 };
 
 uint32_t emit_moe_router_topk_4core(MultiCoreCmdBuffer& cmd_buf,

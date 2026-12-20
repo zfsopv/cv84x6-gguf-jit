@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <future>
 #include <thread>
 #include <unistd.h>
 
@@ -2214,13 +2215,13 @@ Dq2PackedWeight repack_tensor_to_dq2_parallel(const GgufTensorInfo& info, int nu
     }
 
     const uint32_t chunk = div_up(N, static_cast<uint32_t>(num_threads));
-    std::vector<std::thread> threads;
+    std::vector<std::future<void>> threads;
     threads.reserve(static_cast<size_t>(num_threads));
     for (int t = 0; t < num_threads; ++t) {
         uint32_t r0 = static_cast<uint32_t>(t) * chunk;
         uint32_t r1 = std::min(N, r0 + chunk);
         if (r0 >= r1) continue;
-        threads.emplace_back([&, r0, r1]() {
+        threads.emplace_back(std::async(std::launch::async, [&, r0, r1]() {
             GgufTensorInfo slice = info;
             slice.shape = {r1 - r0, K};
             slice.data = info.data + static_cast<size_t>(r0) * raw_row_bytes;
@@ -2239,9 +2240,9 @@ Dq2PackedWeight repack_tensor_to_dq2_parallel(const GgufTensorInfo& info, int nu
                 std::memcpy(out.scale_zp.data() + static_cast<size_t>(r0) * ng,
                             part.scale_zp.data(), part.scale_zp.size() * sizeof(uint32_t));
             }
-        });
+        }));
     }
-    for (auto& th : threads) th.join();
+    for (auto& job : threads) job.get();
     return out;
 }
 
