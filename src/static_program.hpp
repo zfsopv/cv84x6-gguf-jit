@@ -8,15 +8,19 @@
 
 namespace cv84x6::detail {
 
-// One immutable, single-group program. Offsets are independent of ION, so a
-// request can be rebound without patching the BDC/GDMA streams themselves.
+// One immutable program. Each core's groups are tightly concatenated in wire
+// order. Only the start of a stream is page-aligned, never a group boundary.
 struct StaticProgramLayout {
     MultiFullnetRequest request;
     size_t bytes = 0;
 
-    explicit StaticProgramLayout(const MultiCoreCmdBuffer& cmd) {
+    explicit StaticProgramLayout(const MultiCoreCmdBuffer& cmd)
+        : StaticProgramLayout(std::array<const MultiCoreCmdBuffer*, 1>{&cmd}) {}
+
+    template<class Groups>
+    explicit StaticProgramLayout(const Groups& groups) {
+        if (groups.empty() || !groups.front()) throw std::invalid_argument("empty command list");
         auto place = [&](size_t len) {
-            if (len > UINT32_MAX) throw std::length_error("command exceeds firmware byte count");
             const size_t offset = bytes;
             // Match the alignment of independent ION allocations, including for
             // cores which have no work other than the final synchronization.
@@ -28,22 +32,51 @@ struct StaticProgramLayout {
             bytes += len ? ((len + page - 1) / page) * page : page;
             return offset;
         };
-        request.num_cores = cmd.num_cores();
-        for (uint32_t c = 0; c < cmd.num_cores(); ++c) {
-            const auto& core = cmd.core(c);
-            request.bdc_cmd_addrs[c] = place(core.bdc_size());
-            request.gdma_cmd_addrs[c] = place(core.gdma_size());
-            request.cmd_groups[c].push_back({
-                static_cast<int32_t>(core.bdc_cmd_count()), static_cast<int32_t>(core.gdma_cmd_count()),
-                static_cast<uint32_t>(core.bdc_size()), static_cast<uint32_t>(core.gdma_size())});
+        request.num_cores = groups.front()->num_cores();
+        for (uint32_t c = 0; c < request.num_cores; ++c) {
+            size_t bdc = 0, gdma = 0;
+            request.cmd_groups[c].reserve(groups.size());
+            for (const auto* cmd : groups) {
+                if (!cmd || cmd->num_cores() != request.num_cores)
+                    throw std::invalid_argument("inconsistent command group widths");
+                const auto& core = cmd->core(c);
+                if (core.bdc_size() > UINT32_MAX || core.gdma_size() > UINT32_MAX ||
+                    core.bdc_cmd_count() > INT32_MAX || core.gdma_cmd_count() > INT32_MAX ||
+                    core.bdc_size() > SIZE_MAX - bdc || core.gdma_size() > SIZE_MAX - gdma)
+                    throw std::length_error("command exceeds firmware limits");
+                request.cmd_groups[c].push_back({
+                    static_cast<int32_t>(core.bdc_cmd_count()), static_cast<int32_t>(core.gdma_cmd_count()),
+                    static_cast<uint32_t>(core.bdc_size()), static_cast<uint32_t>(core.gdma_size())});
+                bdc += core.bdc_size();
+                gdma += core.gdma_size();
+            }
+            request.bdc_cmd_addrs[c] = place(bdc);
+            request.gdma_cmd_addrs[c] = place(gdma);
         }
     }
 
     void copy_to(const MultiCoreCmdBuffer& cmd, uint8_t* dst) const {
+        copy_to(std::array<const MultiCoreCmdBuffer*, 1>{&cmd}, dst);
+    }
+
+    template<class Groups>
+    void copy_to(const Groups& groups, uint8_t* dst) const {
+        if (!dst || groups.size() != request.cmd_groups[0].size())
+            throw std::invalid_argument("invalid command copy");
         for (uint32_t c = 0; c < request.num_cores; ++c) {
-            const auto& core = cmd.core(c);
-            if (core.bdc_size()) std::memcpy(dst + request.bdc_cmd_addrs[c], core.bdc_data(), core.bdc_size());
-            if (core.gdma_size()) std::memcpy(dst + request.gdma_cmd_addrs[c], core.gdma_data(), core.gdma_size());
+            size_t bdc = request.bdc_cmd_addrs[c], gdma = request.gdma_cmd_addrs[c];
+            for (size_t i = 0; i < groups.size(); ++i) {
+                const auto& desc = request.cmd_groups[c][i];
+                if (!groups[i] || groups[i]->num_cores() != request.num_cores)
+                    throw std::invalid_argument("invalid command copy width");
+                const auto& core = groups[i]->core(c);
+                if (core.bdc_size() != desc.bdc_cmd_bytes || core.gdma_size() != desc.gdma_cmd_bytes)
+                    throw std::invalid_argument("command group size changed");
+                if (core.bdc_size()) std::memcpy(dst + bdc, core.bdc_data(), core.bdc_size());
+                if (core.gdma_size()) std::memcpy(dst + gdma, core.gdma_data(), core.gdma_size());
+                bdc += core.bdc_size();
+                gdma += core.gdma_size();
+            }
         }
     }
 };
@@ -53,9 +86,21 @@ struct StaticProgram {
     IonBuffer storage;
     MultiFullnetRequest request;
 
-    static StaticProgram upload(BareRuntime& rt, const MultiCoreCmdBuffer& cmd, bool allow_map) {
-        if (rt.num_cores() != cmd.num_cores()) throw std::invalid_argument("program core count mismatch");
+    // Bind just the command streams. The caller owns the tensor addresses and
+    // IO offsets, which can change even when all instructions are reused.
+    void fill_request(MultiFullnetRequest& out) const {
+        if (!storage.size()) throw std::logic_error("uninitialized program");
+        out.num_cores = request.num_cores;
+        out.bdc_cmd_addrs = request.bdc_cmd_addrs;
+        out.gdma_cmd_addrs = request.gdma_cmd_addrs;
+        out.cmd_groups = request.cmd_groups;
+    }
+
+    template<class Commands>
+    static StaticProgram upload(BareRuntime& rt, const Commands& cmd, bool allow_map) {
         StaticProgramLayout layout(cmd);
+        if (rt.num_cores() != layout.request.num_cores)
+            throw std::invalid_argument("program core count mismatch");
         StaticProgram prog;
         prog.storage = rt.alloc_ion(layout.bytes);
         auto* dst = allow_map ? static_cast<uint8_t*>(prog.storage.map()) : nullptr;
@@ -69,7 +114,7 @@ struct StaticProgram {
             prog.storage.upload(tmp.data(), tmp.size());
         }
         prog.request = std::move(layout.request);
-        for (uint32_t c = 0; c < cmd.num_cores(); ++c) {
+        for (uint32_t c = 0; c < prog.request.num_cores; ++c) {
             prog.request.bdc_cmd_addrs[c] += prog.storage.device_addr();
             prog.request.gdma_cmd_addrs[c] += prog.storage.device_addr();
         }

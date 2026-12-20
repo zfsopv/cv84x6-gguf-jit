@@ -2020,7 +2020,7 @@ struct CachedCgraphMtpEntry {
 
 #ifdef CV84X6_ENABLE_BMLIB
 struct CachedLlmPlan {
-    UploadedCmdBuffer cmd;
+    detail::StaticProgram cmd;
     NeuronLayout neuron_layout;
     RopeMaskLayout rope_layout;
     uint32_t chunk_M = 1;
@@ -2030,7 +2030,7 @@ struct CachedLlmPlan {
 };
 
 struct CachedHeadPlan {
-    UploadedCmdBuffer cmd;
+    detail::StaticProgram cmd;
     uint32_t M = 1;
     uint32_t hidden_size = 0;
     uint32_t vocab_size = 0;
@@ -2038,7 +2038,7 @@ struct CachedHeadPlan {
 };
 
 struct CachedMtpPlan {
-    UploadedCmdBuffer cmd;
+    detail::StaticProgram cmd;
     MtpNeuronLayout neuron_layout;
     RopeMaskLayout rope_layout;
     uint32_t chunk_M = 1;
@@ -2064,7 +2064,7 @@ struct CachedVitPlan {
     IonBuffer act_ion;
     IonBuffer dyn_ion;
     IonBuffer out_ion;
-    UploadedCmdBuffer cmd;
+    detail::StaticProgram cmd;
     uint32_t n_groups = 0;
 };
 
@@ -2081,7 +2081,7 @@ struct CachedMoeDecodePlan {
     // launch_cmds[0] = Attn_0 + Router_0
     // launch_cmds[i] (1..L-1) = MoE_FFN_{i-1} + Attn_i + Router_i (1 single cmd_group!)
     // launch_cmds[L] = MoE_FFN_{L-1} + OutputNorm + LM_Head
-    std::vector<UploadedCmdBuffer> launch_cmds;
+    std::vector<detail::StaticProgram> launch_cmds;
     std::vector<std::array<uint8_t, 8>> gu_tags;
     std::vector<std::array<uint8_t, 8>> down_tags;
     // Prebuilt zero-alloc MULTI_FULLNET payload templates per step
@@ -2103,7 +2103,7 @@ struct CachedMoeOnChipPlan {
     RopeMaskLayout rope_layout;
     uint32_t kv_bucket = 64;
     uint32_t max_experts = 0;
-    UploadedCmdBuffer cmd; // 1 SINGLE chained command buffer for all L layers + OutputHead!
+    detail::StaticProgram cmd; // 1 SINGLE chained command buffer for all L layers + OutputHead!
     uint64_t payload_addrs_hash = 0;
     std::vector<uint8_t> payload_tpl;
     size_t payload_per_core_sz = 0;
@@ -2122,14 +2122,14 @@ struct CachedMoePrefillAttnPlan {
     bool fa_per_stream_kv_read = false;
     bool fa_per_token_kv_write = false;
     bool has_head = false;
-    std::vector<UploadedCmdBuffer> attn_router_cmds;
+    std::vector<detail::StaticProgram> attn_router_cmds;
     std::vector<MultiCoreCmdBuffer> cb_tails;
-    std::vector<UploadedCmdBuffer> shexp_cmds; // Static per-layer SharedExp (launched async before routing!)
-    UploadedCmdBuffer head_cmd;                // Optional M=B batched OutputNorm + lm_head (for CB B=2..8)
+    std::vector<detail::StaticProgram> shexp_cmds; // Static per-layer SharedExp (launched async before routing!)
+    detail::StaticProgram head_cmd;                // Optional M=B batched OutputNorm + lm_head (for CB B=2..8)
     std::vector<std::shared_ptr<const detail::StaticProgram>> q4_gdn_cmds;
-    UploadedCmdBuffer q4_hc_init_cmd;          // Optional Qwen4 HcInit
-    UploadedCmdBuffer q4_ple_cmd;              // Optional Qwen4 HcCombine(i-1)+PLE
-    UploadedCmdBuffer q4_last_combine_cmd;     // Optional Qwen4 final HcCombine_ffn
+    detail::StaticProgram q4_hc_init_cmd;          // Optional Qwen4 HcInit
+    detail::StaticProgram q4_ple_cmd;              // Optional Qwen4 HcCombine(i-1)+PLE
+    detail::StaticProgram q4_last_combine_cmd;     // Optional Qwen4 final HcCombine_ffn
 };
 #endif
 
@@ -3443,7 +3443,7 @@ bool try_materialize_pending_logits(Cv84x6BufferContext* bctx, uint64_t base_off
             hc.tag_logits = kTagLogitsOut;
             hc.offset_logits = 0;
             auto hcmd = jit_output_head_4core(hc, rt->num_cores(), rt->core_start());
-            ctx.head_plan.cmd = rt->upload_cmd_buffer(hcmd, 1);
+            ctx.head_plan.cmd = detail::StaticProgram::upload(*rt, hcmd, ctx.opt_mmap_ion);
             ctx.head_plan.M = cur_o;
             ctx.head_plan.hidden_size = entry.hidden_size;
             ctx.head_plan.vocab_size = entry.vocab_size;
@@ -3932,7 +3932,7 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
     }
 
     CachedLlmPlan plan;
-    plan.cmd = rt.upload_cmd_groups(cmd_ptrs);
+    plan.cmd = detail::StaticProgram::upload(rt, cmd_ptrs, ctx.opt_mmap_ion);
     plan.neuron_layout = nlayout;
     plan.rope_layout = rlayout;
     plan.chunk_M = M;
@@ -5578,7 +5578,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             built.rope_layout = rlayout;
             built.kv_bucket = kv_bucket;
             built.max_experts = max_experts;
-            built.cmd = rt->upload_cmd_buffer(cmd, 1);
+            built.cmd = detail::StaticProgram::upload(*rt, cmd, ctx.opt_mmap_ion);
 
             auto ins = ctx.moe_onchip_plans.emplace(plan_key, std::move(built));
             ctx.moe_onchip_lru.push_back(plan_key);
@@ -5776,7 +5776,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
         if (env_int("CV84X6_MOE_WATERFALL", 0) >= 2 && !ctx.probed_onchip && local_c0 >= 8u) {
             ctx.probed_onchip = true;
             auto bench_cmd = [&](const MultiCoreCmdBuffer& cbuf, const MultiFullnetRequest& base_req, int reps) -> double {
-                UploadedCmdBuffer up = rt->upload_cmd_buffer(cbuf, 1);
+                detail::StaticProgram up = detail::StaticProgram::upload(*rt, cbuf, ctx.opt_mmap_ion);
                 MultiFullnetRequest rq = base_req;
                 up.fill_request(rq);
                 rt->launch_sync(rq);
@@ -6018,7 +6018,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                 if (g.layers[0].is_gdn) {
                     cmd.patch_addresses(PatchRole::Weight, 13u, aux.layers[0].gdn_conv_w_off, kSlotGdnConvW);
                 }
-                built.launch_cmds[0] = rt->upload_cmd_buffer(cmd, 1);
+                built.launch_cmds[0] = detail::StaticProgram::upload(*rt, cmd, ctx.opt_mmap_ion);
             }
 
             // Launches 1 .. n_layers-1: MoE_FFN_{step-1} + Attn_{step} + ResNorm_{step} + Router_{step}
@@ -6115,7 +6115,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                     if (g.layers[step].is_gdn) {
                         merged.patch_addresses(PatchRole::Weight, 13u, aux.layers[step].gdn_conv_w_off, kSlotGdnConvW);
                     }
-                    built.launch_cmds[step] = rt->upload_cmd_buffer(merged, 1);
+                    built.launch_cmds[step] = detail::StaticProgram::upload(*rt, merged, ctx.opt_mmap_ion);
                 } else {
                     MultiCoreCmdBuffer moe_cmd(rt->topology());
                     emit_moe_ffn_decode_4core(moe_cmd, mc);
@@ -6165,7 +6165,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                         tail_cmd = jit_output_head_4core(hc, rt->num_cores(), rt->core_start());
                     }
                     std::vector<const MultiCoreCmdBuffer*> grp_ptrs = {&moe_cmd, &tail_cmd};
-                    built.launch_cmds[step] = rt->upload_cmd_groups(grp_ptrs);
+                    built.launch_cmds[step] = detail::StaticProgram::upload(*rt, grp_ptrs, ctx.opt_mmap_ion);
                 }
             }
 
@@ -6485,7 +6485,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
         if (env_int("CV84X6_MOE_WATERFALL", 0) >= 2 && !ctx.probed_host && local_c0 >= 8u) {
             ctx.probed_host = true;
             auto bench_cmd = [&](const MultiCoreCmdBuffer& cbuf, const MultiFullnetRequest& base_req, int reps) -> double {
-                UploadedCmdBuffer up = rt->upload_cmd_buffer(cbuf, 1);
+                detail::StaticProgram up = detail::StaticProgram::upload(*rt, cbuf, ctx.opt_mmap_ion);
                 MultiFullnetRequest rq = base_req;
                 up.fill_request(rq);
                 rt->launch_sync(rq); // warmup
@@ -6781,7 +6781,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                 if (pair_cb && i > 0) {
                     built.cb_tails.push_back(std::move(cmd));
                 } else {
-                    built.attn_router_cmds[i] = rt->upload_cmd_buffer(cmd, 1);
+                    built.attn_router_cmds[i] = detail::StaticProgram::upload(*rt, cmd, ctx.opt_mmap_ion);
                 }
 
                 if (static_shexp && moe_w[i].has_shared) {
@@ -6819,7 +6819,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                     MultiCoreCmdBuffer shc(rt->topology());
                     emit_moe_shared_expert_prefill_4core(shc, sc);
                     shc.finalize();
-                    built.shexp_cmds[i] = rt->upload_cmd_buffer(shc, 1);
+                    built.shexp_cmds[i] = detail::StaticProgram::upload(*rt, shc, ctx.opt_mmap_ion);
                 }
             }
 
@@ -6849,7 +6849,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             hc.tag_logits = kTagLogitsOut;
             hc.offset_logits = 0;
             MultiCoreCmdBuffer hcmd = jit_output_head_4core(hc, rt->num_cores(), rt->core_start());
-            built.head_cmd = rt->upload_cmd_buffer(hcmd, 1);
+            built.head_cmd = detail::StaticProgram::upload(*rt, hcmd, ctx.opt_mmap_ion);
 
             auto ins = ctx.moe_prefill_plans.emplace(plan_key, std::move(built));
             ctx.moe_prefill_lru.push_back(plan_key);
@@ -6972,7 +6972,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             const uint32_t E = l.moe.n_experts;
 
             // Overlap: launch static SharedExp_i on NPU IMMEDIATELY while CPU routes & builds routed buckets!
-            const bool launched_static_sh = static_shexp && mw.has_shared && (plan->shexp_cmds[i].bdc[0].size() > 0);
+            const bool launched_static_sh = static_shexp && mw.has_shared && (plan->shexp_cmds[i].storage.valid());
             if (launched_static_sh) {
                 MultiFullnetRequest sreq;
                 sreq.inputs.push_back({ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
@@ -7226,7 +7226,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             if (g.layers[i].is_gdn) {
                 cmd.patch_addresses(PatchRole::Weight, 13u, aux.layers[i].gdn_conv_w_off, kSlotGdnConvW);
             }
-            p.attn_router_cmds[i] = rt->upload_cmd_buffer(cmd, 1);
+            p.attn_router_cmds[i] = detail::StaticProgram::upload(*rt, cmd, ctx.opt_mmap_ion);
 
             if (static_shexp && moe_w[i].has_shared) {
                 const auto& l = g.layers[i];
@@ -7263,7 +7263,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                 MultiCoreCmdBuffer shc(rt->topology());
                 emit_moe_shared_expert_prefill_4core(shc, sc);
                 shc.finalize();
-                p.shexp_cmds[i] = rt->upload_cmd_buffer(shc, 1);
+                p.shexp_cmds[i] = detail::StaticProgram::upload(*rt, shc, ctx.opt_mmap_ion);
             }
         }
         return p;
@@ -7409,7 +7409,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             const uint32_t E = l.moe.n_experts;
 
             // 1. Launch static SharedExp_i on NPU IMMEDIATELY (overlaps with CPU routing + Wave 0 assembly!)
-            const bool launched_static_sh = static_shexp && mw.has_shared && (plan->shexp_cmds[i].bdc[0].size() > 0);
+            const bool launched_static_sh = static_shexp && mw.has_shared && (plan->shexp_cmds[i].storage.valid());
             if (launched_static_sh) {
                 MultiFullnetRequest sreq;
                 sreq.inputs.push_back({ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
@@ -7883,7 +7883,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                 hc.tag_logits = kTagLogitsOut;
                 hc.offset_logits = 0;
                 auto hcmd = jit_output_head_4core(hc, rt->num_cores(), rt->core_start());
-                ctx.head_plan.cmd = rt->upload_cmd_buffer(hcmd, 1);
+                ctx.head_plan.cmd = detail::StaticProgram::upload(*rt, hcmd, ctx.opt_mmap_ion);
                 ctx.head_plan.M = n_out;
                 ctx.head_plan.hidden_size = g.hidden_size;
                 ctx.head_plan.vocab_size = g.vocab_size;
@@ -9301,7 +9301,7 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
                 hc.tag_logits = kTagLogitsOut;
                 hc.offset_logits = 0;
                 auto hcmd = jit_output_head_4core(hc, rt->num_cores(), rt->core_start());
-                ctx.head_plan.cmd = rt->upload_cmd_buffer(hcmd, 1);
+                ctx.head_plan.cmd = detail::StaticProgram::upload(*rt, hcmd, ctx.opt_mmap_ion);
                 ctx.head_plan.M = cur_o;
                 ctx.head_plan.hidden_size = g.hidden_size;
                 ctx.head_plan.vocab_size = g.vocab_size;
@@ -10328,7 +10328,7 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
             built.dyn_ion.map();
             built.out_ion.map();
         }
-        built.cmd = rt->upload_cmd_groups(ptrs);
+        built.cmd = detail::StaticProgram::upload(*rt, ptrs, ctx.opt_mmap_ion);
         built.n_groups = static_cast<uint32_t>(ptrs.size());
         auto ins = ctx.vit_plans.emplace(vit_key, std::move(built));
         ctx.vit_lru.push_back(vit_key);
@@ -11120,7 +11120,7 @@ enum ggml_status execute_matched_mtp_graph(Cv84x6BackendContext& ctx,
 
         MultiCoreCmdBuffer cmd = jit_mtp_graph_4core(gcfg, rt->num_cores(), rt->core_start());
         CachedMtpPlan plan;
-        plan.cmd = rt->upload_cmd_buffer(cmd, 1);
+        plan.cmd = detail::StaticProgram::upload(*rt, cmd, ctx.opt_mmap_ion);
         plan.neuron_layout = mnl;
         plan.rope_layout = rlayout;
         plan.chunk_M = cur_M;
@@ -11446,7 +11446,7 @@ enum ggml_status execute_matched_mtp_graph(Cv84x6BackendContext& ctx,
                 }
             }
             hcmd.finalize();
-            ctx.mtp_head_plan.cmd = rt->upload_cmd_buffer(hcmd, 1);
+            ctx.mtp_head_plan.cmd = detail::StaticProgram::upload(*rt, hcmd, ctx.opt_mmap_ion);
             ctx.mtp_head_plan.M = cur_o;
             ctx.mtp_head_plan.hidden_size = m.hidden_size;
             ctx.mtp_head_plan.vocab_size = m.draft_vocab_size;

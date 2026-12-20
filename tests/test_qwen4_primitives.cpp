@@ -622,6 +622,64 @@ TEST_CASE(immutable_program_preserves_independent_command_streams) {
     }
 }
 
+TEST_CASE(immutable_program_groups_are_contiguous_and_independently_sized) {
+    using Groups = std::vector<const MultiCoreCmdBuffer*>;
+    auto rejected = [](const Groups& groups) {
+        try {
+            detail::StaticProgramLayout layout(groups);
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+        return false;
+    };
+    ASSERT_TRUE(rejected({}));
+    ASSERT_TRUE(rejected({nullptr}));
+    for (const auto& topo : all_topologies()) {
+        MultiCoreCmdBuffer a(topo), b(topo);
+        GqaAttentionConfig ac;
+        ac.M = 8;
+        ac.kv_bucket = 320;
+        ac.max_seq = 4096;
+        ac.n_heads = 16;
+        ac.n_kv_heads = 2;
+        ac.head_dim = 256;
+        ac.rotary_dim = 64;
+        ac.has_qk_norm = true;
+        ac.skip_kv_write = true;
+        verify_cmd_valid(a, emit_gqa_attention_4core(a, ac));
+        ac.kv_bucket = 2112;
+        verify_cmd_valid(b, emit_gqa_attention_4core(b, ac));
+        ASSERT_TRUE(rejected({&a, nullptr}));
+        MultiCoreCmdBuffer other(topo.num_cores == 4 ? 2 : 4);
+        ASSERT_TRUE(rejected({&a, &other}));
+        const Groups groups{&a, &b, &a};
+        const detail::StaticProgramLayout layout(groups);
+        std::vector<uint8_t> image(layout.bytes, 0xa5);
+        layout.copy_to(groups, image.data());
+        const auto& r = layout.request;
+        size_t end = 0;
+        for (uint32_t c = 0; c < r.num_cores; ++c) {
+            ASSERT_EQ(r.cmd_groups[c].size(), groups.size());
+            for (bool bdc : {true, false}) {
+                size_t offset = bdc ? r.bdc_cmd_addrs[c] : r.gdma_cmd_addrs[c];
+                ASSERT_TRUE(offset >= end && offset % 4096 == 0);
+                for (size_t i = 0; i < groups.size(); ++i) {
+                    const auto& core = groups[i]->core(c);
+                    const auto& desc = r.cmd_groups[c][i];
+                    const auto& data = bdc ? core.bdc_bytes() : core.gdma_bytes();
+                    ASSERT_EQ(bdc ? desc.bdc_cmd_bytes : desc.gdma_cmd_bytes, data.size());
+                    ASSERT_EQ(bdc ? desc.bdc_cmd_num : desc.gdma_cmd_num,
+                              static_cast<int32_t>(bdc ? core.bdc_cmd_count() : core.gdma_cmd_count()));
+                    ASSERT_TRUE(offset + data.size() <= image.size());
+                    ASSERT_TRUE(std::equal(data.begin(), data.end(), image.begin() + offset));
+                    offset += data.size();
+                }
+                end = offset;
+            }
+        }
+    }
+}
+
 int main() {
     return test_fw::run_all("test_qwen4_primitives");
 }

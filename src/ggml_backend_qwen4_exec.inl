@@ -2373,7 +2373,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                 ic.barrier_msg_id = 0x18;
                 emit_hc_init_4core(cmd, ic);
                 cmd.finalize();
-                built.q4_hc_init_cmd = rt->upload_cmd_buffer(cmd, 1);
+                built.q4_hc_init_cmd = detail::StaticProgram::upload(*rt, cmd, ctx.opt_mmap_ion);
             }
             // 2. Last HcCombine_ffn cmd
             {
@@ -2392,7 +2392,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                 cc.barrier_msg_id = 0x18;
                 emit_hc_combine_4core(cmd, cc);
                 cmd.finalize();
-                built.q4_last_combine_cmd = rt->upload_cmd_buffer(cmd, 1);
+                built.q4_last_combine_cmd = detail::StaticProgram::upload(*rt, cmd, ctx.opt_mmap_ion);
             }
             // 3. Optional PLE cmd (with preceding HcCombine_ffn if ple_idx > 0)
             for (size_t i = 0; i < n_layers; ++i) {
@@ -2464,7 +2464,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                 pc.base_msg_id = pmsg;
                 emit_ple_layer_4core(cmd, pc);
                 cmd.finalize();
-                built.q4_ple_cmd = rt->upload_cmd_buffer(cmd, 1);
+                built.q4_ple_cmd = detail::StaticProgram::upload(*rt, cmd, ctx.opt_mmap_ion);
                 break;
             }
 
@@ -2596,10 +2596,10 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                         built.q4_gdn_cmds[i] = cache_program(ctx.sparse_gdn_plans, gdn_key(i), attn_bufs[i]);
                     }
                 } else {
-                    built.attn_router_cmds[i] = rt->upload_cmd_buffer(attn_bufs[i], 1);
+                    built.attn_router_cmds[i] = detail::StaticProgram::upload(*rt, attn_bufs[i], ctx.opt_mmap_ion);
                 }
                 if (static_shexp_en && moe_w[i].has_shared) {
-                    built.shexp_cmds[i] = rt->upload_cmd_buffer(sh_bufs[i], 1);
+                    built.shexp_cmds[i] = detail::StaticProgram::upload(*rt, sh_bufs[i], ctx.opt_mmap_ion);
                 }
             }
             auto ins = ctx.moe_prefill_plans.emplace(pkey, std::move(built));
@@ -2626,7 +2626,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
             hreq.inputs = make_base_inputs(false, false, false, false, false);
             rt->launch_async(hreq);
             ctx.stats.multi_fullnet_launches++;
-            if (g.layers[0].ple.active && pplan->q4_ple_cmd.bdc[0].size() > 0) {
+            if (g.layers[0].ple.active && pplan->q4_ple_cmd.storage.valid()) {
                 MultiFullnetRequest preq;
                 preq.num_cores = nc;
                 pplan->q4_ple_cmd.fill_request(preq);
@@ -2663,7 +2663,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
             }
 
             // 1. Launch static SharedExp_i IMMEDIATELY (overlaps NPU SharedExp with CPU routing + Wave 0 JIT!)
-            const bool launched_sh = static_shexp_en && mw.has_shared && (pplan->shexp_cmds[i].bdc[0].size() > 0);
+            const bool launched_sh = static_shexp_en && mw.has_shared && (pplan->shexp_cmds[i].storage.valid());
             if (launched_sh) {
                 MultiFullnetRequest sreq;
                 sreq.num_cores = nc;
@@ -2772,7 +2772,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                 rt->launch_async(final_moe_req);
                 ctx.stats.multi_fullnet_launches++;
                 if (i + 1u < n_layers) {
-                    if (g.layers[i + 1u].ple.active && pplan->q4_ple_cmd.bdc[0].size() > 0) {
+                    if (g.layers[i + 1u].ple.active && pplan->q4_ple_cmd.storage.valid()) {
                         MultiFullnetRequest preq;
                         preq.num_cores = nc;
                         pplan->q4_ple_cmd.fill_request(preq);
