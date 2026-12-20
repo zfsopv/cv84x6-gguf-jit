@@ -282,6 +282,15 @@ struct GqaAttentionConfig {
     // QSA sparse attention support: allow splitting KV-cache write from sparse-KV attention read
     bool skip_kv_write = false;
     bool kv_write_only = false;
+    // Nonzero reserves a separate fence between a single writer for each KV
+    // head and all of its query readers. Read-only attention needs no fence.
+    uint16_t kv_ready_msg_id = 0;
+
+    bool can_shard_queries(uint32_t cores) const {
+        return !kv_write_only && n_streams && M / n_streams > 1u &&
+               n_kv_heads && n_kv_heads < cores && cores % n_kv_heads == 0u &&
+               n_heads >= cores;
+    }
 
     // Activation buffers (BF16)
     uint8_t tag_q = 4;

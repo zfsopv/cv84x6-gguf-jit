@@ -2551,6 +2551,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                         ac.offset_rope_sin = rlayout.sin_off;
                         ac.offset_attn_mask = rlayout.mask_off;
                         ac.emit_end_barrier = true;
+                        if (ac.can_shard_queries(cmd.num_cores())) ac.kv_ready_msg_id = msg++;
                         ac.barrier_msg_id = msg++;
                         emit_gqa_attention_4core(cmd, ac);
                         emit_qwen4_post_attn_to_router_4core(cmd, g, i, M, nlayout, q4, q4_base,

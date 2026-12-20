@@ -103,6 +103,45 @@ TEST_CASE(test_read_only_gqa_splits_query_heads) {
     }
 }
 
+TEST_CASE(test_gqa_one_writer_per_sharded_head) {
+    for (uint32_t cores : {2u, 4u}) {
+        for (uint32_t kv : {1u, 2u}) {
+            GqaAttentionConfig a;
+            a.M = 18;
+            a.n_streams = 2;
+            a.kv_bucket = a.max_seq = 320;
+            a.n_heads = 6;
+            a.n_kv_heads = kv;
+            a.head_dim = 128;
+            a.has_qk_norm = false;
+            a.emit_end_barrier = false;
+            a.kv_ready_msg_id = 0x19;
+            a.kv_write_runs = {{0, 9, 4}, {9, 9, 21}};
+            const bool split = kv < cores;
+            ASSERT_EQ(a.can_shard_queries(cores), split);
+            MultiCoreCmdBuffer parallel(cores, 4 - cores);
+            MultiCoreCmdBuffer serial(1);
+            emit_gqa_attention_4core(parallel, a);
+            emit_gqa_attention_4core(serial, a);
+            uint32_t bdc = 0, gdma = 0;
+            for (uint32_t c = 0; c < cores; ++c) {
+                ASSERT_TRUE(parallel.core(c).gdma_cmd_count() > 2);
+                bdc += parallel.core(c).bdc_cmd_count();
+                gdma += parallel.core(c).gdma_cmd_count();
+            }
+            // The same Q and KV work, plus one send/wait pair per engine.
+            const uint32_t fence = split ? cores * 2u : 0;
+            ASSERT_EQ(gdma, serial.core(0).gdma_cmd_count() + fence);
+            ASSERT_EQ(bdc, serial.core(0).bdc_cmd_count() + fence);
+            a.kv_write_only = true;
+            ASSERT_TRUE(!a.can_shard_queries(cores));
+            a.kv_write_only = false;
+            a.M = a.n_streams;
+            ASSERT_TRUE(!a.can_shard_queries(cores));
+        }
+    }
+}
+
 TEST_CASE(test_rmsnorm_swiglu_resadd_4core) {
     for (uint32_t M : {1u, 17u, 64u}) {
         MultiCoreCmdBuffer cmd;

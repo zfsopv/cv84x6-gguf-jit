@@ -2207,12 +2207,10 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
     const uint32_t num_cores = cmd_buf.num_cores();
     const uint32_t half_R = R / 2u;
     const uint32_t gqa = cfg.n_heads / cfg.n_kv_heads;
-    // Read-only grouped prefill can split independent Q heads across idle
-    // cores. Each Q head keeps its complete KV range and reduction order.
+    // Split independent Q heads across idle cores. Each Q head keeps its
+    // complete KV range and reduction order. Exactly one writer per group.
     // Decode already computes all Q heads for a KV head in a single MM2.
-    const bool share_kv = cfg.skip_kv_write && !cfg.kv_write_only && n_tps > 1u &&
-                          cfg.n_kv_heads < num_cores && num_cores % cfg.n_kv_heads == 0u &&
-                          gqa >= num_cores / cfg.n_kv_heads;
+    const bool share_kv = (cfg.skip_kv_write || cfg.kv_ready_msg_id) && cfg.can_shard_queries(num_cores);
     const uint32_t q_shards = share_kv ? num_cores / cfg.n_kv_heads : 1u;
     uint32_t kv_start[kCoreNum] = {0, 0, 0, 0};
     uint32_t kv_len[kCoreNum] = {0, 0, 0, 0};
@@ -2820,7 +2818,7 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                 };
 
                 // Step A: Process K & V for all M tokens and write to KV cache
-                if (!cfg.skip_kv_write) {
+                if (!cfg.skip_kv_write && c % q_shards == 0u) {
                     if (!cfg.kv_write_runs.empty()) {
                         for (const auto& run : cfg.kv_write_runs) {
                             for (uint32_t local = 0; local < run.tok_len; local += B_q) {
@@ -2845,6 +2843,11 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                 }
                 if (cfg.kv_write_only) continue;
 
+                // share_kv implies kv_len == 1 for every core, including
+                // non-writers. Each stream of instructions reaches this once.
+                if (share_kv && !cfg.skip_kv_write) {
+                    st.emit_msg_sync(cmd_buf.map_msg_id(cfg.kv_ready_msg_id), cmd_buf.total_engines());
+                }
                 // Step B: For each stream & Q head in this GQA group, run Q-Norm + RoPE + FlashAttention (+ Gate)
                 for (uint32_t s = 0; s < cfg.n_streams; ++s) {
                     const uint8_t r_tag_k = cfg.per_stream_kv_read ? cfg.kv_read_tags[s] : cfg.tag_kv_k_read;

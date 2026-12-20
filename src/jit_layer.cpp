@@ -523,6 +523,7 @@ void emit_transformer_attn_and_resnorm_4core(MultiCoreCmdBuffer& cmd,
             attn.offset_attn_mask = cfg.rope_mask.mask_off;
 
             attn.emit_end_barrier = true;
+            if (attn.can_shard_queries(cmd.num_cores())) attn.kv_ready_msg_id = next_msg();
             attn.barrier_msg_id = next_msg();
             emit_gqa_attention_4core(cmd, attn);
         }
