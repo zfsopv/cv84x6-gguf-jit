@@ -1,5 +1,6 @@
 #include "bounded_cache.hpp"
 #include "parallel.hpp"
+#include "qsa_pool.hpp"
 #include "cv84x6/ggml_backend.hpp"
 #include "cv84x6/ggml_graph_plan.hpp"
 #include "cv84x6/gguf.hpp"

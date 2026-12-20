@@ -1,4 +1,5 @@
 #include "test_framework.hpp"
+#include "../src/qsa_pool.hpp"
 
 #include "cv84x6/gguf.hpp"
 #include "cv84x6/jit_ops.hpp"
@@ -8,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <numeric>
 #include <random>
 #include <vector>
 
@@ -505,6 +507,46 @@ TEST_CASE(qwen4_gdn_sigmoid_and_split_gqa_emit) {
             uint32_t p2 = emit_gqa_attention_4core(cmd_r, ac);
             verify_cmd_valid(cmd_r, p2);
         }
+    }
+}
+
+TEST_CASE(qsa_packed_pool_updates_preserve_aliases_padding_and_rewrites) {
+    // A different dummy id on every step used to force a full repack.
+    std::vector<int32_t> cells(2112, 7);
+    std::iota(cells.begin(), cells.begin() + 2048, 0);
+    auto next = cells;
+    std::fill(next.begin() + 2048, next.end(), 17);
+    auto span = detail::qsa_pool_update(cells, next, {}, 2112);
+    ASSERT_EQ(span.begin, 2048u);
+    ASSERT_EQ(span.end, 2112u);
+    span = detail::qsa_pool_update(next, next, {17}, 2112);
+    ASSERT_EQ(span.begin, 17u);
+    ASSERT_EQ(span.end, 2112u);
+    span = detail::qsa_pool_update(next, next, {}, 2112);
+    ASSERT_EQ(span.begin, span.end);
+
+    // Compare a sequence of incremental writes to rebuilding every row.
+    std::mt19937 rng(231);
+    std::vector<int32_t> prev;
+    std::vector<int> keys(200), packed(256, -1);
+    std::iota(keys.begin(), keys.end(), 1);
+    for (int it = 0; it < 500; ++it) {
+        auto cur = prev;
+        if (it % 5 == 0) cur.resize(1 + rng() % 200, 13);
+        cur[rng() % cur.size()] = static_cast<int>(rng() % 201) - 1;
+        std::vector<int64_t> changed;
+        for (int i = 0; i < it % 12; ++i) {
+            changed.push_back(rng() % keys.size());
+            ++keys[changed.back()];
+        }
+        if (it % 41 == 0) prev.clear(); // intervening prefill
+        const size_t padded = (cur.size() + 63u) / 64u * 64u;
+        const auto dirty = detail::qsa_pool_update(prev, cur, changed, padded);
+        ASSERT_TRUE(dirty.begin <= dirty.end && dirty.end <= padded);
+        auto ref = [&](size_t p) { return p < cur.size() && cur[p] >= 0 ? keys[cur[p]] : 0; };
+        for (size_t p = dirty.begin; p < dirty.end; ++p) packed[p] = ref(p);
+        for (size_t p = 0; p < padded; ++p) ASSERT_EQ(packed[p], ref(p));
+        prev = cur;
     }
 }
 

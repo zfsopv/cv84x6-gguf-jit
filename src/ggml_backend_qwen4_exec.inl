@@ -1961,82 +1961,48 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                                            host_new_pool_idxs.data(), host_new_pool_rep.data(),
                                            host_new_pool_pos.data(), n_new_pools, ctx.qsa_rope_table);
 
+                if (!use_qsa_sparse) ctx.qsa_idx_mirrors[ql.qsa.idx_cache].last_pool_cells.clear();
+
                 // Score the current pool and stage the selected rows for the cached post-attention program.
                 if (use_qsa_sparse) {
                     auto& st = ctx.qsa_idx_mirrors[ql.qsa.idx_cache];
                     const uint32_t n_pool_b = align_up(std::max<uint32_t>(n_pool, 64u), 64u);
-                    const size_t kp_bytes = static_cast<size_t>(n_pool_b) * idx_head_dim * sizeof(uint16_t);
                     const size_t row_bytes = static_cast<size_t>(idx_head_dim) * sizeof(uint16_t);
                     const size_t total_cells = static_cast<size_t>(max_seq) * n_kv_streams;
 
-                    bool need_full_kpool = (!st.kpool_packed_ion.valid() || st.kpool_packed_cap < n_pool_b ||
-                                            st.last_pool_cells.size() > n_pool);
-                    if (!need_full_kpool) {
-                        // Check if host_pool_cells extends st.last_pool_cells (99.99% of decode steps!)
-                        for (size_t p = 0; p < st.last_pool_cells.size(); ++p) {
-                            if (st.last_pool_cells[p] != host_pool_cells[p]) {
-                                need_full_kpool = true;
-                                break;
-                            }
-                        }
-                    }
                     if (!st.kpool_packed_ion.valid() || st.kpool_packed_cap < n_pool_b) {
                         const uint32_t alloc_cap = align_up(std::max<uint32_t>(n_pool_b, n_pool_b * 2u), 256u);
                         st.kpool_packed_ion = rt->alloc_ion(static_cast<size_t>(alloc_cap) * row_bytes);
+                        st.last_pool_cells.clear();
                         if (ctx.opt_mmap_ion) st.kpool_packed_ion.map();
-                        st.kpool_packed_ion.zero();
                         st.kpool_packed_cap = alloc_cap;
-                        need_full_kpool = true;
                     }
-                    if (need_full_kpool) {
-                        std::vector<uint16_t> kp_h(static_cast<size_t>(n_pool_b) * idx_head_dim, 0);
-                        for (uint32_t p = 0; p < n_pool; ++p) {
-                            int32_t c = host_pool_cells[p];
+                    // The padded suffix of pool_cells can change every token. Preserve the
+                    // stable prefix and write the exact changed span (including padding).
+                    const auto dirty = detail::qsa_pool_update(st.last_pool_cells, host_pool_cells,
+                                                               host_new_pool_rep, n_pool_b);
+                    if (dirty.begin < dirty.end) {
+                        const size_t offset = dirty.begin * row_bytes;
+                        const size_t bytes = (dirty.end - dirty.begin) * row_bytes;
+                        auto& packed = st.kpool_packed_ion;
+                        const bool mapped = ctx.opt_mmap_ion && packed.is_mapped();
+                        std::vector<uint16_t> tmp;
+                        if (!mapped) tmp.resize(bytes / sizeof(uint16_t));
+                        auto* dst = mapped ? static_cast<uint16_t*>(packed.map()) + dirty.begin * idx_head_dim
+                                           : tmp.data();
+                        st.last_pool_cells.clear(); // Any failure forces a complete refresh.
+                        for (size_t p = dirty.begin; p < dirty.end; ++p, dst += idx_head_dim) {
+                            const int32_t c = p < n_pool ? host_pool_cells[p] : -1;
                             if (c >= 0 && static_cast<size_t>(c) < total_cells) {
-                                std::memcpy(kp_h.data() + static_cast<size_t>(p) * idx_head_dim,
-                                            st.pooled_k_bf16.data() + static_cast<size_t>(c) * idx_head_dim,
+                                std::memcpy(dst, st.pooled_k_bf16.data() + static_cast<size_t>(c) * idx_head_dim,
                                             row_bytes);
-                            }
-                        }
-                        if (ctx.opt_mmap_ion && st.kpool_packed_ion.is_mapped()) {
-                            std::memcpy(st.kpool_packed_ion.map(), kp_h.data(), kp_bytes);
-                            st.kpool_packed_ion.flush(0, kp_bytes);
-                        } else {
-                            st.kpool_packed_ion.upload(kp_h.data(), kp_bytes, 0);
-                        }
-                        st.last_pool_cells.assign(host_pool_cells.begin(), host_pool_cells.begin() + n_pool);
-                    } else {
-                        // Incremental O(1) update: ONLY copy newly appended pools and newly re-pooled rep rows!
-                        auto update_pool_row = [&](uint32_t p) {
-                            int32_t c = host_pool_cells[p];
-                            if (c < 0 || static_cast<size_t>(c) >= total_cells) return;
-                            const size_t dst_off = static_cast<size_t>(p) * row_bytes;
-                            if (ctx.opt_mmap_ion && st.kpool_packed_ion.is_mapped()) {
-                                std::memcpy(static_cast<uint8_t*>(st.kpool_packed_ion.map()) + dst_off,
-                                            st.pooled_k_bf16.data() + static_cast<size_t>(c) * idx_head_dim,
-                                            row_bytes);
-                                st.kpool_packed_ion.flush(dst_off, row_bytes);
                             } else {
-                                st.kpool_packed_ion.upload(
-                                    st.pooled_k_bf16.data() + static_cast<size_t>(c) * idx_head_dim,
-                                    row_bytes, dst_off);
-                            }
-                        };
-                        const uint32_t old_n = static_cast<uint32_t>(st.last_pool_cells.size());
-                        for (uint32_t p = old_n; p < n_pool; ++p) update_pool_row(p);
-                        for (uint32_t np = 0; np < n_new_pools; ++np) {
-                            int64_t rep = host_new_pool_rep[np];
-                            if (rep < 0) continue;
-                            for (uint32_t p = 0; p < old_n; ++p) {
-                                if (host_pool_cells[p] == static_cast<int32_t>(rep)) {
-                                    update_pool_row(p);
-                                    break;
-                                }
+                                std::memset(dst, 0, row_bytes);
                             }
                         }
-                        if (n_pool > old_n) {
-                            st.last_pool_cells.assign(host_pool_cells.begin(), host_pool_cells.begin() + n_pool);
-                        }
+                        if (mapped) packed.flush(offset, bytes);
+                        else packed.upload(tmp.data(), bytes, offset);
+                        st.last_pool_cells = host_pool_cells;
                     }
 
                     // Upload padded pool_mask [n_pool_b] F32 (-1e9f on padding slots)
@@ -2692,6 +2658,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                 } else {
                     ctx.neuron_ion.download(k_raw_h.data(), kb, static_cast<size_t>(q4_base + q4.qsa_kraw));
                 }
+                ctx.qsa_idx_mirrors[l.qsa.idx_cache].last_pool_cells.clear();
                 update_qsa_idx_cache_layer(ctx, l, M, max_seq, n_kv_streams,
                                            k_raw_h.data(), host_idx_k_idxs.data(),
                                            host_new_pool_idxs.data(), host_new_pool_rep.data(),
@@ -3149,6 +3116,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                 } else {
                     ctx.neuron_ion.download(k_raw_h.data(), kb, static_cast<size_t>(q4_base + q4.qsa_kraw));
                 }
+                ctx.qsa_idx_mirrors[l.qsa.idx_cache].last_pool_cells.clear();
                 update_qsa_idx_cache_layer(ctx, l, M, max_seq, n_kv_streams,
                                            k_raw_h.data(), host_idx_k_idxs.data(),
                                            host_new_pool_idxs.data(), host_new_pool_rep.data(),
