@@ -1775,7 +1775,7 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
     const uint32_t out_n_stride = (cfg.out_n_stride > 0) ? cfg.out_n_stride : cfg.N;
 
     // Plan (tm, tn, sw_tm) so entire fused tile fits in 256 KiB/lane.
-    // SwiGLU FP32 scratch (6 x [sw_tm, tn] FP32) aliases dq_addr (dead once up sMM2 finishes)!
+    // SwiGLU FP32 scratch (5 x [sw_tm, tn] FP32) aliases dq_addr (dead once up sMM2 finishes)!
     std::vector<uint32_t> tm_cands;
     if (decode_path) {
         tm_cands.push_back(cfg.M);
@@ -1811,7 +1811,7 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
         uint32_t whi_addr[2] = {0, 0};
         uint32_t u8q_addr = 0;
         uint32_t q_addr[2] = {0, 0};
-        uint32_t dq_and_sw_addr = 0; // Aliases dq_addr and 6 FP32 SwiGLU buffers!
+        uint32_t dq_and_sw_addr = 0; // Aliases dq_addr and 5 FP32 SwiGLU buffers!
         uint32_t sw_f32_stride = 0;
         uint32_t gate_bf_addr = 0;
         uint32_t up_bf_addr = 0;
@@ -1850,8 +1850,9 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
                                ? align64(w_lanes * align_up(tm, kEuBytes / 4u) * 4u)
                                : align64(sw_lanes * align_up(tn, kEuBytes / 4u) * 4u);
         l.sw_f32_stride = f32_one;
-        // 6 FP32 buffers: gate_f, up_f, tmp0, tmp1, tmp2, tmp3 (sig)
-        uint32_t sw_bytes = 6u * f32_one;
+        // Widen up after sigmoid consumes tmp0. The other four
+        // buffers hold the gate, sigmoid result and two temporaries.
+        uint32_t sw_bytes = 5u * f32_one;
         l.dq_and_sw_addr = cur;
         cur += std::max(dq_bytes, sw_bytes);
 
@@ -1869,8 +1870,10 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
             uint32_t y_one = align64(x_lanes * bf16_eu_stride(tn) * 2u);
             l.gate_bf_addr = cur; cur += y_one;
             l.up_bf_addr = cur; cur += y_one;
-            l.y_out_addr[0] = cur; cur += y_one;
-            l.y_out_addr[1] = cur; cur += y_one;
+            // Store the previous result during the gate phase, then
+            // overwrite up in place after both inputs have been widened.
+            // The phase fence keeps every store ahead of the next up MM.
+            l.y_out_addr[0] = l.y_out_addr[1] = l.up_bf_addr;
         }
         l.total_bytes = cur;
         return l;
@@ -1880,9 +1883,10 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
     SwLmem lmem;
     for (uint32_t tm : tm_cands) {
         for (uint32_t tn : tn_cands) {
-            uint32_t sw_tm = (tm <= 64u) ? tm : 64u;
-            // Try larger sw_tm (up to 128) if it fits with zero extra LMEM overhead
-            for (uint32_t cand_sw : {std::min(tm, 128u), sw_tm, std::min(tm, 32u), std::min(tm, 16u)}) {
+            // Prefer fewer sigmoid slices without reducing the MM tile.
+            for (uint32_t cand_sw : {tm, std::min(tm, 256u), std::min(tm, 192u),
+                                     std::min(tm, 128u), std::min(tm, 64u),
+                                     std::min(tm, 32u), std::min(tm, 16u)}) {
                 if (cand_sw == 0) continue;
                 if (tm > kNpuNum && (cand_sw % kNpuNum) != 0) continue;
                 SwLmem cand = build_sw_lmem(tm, tn, cand_sw);
@@ -1909,7 +1913,7 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
 
     const uint32_t gate_f = lmem.dq_and_sw_addr;
     const uint32_t up_f = gate_f + lmem.sw_f32_stride;
-    const uint32_t tmp0 = up_f + lmem.sw_f32_stride;
+    const uint32_t tmp0 = up_f;
     const uint32_t tmp1 = tmp0 + lmem.sw_f32_stride;
     const uint32_t tmp2 = tmp1 + lmem.sw_f32_stride;
     const uint32_t sig_f = tmp2 + lmem.sw_f32_stride;
@@ -2028,8 +2032,8 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
                                             lmem.up_bf_addr, false));
                     // 64-lane in-LMEM FP32 SwiGLU directly on [tn, tm], followed by 1 single WcTs!
                     emit_mm_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tn, tm, gate_f, lmem.gate_bf_addr);
-                    emit_mm_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tn, tm, up_f, lmem.up_bf_addr);
                     emit_lmem_fp32_sigmoid(st, tn, tm, gate_f, sig_f, tmp0, tmp1, tmp2, sig_f);
+                    emit_mm_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tn, tm, up_f, lmem.up_bf_addr);
                     emit_mm_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, tn, tm, gate_f, gate_f, sig_f);
                     detail::multiply_to_bf16(st, tn, tm, lmem.gate_bf_addr, gate_f, up_f);
                     st.emit_cw_bc(make_wc_ts_2d(tm, tn, lmem.gate_bf_addr, lmem.y_out_addr[out_slot]));
@@ -2047,8 +2051,8 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
                         const uint32_t o_bf = lmem.y_out_addr[out_slot] + slice_off;
 
                         emit_mm_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, cur_r, tn, gate_f, g_bf);
-                        emit_mm_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, cur_r, tn, up_f, u_bf);
                         emit_lmem_fp32_sigmoid(st, cur_r, tn, gate_f, sig_f, tmp0, tmp1, tmp2, sig_f);
+                        emit_mm_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, cur_r, tn, up_f, u_bf);
                         emit_mm_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, cur_r, tn, gate_f, gate_f, sig_f);
                         detail::multiply_to_bf16(st, cur_r, tn, o_bf, gate_f, up_f);
                     }

@@ -654,6 +654,27 @@ TEST_CASE(test_sym_scale_2b_and_per_core_sliced_jit) {
     }
 }
 
+TEST_CASE(swiglu_prefill_scratch_and_tail_rows) {
+    for (uint32_t cores : {1u, 2u, 4u}) {
+        for (uint32_t rows : {17u, 127u, 319u, 512u, 601u}) {
+            Dq2FusedSwiGluConfig cfg;
+            cfg.M = rows;
+            cfg.K = 2560;
+            cfg.N = 1152;
+            cfg.gate_bits = 4;
+            cfg.up_bits = 6;
+            MultiCoreCmdBuffer cmd(cores);
+            const auto peak = emit_dq2_fused_swiglu_4core(cmd, cfg);
+            ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
+            cmd.finalize();
+            for (uint32_t c = 0; c < cores; ++c) {
+                ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 0);
+                ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 0);
+            }
+        }
+    }
+}
+
 int main() {
     return test_fw::run_all("test_jit_matmul");
 }
