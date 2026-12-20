@@ -365,6 +365,40 @@ TEST_CASE(test_unified_kv_chunk_keeps_stream_columns_and_masks) {
     ASSERT_EQ(make().view.rows, 0u);
 }
 
+TEST_CASE(test_plain_prefill_slices_survive_flat_chunk_boundaries) {
+    ASSERT_EQ(detail::prefill_streams(0, 0), 1u);
+    ASSERT_EQ(detail::prefill_streams(0, 9), 1u);
+    ASSERT_EQ(detail::prefill_streams(4, 1), 4u);
+    ASSERT_EQ(detail::prefill_streams(1, 8), 1u);
+    ASSERT_EQ(detail::prefill_time_cap(8, false, 16384), 256u);
+    ASSERT_EQ(detail::prefill_time_cap(8, false, 16385), 64u);
+    ASSERT_EQ(detail::prefill_time_cap(8, true, 128), 64u);
+    ASSERT_EQ(detail::prefill_time_cap(5, true, 4096), 102u);
+    for (uint32_t batch : {5u, 6u, 7u, 8u}) {
+        const auto streams = detail::prefill_streams(0, batch);
+        ASSERT_EQ(streams, batch);
+        constexpr uint32_t width = 64;
+        std::vector<int32_t> map;
+        std::vector<uint32_t> tokens;
+        std::vector<uint16_t> mask;
+        for (uint32_t i = 0; i < width * batch; ++i) {
+            map.push_back(i);
+            tokens.push_back(i);
+            for (uint32_t j = 0; j < width; ++j)
+                mask.push_back(j <= i % width ? 0 : 0xfc00u);
+        }
+        const auto make = [&] {
+            return detail::PrefillRows::make(streams, width * batch, width * batch,
+                tokens, map.data(), mask.data(), width);
+        };
+        const auto whole = make();
+        ASSERT_EQ(whole.view.rows, batch);
+        ASSERT_EQ(whole.view.longest, width);
+        tokens.resize(256);
+        ASSERT_EQ(make().view.rows, 0u);
+    }
+}
+
 TEST_CASE(test_compact_prefill_checks_each_stream_including_padding_and_late_bias) {
     constexpr uint32_t width = 128, n = 9;
     std::vector<uint32_t> tokens;

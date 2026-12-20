@@ -9753,7 +9753,7 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
 
     if (is_equal_multistream) {
         // Equal multi-stream prefill (e.g., llama-perplexity default 4x128 or batched-bench 4x128)
-        const uint32_t max_tps_chunk = std::max<uint32_t>(1u, 512u / graph_fa_streams);
+        const uint32_t max_tps_chunk = detail::prefill_time_cap(graph_fa_streams, n_gdn_layers > 0, max_seq);
         const uint32_t chunk_tps_cap = std::min(graph_fa_tps, max_tps_chunk);
         const bool per_stream_tags = (graph_fa_streams > 1u);
 
@@ -9927,22 +9927,24 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
         if (shifted) kv_buf->order_rows(packed.view, &packed.columns);
         return packed;
     };
-    // Unified-KV + Multi-Seq GDN prefill when M > 512: chunk along per-sequence time axis
-    // so every chunk keeps all gdn_n_seqs sequences aligned with their exact GDN state slots!
-    if (n_gdn_layers > 0 && gdn_n_seqs > 1u && g.M > 512u) {
-        const uint32_t gdn_tps = g.M / gdn_n_seqs;
-        const uint32_t chunk_tps_cap = std::max<uint32_t>(1u, 512u / gdn_n_seqs);
+    // Slice a multi-sequence prompt in time, even without recurrent
+    // layers. Cutting a [streams, time] pack at a flat 256-token boundary
+    // drops the KV slice mapping and can change the projection K reduction.
+    const auto chunk_streams = detail::prefill_streams(n_gdn_layers ? gdn_n_seqs : 0u, kv_rows_slices);
+    const auto chunk_tps_cap = detail::prefill_time_cap(chunk_streams, n_gdn_layers > 0, max_seq);
+    if (chunk_streams > 1u && g.M / chunk_streams > chunk_tps_cap) {
+        const uint32_t tps = g.M / chunk_streams;
         std::vector<int32_t> chunk_pos;
 
-        for (uint32_t t0 = 0; t0 < gdn_tps; t0 += chunk_tps_cap) {
+        for (uint32_t t0 = 0; t0 < tps; t0 += chunk_tps_cap) {
             auto tp_pplan = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            const uint32_t cur_tps = std::min(chunk_tps_cap, gdn_tps - t0);
-            const uint32_t cur_M = gdn_n_seqs * cur_tps;
+            const uint32_t cur_tps = std::min(chunk_tps_cap, tps - t0);
+            const uint32_t cur_M = chunk_streams * cur_tps;
             std::vector<uint32_t> tok_list;
             tok_list.reserve(cur_M);
-            for (uint32_t s = 0; s < gdn_n_seqs; ++s) {
+            for (uint32_t s = 0; s < chunk_streams; ++s) {
                 for (uint32_t ii = 0; ii < cur_tps; ++ii) {
-                    tok_list.push_back(s * gdn_tps + t0 + ii);
+                    tok_list.push_back(s * tps + t0 + ii);
                 }
             }
             const auto runs = detail::kv_write_runs(cur_M, [&](uint32_t i) {
@@ -9964,7 +9966,7 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
             pcfg.gdn_conv_slot_stride = gdn_conv4_slot_bytes;
             pcfg.gdn_rec_slot_stride = gdn_rec_slot_bytes;
             pcfg.gdn_is_replay = gdn_is_replay;
-            pcfg.gdn_replay_keep = gdn_replay_keep && (t0 + cur_tps >= gdn_tps);
+            pcfg.gdn_replay_keep = gdn_replay_keep && (t0 + cur_tps >= tps);
             pcfg.gdn_replay_n_pend = gdn_replay_n_pend;
             if (t0 == 0u) {
                 for (uint32_t s = 0; s < GqaAttentionConfig::kMaxTagStreams; ++s) {
@@ -10009,13 +10011,15 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
             req.inputs.push_back({kv_buf->base_addr, make_tagged_addr(kTagKvVWrite, 0), 0});
             req.inputs.push_back({wbuf0->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
             req.inputs.push_back({ctx.rope_mask_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0});
-            req.inputs.push_back({gdn_conv4_run_base, make_tagged_addr(kTagGdnConvState, 0), 0});
-            req.inputs.push_back({gdn_rec_run_base, make_tagged_addr(kTagGdnRecState, 0), 0});
-            req.inputs.push_back({gdn_conv_w_base, make_tagged_addr(16u, 0), 0});
-            if (gdn_is_replay) {
-                req.inputs.push_back({gdn_spk_run_base, make_tagged_addr(kTagGdnSpk, 0), 0});
-                req.inputs.push_back({gdn_spv_run_base, make_tagged_addr(kTagGdnSpv, 0), 0});
-                req.inputs.push_back({gdn_spgb_run_base, make_tagged_addr(kTagGdnSpgb, 0), 0});
+            if (n_gdn_layers) {
+                req.inputs.push_back({gdn_conv4_run_base, make_tagged_addr(kTagGdnConvState, 0), 0});
+                req.inputs.push_back({gdn_rec_run_base, make_tagged_addr(kTagGdnRecState, 0), 0});
+                req.inputs.push_back({gdn_conv_w_base, make_tagged_addr(16u, 0), 0});
+                if (gdn_is_replay) {
+                    req.inputs.push_back({gdn_spk_run_base, make_tagged_addr(kTagGdnSpk, 0), 0});
+                    req.inputs.push_back({gdn_spv_run_base, make_tagged_addr(kTagGdnSpv, 0), 0});
+                    req.inputs.push_back({gdn_spgb_run_base, make_tagged_addr(kTagGdnSpgb, 0), 0});
+                }
             }
             auto tp_pnpu = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             ctx.stats.multi_fullnet_launches += plan->launch_prefill(*rt, req, *wbuf0);
@@ -10034,7 +10038,7 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
     }
 
     // Check if k_idxs is one contiguous run (standard fast prefill) or multiple runs (mixed Prefill+Decode)
-    const uint32_t chunk_cap = choose_prefill_chunk(g);
+    const uint32_t chunk_cap = chunk_streams > 1u ? g.M : choose_prefill_chunk(g);
     for (uint32_t c0 = 0; c0 < g.M; c0 += chunk_cap) {
         auto tp_pplan = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const uint32_t cur_M = std::min(chunk_cap, g.M - c0);

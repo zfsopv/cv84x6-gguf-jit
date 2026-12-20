@@ -165,6 +165,24 @@ struct DecodeRows {
     }
 };
 
+// Recurrent slots fix the scheduling width even without a compact KV map.
+// For plain attention the validated equal-length KV slices supply it.
+inline uint32_t prefill_streams(uint32_t recurrent, uint32_t slices) {
+    if (recurrent) return recurrent;
+    return slices && slices <= GqaAttentionConfig::kMaxTagStreams ? slices : 1u;
+}
+
+// Plain FA uses a 256-row serial panel. Keeping that width per stream
+// preserves K tiling at e.g. 4x128 -> 5x128, and saves a second launch.
+// Limit explicit masks to 128 MiB for wider packs. For long contexts or
+// recurrent state keep the original aggregate scratch bound of 512 rows.
+inline uint32_t prefill_time_cap(uint32_t streams, bool recurrent, uint32_t columns) {
+    if (!recurrent && streams && streams <= GqaAttentionConfig::kMaxTagStreams &&
+        uint64_t(columns) * streams * 256u * sizeof(float) <= (128u << 20))
+        return 256;
+    return std::max(1u, 512u / std::max(streams, 1u));
+}
+
 // Preserve each logical slice's column order. Ignore only padding or
 // columns invisible to every query of the current chunk.
 struct PrefillRows {
