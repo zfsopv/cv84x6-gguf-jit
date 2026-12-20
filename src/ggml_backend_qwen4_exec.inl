@@ -1065,12 +1065,19 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
     }
     uint32_t max_visible_pools = 0;
     if (n_qsa_layers > 0) {
+        // Every query sees the same physical rows for a given pool. Count
+        // visibility per query but visit each pool's members only once.
+        std::vector<uint8_t> visited(g.M > 1u ? n_pool : 0u, 0u);
         for (uint32_t m = 0; m < g.M; ++m) {
             uint32_t vis = 0;
             const uint16_t* pmrow = host_pool_mask_f16.data() + static_cast<size_t>(m) * n_pool;
             for (uint32_t p = 0; p < n_pool; ++p) {
                 if (f16_to_f32(pmrow[p]) > -1e4f) {
                     ++vis;
+                    if (!visited.empty()) {
+                        if (visited[p]) continue;
+                        visited[p] = 1;
+                    }
                     for (uint32_t j = 0; j < qsa_kpool; ++j) {
                         int32_t c = host_pool_idxs[static_cast<size_t>(p) * qsa_kpool + j];
                         if (c >= 0 && static_cast<uint64_t>(c) < total_kv_cells) {
@@ -1151,6 +1158,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
     const uint64_t moe_base = nlayout.total_bytes;
     const uint64_t q4_base = moe_base + mscratch.total_bytes;
 
+    const bool fast_decode = M == 1u && g.hc_head.active && g.has_lm_head && g.n_outputs == 1u && all_fast_tag_shift;
     const uint32_t half_R = rotary_dim / 2u;
     const uint32_t qsa_sparse_kv_b = (n_qsa_layers > 0)
                                          ? align_up(qsa_top_k + qsa_kpool - 1u, 64u)
@@ -1158,9 +1166,11 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
     const uint32_t n_pool_aligned = (n_qsa_layers > 0)
                                         ? align_up(std::max<uint32_t>(n_pool, 64u), 64u)
                                         : 0u;
-    const uint32_t max_mask_cols = std::max<uint32_t>(
-        std::max<uint32_t>(kv_bucket_full, std::max(64u, half_R)),
-        std::max<uint32_t>(n_pool_aligned, qsa_sparse_kv_b));
+    // The pool mask has its own binding. Sparse decode only needs the
+    // gathered window; a growing archive must not move the route weights
+    // and force the entire decode plan to be rebuilt.
+    const uint32_t mask_span = fast_decode && use_qsa_sparse ? qsa_sparse_kv_b : kv_bucket_full;
+    const uint32_t max_mask_cols = std::max({64u, half_R, mask_span, qsa_sparse_kv_b});
     RopeMaskLayout rlayout = plan_rope_mask_layout(M, rotary_dim, max_mask_cols);
     const uint64_t routing_w_off = rlayout.total_bytes;
     const size_t rw_bytes = align_up_sz(static_cast<size_t>(max_top_k) * kEuBytes, 256u);
@@ -1336,7 +1346,6 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
 
     // The pool mask is identical for every layer in an ubatch. Bind it separately
     // from the per-layer attention mask, which is rewritten after each selection.
-    const bool fast_decode = M == 1u && g.hc_head.active && g.has_lm_head && g.n_outputs == 1u && all_fast_tag_shift;
     const uint32_t score_width = fast_decode ? n_pool_aligned : n_pool;
     const size_t score_bytes = static_cast<size_t>(M) * score_width * sizeof(float);
     if (use_qsa_sparse) {
@@ -2914,9 +2923,10 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
         } else {
             // Step B1: bind linear KV writes by address; scattered writes retain
             // their explicit runs and bypass the cache.
-            auto stage_key = [&](uint64_t phase, uint32_t bucket) {
+            enum class Stage : uint64_t { Projection, Attention, Output };
+            auto stage_key = [&](Stage phase, uint32_t bucket) {
                 return Cv84x6BackendContext::SparseKey{
-                    g.structural_hash, i, M, gdn_n_seqs, q4_base, phase, bucket, max_seq,
+                    g.structural_hash, i, M, gdn_n_seqs, q4_base, static_cast<uint64_t>(phase), bucket, max_seq,
                     kv_buf->offset_of(l.k_cache), kv_buf->offset_of(l.v_cache), rlayout.mask_off};
             };
             {
@@ -3044,7 +3054,8 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
 
                     emit_qwen4_fa_qkv_proj_4core(cmd, l, M, g.hidden_size, nlayout, msg);
                     ac.M = M;
-                    ac.kv_bucket = kv_bucket_full;
+                    // KV-write-only programs never read the growing archive.
+                    ac.kv_bucket = use_qsa_sparse ? 64u : kv_bucket_full;
                     ac.max_seq = max_seq;
                     ac.n_heads = l.n_heads;
                     ac.n_kv_heads = l.n_kv_heads;
@@ -3082,7 +3093,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                     }
                 };
                 if (linear_write) {
-                    run_sparse_plan(ctx.sparse_stage_plans, stage_key(0, kv_bucket_full), fa_inputs, emit_projection);
+                    run_sparse_plan(ctx.sparse_stage_plans, stage_key(Stage::Projection, 0), fa_inputs, emit_projection);
                 } else {
                     MultiCoreCmdBuffer cmd(rt->topology());
                     emit_projection(cmd);
@@ -3170,7 +3181,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                         ctx.rope_mask_ion.upload(dmask.data(), full_mbytes, static_cast<size_t>(rlayout.mask_off));
                     }
 
-                    run_sparse_plan(ctx.sparse_stage_plans, stage_key(1, kv_bucket_full),
+                    run_sparse_plan(ctx.sparse_stage_plans, stage_key(Stage::Attention, kv_bucket_full),
                                     make_base_inputs(true, false, false, true, false), [&](MultiCoreCmdBuffer& cmd) {
                         uint16_t smsg = 0x18;
                         GqaAttentionConfig ac;
@@ -3319,7 +3330,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                     }
 
                     // Finish FA layer: wo + HcCombine_attn + HcMix_ffn + Router
-                    run_sparse_plan(ctx.sparse_stage_plans, stage_key(2, 0),
+                    run_sparse_plan(ctx.sparse_stage_plans, stage_key(Stage::Output, 0),
                                     make_base_inputs(false, false, false, true, false), [&](MultiCoreCmdBuffer& cmd) {
                         uint16_t msg = 0x18;
                         emit_qwen4_post_attn_to_router_4core(cmd, g, i, M, nlayout, q4, q4_base,
