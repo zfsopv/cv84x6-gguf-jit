@@ -3879,6 +3879,10 @@ struct LlmPlanExecConfig {
 // slots in this particular graph. A late arrival can have a graph of its own.
 static bool consistent_short_gdn(const MatchedLlmGraph& g) {
     if (std::getenv("CV84X6_GDN_SERIAL_SHORT")) return env_flag("CV84X6_GDN_SERIAL_SHORT");
+    // A pooled embedding has no interleaved decode. Increasing slot
+    // capacity must not change a 9..32 token request from WY to recurrent
+    // evaluation, which rounds its state after each token.
+    if (g.embedding_output) return false;
     for (const auto& l : g.layers) {
         if (l.is_gdn)
             return !l.gdn_is_replay && l.gdn_ssm_states_all && l.gdn_ssm_states_all->ne[1] > 1;

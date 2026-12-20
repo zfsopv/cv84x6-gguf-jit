@@ -2597,6 +2597,7 @@ TEST_CASE(match_pooling_embedding_rerank_bf16_and_f16_vit) {
         MatchedLlmGraph m;
         ASSERT_TRUE(match_transformer_llm_graph(gf, m));
         ASSERT_TRUE(m.has_output_norm);
+        ASSERT_TRUE(m.embedding_output);
         ASSERT_TRUE(!m.has_lm_head);
         ASSERT_EQ(m.output_norm_tensor, out_norm);
         ASSERT_EQ(m.layers.size(), static_cast<size_t>(1));
@@ -2616,6 +2617,7 @@ TEST_CASE(match_pooling_embedding_rerank_bf16_and_f16_vit) {
         MatchedLlmGraph m;
         ASSERT_TRUE(match_transformer_llm_graph(gf, m));
         ASSERT_TRUE(m.has_output_norm);
+        ASSERT_TRUE(m.embedding_output);
         ASSERT_TRUE(!m.has_lm_head);
         ASSERT_EQ(m.output_norm_tensor, out_norm);
         ASSERT_EQ(m.layers.size(), static_cast<size_t>(1));

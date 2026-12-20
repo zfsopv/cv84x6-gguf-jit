@@ -2538,6 +2538,7 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
     }
     if (embedding && (out.has_moe || out.has_hc || !out.has_output_norm ||
                       out.has_lm_head || out.h_nextn_dev)) return false;
+    out.embedding_output = embedding;
 
     // Compute structural hash (topology + weight pointers + dimensions) for O(1) Plan Cache lookup.
     // Deliberately exclude M / n_outputs / crop_before_last_ffn so prefill plans (which key on
@@ -2545,7 +2546,8 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
     uint64_t h = 0x517cc1b727220a95ULL;
     hash_combine(h, static_cast<uint64_t>(out.layers.size()));
     hash_combine(h, out.hidden_size);
-    hash_combine(h, (out.has_moe ? 1ULL : 0ULL) | (out.has_hc ? 2ULL : 0ULL) | (out.has_ple ? 4ULL : 0ULL));
+    hash_combine(h, (out.has_moe ? 1ULL : 0ULL) | (out.has_hc ? 2ULL : 0ULL) |
+                    (out.has_ple ? 4ULL : 0ULL) | (out.embedding_output ? 8ULL : 0ULL));
     hash_combine(h, static_cast<uint64_t>(out.hc_mult));
     hash_combine(h, out.has_output_norm ? reinterpret_cast<uintptr_t>(out.output_norm_w->data)
                                         : (out.hc_head.active ? reinterpret_cast<uintptr_t>(out.hc_head.w_norm->data) : 0ULL));
