@@ -182,19 +182,39 @@ struct PrefillRows {
         PrefillRows p;
         const size_t n = tokens.size() / streams;
         const uint32_t tps = full_rows / streams;
+        std::vector<uint16_t> flags;
         for (uint32_t s = 0; s < streams; ++s, map += stride) {
             for (size_t i = s * n; i < (s + 1) * n; ++i)
                 if (tokens[i] / tps != s) return {};
+            // Reduce a long mask in row order. Column-wise scans touch one
+            // half per cache line and thrash the TLB at large KV strides.
+            // Bit 0 is the union of visible columns. Bit 1 rejects additive
+            // biases, but only after discarding padding in this stream.
+            const bool scan_rows = n >= 8 && stride >= 64;
+            if (scan_rows) {
+                flags.assign(stride, 0);
+                for (size_t i = s * n; i < (s + 1) * n; ++i) {
+                    const auto* row = mask + size_t(tokens[i]) * stride;
+                    for (uint32_t j = 0; j < stride; ++j)
+                        flags[j] |= row[j] == 0 ? 1u : row[j] == 0xfc00u ? 0u : 2u;
+                }
+            }
             int32_t previous = -1;
             for (uint32_t j = 0; j < stride; ++j) {
                 if (map[j] == -1) continue;
                 if (uint32_t(map[j]) >= max_seq || map[j] <= previous) return {};
                 previous = map[j];
-                bool visible = false;
-                for (size_t i = s * n; i < (s + 1) * n; ++i) {
-                    const auto v = mask[size_t(tokens[i]) * stride + j];
-                    if (!v) visible = true;
-                    else if (v != 0xfc00u) return {};
+                bool visible;
+                if (scan_rows) {
+                    if (flags[j] & 2u) return {};
+                    visible = flags[j] != 0;
+                } else {
+                    visible = false;
+                    for (size_t i = s * n; i < (s + 1) * n; ++i) {
+                        const auto v = mask[size_t(tokens[i]) * stride + j];
+                        if (!v) visible = true;
+                        else if (v != 0xfc00u) return {};
+                    }
                 }
                 if (visible) {
                     p.columns.push_back(j);
@@ -216,11 +236,21 @@ struct PrefillRows {
         const size_t n = tokens.size() / view.rows;
         for (uint32_t s = 0; s < view.rows; ++s, indices += bucket) {
             view.fill_indices(s, bucket, indices);
+            const auto first = view.offsets[s], last = view.offsets[s + 1];
+            // Physical KV holes do not necessarily imply column holes.
+            // Check the entire range after chronological reordering.
+            bool sequential = n >= 8 && last - first >= 64;
+            for (uint32_t j = first; sequential && j < last; ++j)
+                sequential = columns[j] == j - first;
             for (size_t i = s * n; i < (s + 1) * n; ++i, out += bucket) {
                 const auto* row = mask + size_t(tokens[i]) * stride;
-                const auto first = view.offsets[s], last = view.offsets[s + 1];
-                for (uint32_t j = first; j < last; ++j)
-                    out[j - first] = row[columns[j]] ? -1e9f : 0.f;
+                if (sequential) {
+                    for (uint32_t j = 0; j < last - first; ++j)
+                        out[j] = row[j] ? -1e9f : 0.f;
+                } else {
+                    for (uint32_t j = first; j < last; ++j)
+                        out[j - first] = row[columns[j]] ? -1e9f : 0.f;
+                }
                 std::fill(out + last - first, out + bucket, -1e9f);
             }
         }

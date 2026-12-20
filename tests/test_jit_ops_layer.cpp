@@ -365,6 +365,51 @@ TEST_CASE(test_unified_kv_chunk_keeps_stream_columns_and_masks) {
     ASSERT_EQ(make().view.rows, 0u);
 }
 
+TEST_CASE(test_compact_prefill_checks_each_stream_including_padding_and_late_bias) {
+    constexpr uint32_t width = 128, n = 9;
+    std::vector<uint32_t> tokens;
+    std::vector<int32_t> map;
+    std::vector<uint16_t> mask;
+    for (uint32_t s = 0; s < 2; ++s) {
+        for (uint32_t j = 0; j < width; ++j)
+            map.push_back(j >= width - 3u || (s && j == 7u) ? -1 : int32_t(2 * j + s));
+        for (uint32_t i = 0; i < n; ++i) {
+            tokens.push_back(s * n + i);
+            for (uint32_t j = 0; j < width; ++j) {
+                const bool visible = j <= 100 + i && (!s || j != 24);
+                mask.push_back(map[s * width + j] == -1 ? 0x7e00u : visible ? 0 : 0xfc00u);
+            }
+        }
+    }
+    const auto plan = [&] {
+        return detail::PrefillRows::make(2, n * 2, width * 2, tokens, map.data(), mask.data(), width);
+    };
+    auto p = plan();
+    ASSERT_EQ(p.view.rows, 2u);
+    ASSERT_EQ(p.view.offsets[1], 109u);
+    ASSERT_EQ(p.view.offsets[2], 216u);
+    std::vector<float> out(2 * n * width);
+    std::vector<uint32_t> idx(2 * width);
+    for (unsigned trial = 0; trial < 2; ++trial) {
+        if (trial) {
+            std::swap(p.columns[23], p.columns[104]);
+            std::swap(p.view.cells[23], p.view.cells[104]);
+        }
+        p.fill(tokens, mask.data(), out.data(), width, idx.data());
+        for (uint32_t t = 0; t < n * 2; ++t) {
+            const auto start = p.view.offsets[t / n];
+            const auto count = p.view.offsets[t / n + 1] - start;
+            for (uint32_t j = 0; j < width; ++j) {
+                const bool show = j < count && !mask[t * width + p.columns[start + j]];
+                ASSERT_TRUE(out[t * width + j] == (show ? 0.f : -1e9f));
+            }
+        }
+    }
+    // A column can be visible in one row but carry a bias in a later row.
+    mask[(n * 2 - 1) * width + 12] = 0x8000u;
+    ASSERT_EQ(plan().view.rows, 0u);
+}
+
 TEST_CASE(test_kv_mask_matches_scalar_for_every_half_value) {
     constexpr uint32_t n = 65536;
     std::vector<uint16_t> mask(n);
