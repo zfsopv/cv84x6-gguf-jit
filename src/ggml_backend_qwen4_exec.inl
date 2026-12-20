@@ -1260,8 +1260,10 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
     };
 
     // Dynamic inputs and buffer bases are rebound on every cache hit.
+    using Pending = std::vector<std::pair<ProgramPtr, MultiFullnetRequest>>;
     auto run_sparse_plan = [&](auto& cache, const auto& key,
-                               const std::vector<TensorBinding>& inputs, auto&& emit) {
+                               const std::vector<TensorBinding>& inputs, auto&& emit,
+                               Pending* enqueue = nullptr) {
         auto plan = cache.find(key);
         if (!plan) {
             MultiCoreCmdBuffer cmd(rt->topology());
@@ -1271,8 +1273,12 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
         }
         auto req = plan->request;
         req.inputs = inputs;
-        rt->launch_sync(req);
-        ctx.stats.multi_fullnet_launches++;
+        if (enqueue) {
+            enqueue->emplace_back(std::move(plan), std::move(req));
+        } else {
+            rt->launch_sync(req);
+            ctx.stats.multi_fullnet_launches++;
+        }
     };
 
     // The pool mask is identical for every layer in an ubatch. Bind it separately
@@ -3240,7 +3246,28 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                     auto q_tag = [](uint32_t j) { return uint8_t(14u + j); };
                     auto out_tag = [](uint32_t j) { return uint8_t(18u + j); };
                     auto rope_tag = [](uint32_t j) { return uint8_t(22u + j); };
+                    // After KV writeback, groups are read-only on K/V and
+                    // write disjoint attention rows. Keep mask and ID slices
+                    // live until the last reader has finished, even on LRU
+                    // eviction. Legacy staging uses one shared gather buffer.
+                    const bool queue = combine && batches.size() > 1 && !env_flag("CV84X6_NO_QSA_QUEUE");
+                    const bool mapped = ctx.opt_mmap_ion && ctx.rope_mask_ion.is_mapped();
+                    Pending pending;
+                    size_t mask_pos = 0, id_pos = 0, mask_count = 0, id_count = 0;
+                    if (queue) {
+                        for (const auto& b : batches) {
+                            const size_t rows = size_t(b.count) * b.width;
+                            mask_count += rows * groups[b.first].tok_count;
+                            if (b.indexed) id_count += rows;
+                        }
+                        if (rlayout.mask_off + mask_count * sizeof(float) > routing_w_off)
+                            throw std::logic_error("QSA queued masks exceed scratch");
+                        if (id_count) ensure_ion(ctx.qsa_sparse_kv_ion, id_count * sizeof(uint32_t));
+                        indices.resize(id_count);
+                        pending.reserve(batches.size());
+                    }
                     std::vector<float> masks;
+                    if (queue && !mapped) masks.resize(mask_count);
                     for (const auto& batch : batches) {
                         const auto& gs = groups[batch.first];
                         const bool do_gather = batch.indexed;
@@ -3254,7 +3281,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                         const uint64_t out = ctx.neuron_ion.device_addr() + nlayout.attn_out;
                         const uint64_t rope = ctx.rope_mask_ion.device_addr();
                         std::vector<TensorBinding> in = {
-                            {rope + rlayout.mask_off, make_tagged_addr(kTagRopeMask, 0), 0},
+                            {rope + rlayout.mask_off + mask_pos * sizeof(float), make_tagged_addr(kTagRopeMask, 0), 0},
                             {kv + kv_buf->offset_of(l.k_cache), make_tagged_addr(kTagKvKRead, 0), 0},
                             {kv + kv_buf->offset_of(l.v_cache), make_tagged_addr(kTagKvVRead, 0), 0},
                         };
@@ -3262,11 +3289,11 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                             in.push_back({wbuf0->base_addr + wbuf0->offset_of(l.q_norm_w),
                                           make_tagged_addr(kTagLayerWeights, 0), 0});
                         }
-                        const bool mapped = ctx.opt_mmap_ion && ctx.rope_mask_ion.is_mapped();
-                        if (!mapped) masks.resize(stride * batch.count);
+                        if (!mapped && !queue) masks.resize(stride * batch.count);
                         auto* dst = mapped ? reinterpret_cast<float*>(
                             static_cast<uint8_t*>(ctx.rope_mask_ion.map()) + rlayout.mask_off) : masks.data();
-                        if (do_gather && direct_archive) indices.resize(size_t(eff_kv_b) * batch.count);
+                        dst += mask_pos;
+                        if (!queue && do_gather && direct_archive) indices.resize(size_t(eff_kv_b) * batch.count);
                         for (uint32_t j = 0; j < batch.count; ++j) {
                             const auto& part = groups[batch.first + j];
                             const uint64_t pos = part.tok_begin;
@@ -3278,7 +3305,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                                 std::memcpy(mask, part.local_mask.data(), gmask_bytes);
                                 if (direct_archive) {
                                     detail::stripe_kv_rows(part.cells.data(), uint32_t(part.cells.size()),
-                                                           eff_kv_b, max_seq, indices.data() + j * eff_kv_b);
+                                                           eff_kv_b, max_seq, indices.data() + id_pos + j * eff_kv_b);
                                 }
                             } else {
                                 std::fill_n(mask, stride, -1e9f);
@@ -3291,14 +3318,17 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                                 }
                             }
                         }
-                        if (mapped) ctx.rope_mask_ion.flush(rlayout.mask_off, total);
+                        if (queue) mask_pos += stride * batch.count;
+                        else if (mapped) ctx.rope_mask_ion.flush(rlayout.mask_off, total);
                         else ctx.rope_mask_ion.upload(masks.data(), total, rlayout.mask_off);
                         const size_t sp_one = do_gather ? align_up_sz(
                             static_cast<size_t>(l.n_kv_heads) * eff_kv_b * l.head_dim * 2u, 4096u) : 0u;
                         if (do_gather) {
-                            if (direct_archive) upload_indices(0);
-                            else stage_indices(gs, eff_kv_b, 2u * sp_one);
-                            in.push_back({ctx.qsa_sparse_kv_ion.device_addr(), make_tagged_addr(12u, 0), 0});
+                            if (!direct_archive) stage_indices(gs, eff_kv_b, 2u * sp_one);
+                            else if (!queue) upload_indices(0);
+                            in.push_back({ctx.qsa_sparse_kv_ion.device_addr() + id_pos * sizeof(uint32_t),
+                                          make_tagged_addr(12u, 0), 0});
+                            if (queue) id_pos += size_t(eff_kv_b) * batch.count;
                         }
                         // K has already been normalized and stored. The group reads only Q norm.
                         uint32_t scale_bits, eps_bits;
@@ -3360,7 +3390,27 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                                 ac.barrier_msg_id = 0x19 + j;
                                 emit_gqa_attention_4core(cmd, ac);
                             }
-                        });
+                        }, queue ? &pending : nullptr);
+                    }
+                    if (queue) {
+                        if (mapped) ctx.rope_mask_ion.flush(rlayout.mask_off, mask_count * sizeof(float));
+                        else ctx.rope_mask_ion.upload(masks.data(), mask_count * sizeof(float), rlayout.mask_off);
+                        if (id_count) upload_indices(0);
+                        size_t issued = 0;
+                        try {
+                            for (const auto& item : pending) {
+                                rt->launch_async(item.second);
+                                ctx.stats.multi_fullnet_launches++;
+                                if (++issued == 8) {
+                                    issued = 0;
+                                    rt->sync();
+                                }
+                            }
+                        } catch (...) {
+                            if (issued) rt->sync();
+                            throw;
+                        }
+                        if (issued) rt->sync();
                     }
 
                     // Finish FA layer: wo + HcCombine_attn + HcMix_ffn + Router
