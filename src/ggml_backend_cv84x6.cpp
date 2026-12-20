@@ -5788,82 +5788,15 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
     const bool shifted = n_kv_streams == 1u && !env_flag("CV84X6_NO_KV_CHRONO") &&
         kv_buf->remember_positions(max_seq, ctx.host_kidxs_buf, ctx.host_pos_buf);
 
-    auto compute_max_active_kv_for_tokens = [&](const std::vector<uint32_t>& tok_list) -> uint32_t {
-        uint32_t max_col = 0;
-        for (uint32_t m : tok_list) {
-            uint32_t local_c = static_cast<uint32_t>(ctx.host_kidxs_buf[m] % max_seq);
-            max_col = std::max(max_col, local_c);
-        }
-        if (has_kq_mask && has_kv_rows) {
-            const uint32_t n_tps_r = g.M / kv_rows_slices;
-            for (uint32_t m : tok_list) {
-                const uint32_t s = m / n_tps_r;
-                const uint16_t* mrow = ctx.host_mask_f16.data() + static_cast<size_t>(m) * mask_cols;
-                const int32_t* rrow = ctx.host_kv_rows_buf.data() + static_cast<size_t>(s) * mask_cols;
-                for (uint32_t j = 0; j < mask_cols; ++j) {
-                    int32_t cell = rrow[j];
-                    if (cell >= 0 && f16_to_f32(mrow[j]) > -1e4f) {
-                        max_col = std::max(max_col, static_cast<uint32_t>(cell));
-                    }
-                }
-            }
-        } else if (has_kq_mask) {
-            for (uint32_t m : tok_list) {
-                const uint16_t* mrow = ctx.host_mask_f16.data() + static_cast<size_t>(m) * mask_cols;
-                for (int c = static_cast<int>(mask_cols) - 1; c > static_cast<int>(max_col); --c) {
-                    if (f16_to_f32(mrow[c]) > -1e4f) {
-                        max_col = std::max(max_col, static_cast<uint32_t>(c));
-                        break;
-                    }
-                }
-            }
-        }
-        return std::min(max_col, max_seq - 1u);
+    const detail::AttentionMask mask_view(ctx.host_kidxs_buf.data(),
+                                          has_kq_mask ? ctx.host_mask_f16.data() : nullptr,
+                                          has_kv_rows ? ctx.host_kv_rows_buf.data() : nullptr,
+                                          max_seq, mask_cols, g.M, kv_rows_slices);
+    auto compute_max_active_kv_for_tokens = [&](const std::vector<uint32_t>& tokens) {
+        return mask_view.last(tokens.size(), [&](size_t i) { return tokens[i]; });
     };
-
-    auto fill_mask_rows_for_tokens = [&](const std::vector<uint32_t>& tok_list,
-                                         uint32_t kv_bucket, float* mask_out) {
-        const size_t total = tok_list.size() * kv_bucket;
-        if (has_kq_mask && has_kv_rows) {
-            std::fill(mask_out, mask_out + total, -1e9f);
-            const uint32_t n_tps_r = g.M / kv_rows_slices;
-            for (size_t idx = 0; idx < tok_list.size(); ++idx) {
-                const uint32_t m = tok_list[idx];
-                const uint32_t s = m / n_tps_r;
-                const uint16_t* mrow = ctx.host_mask_f16.data() + static_cast<size_t>(m) * mask_cols;
-                const int32_t* rrow = ctx.host_kv_rows_buf.data() + static_cast<size_t>(s) * mask_cols;
-                float* dst = mask_out + idx * kv_bucket;
-                for (uint32_t j = 0; j < mask_cols; ++j) {
-                    int32_t cell = rrow[j];
-                    if (cell >= 0 && static_cast<uint32_t>(cell) < kv_bucket) {
-                        float v = f16_to_f32(mrow[j]);
-                        dst[cell] = std::isfinite(v) ? std::max(v, -1e9f) : -1e9f;
-                    }
-                }
-            }
-        } else if (has_kq_mask) {
-            const uint32_t copy_c = std::min(mask_cols, kv_bucket);
-            for (size_t idx = 0; idx < tok_list.size(); ++idx) {
-                const uint32_t m = tok_list[idx];
-                const uint16_t* mrow = ctx.host_mask_f16.data() + static_cast<size_t>(m) * mask_cols;
-                float* dst = mask_out + idx * kv_bucket;
-                for (uint32_t c = 0; c < copy_c; ++c) {
-                    float v = f16_to_f32(mrow[c]);
-                    dst[c] = std::isfinite(v) ? std::max(v, -1e9f) : -1e9f;
-                }
-                for (uint32_t c = copy_c; c < kv_bucket; ++c) {
-                    dst[c] = -1e9f;
-                }
-            }
-        } else {
-            for (size_t idx = 0; idx < tok_list.size(); ++idx) {
-                uint32_t local_p = static_cast<uint32_t>(ctx.host_kidxs_buf[tok_list[idx]] % max_seq);
-                float* dst = mask_out + idx * kv_bucket;
-                for (uint32_t c = 0; c < kv_bucket; ++c) {
-                    dst[c] = (c <= local_p) ? 0.0f : -1e9f;
-                }
-            }
-        }
+    auto fill_mask_rows_for_tokens = [&](const std::vector<uint32_t>& tokens, uint32_t bucket, float* out) {
+        for (size_t i = 0; i < tokens.size(); ++i) mask_view.fill(tokens[i], bucket, out + i * bucket);
     };
 
     auto ensure_ion = [&](IonBuffer& buf, size_t need) {
@@ -6398,23 +6331,8 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
         // Fill RoPE cos/sin + causal mask directly in mapped rope_mask_ion
         const uint32_t local_c0 = static_cast<uint32_t>(ctx.host_kidxs_buf[0] % max_seq);
         const uint64_t kv_epoch = kv_buf->clear_epoch.load(std::memory_order_relaxed);
-        bool simple_causal_m1 = false;
-        if (g.M == 1 && n_kv_streams == 1u && !has_kv_rows) {
-            if (!has_kq_mask) {
-                simple_causal_m1 = true;
-            } else if (local_c0 == static_cast<uint32_t>(ctx.host_pos_buf[0]) && local_c0 < mask_cols) {
-                simple_causal_m1 = true;
-                const uint16_t* mr = ctx.host_mask_f16.data();
-                for (uint32_t c = 0; c <= local_c0; ++c) {
-                    if (mr[c] != 0x0000u) { simple_causal_m1 = false; break; }
-                }
-                if (simple_causal_m1) {
-                    for (uint32_t c = local_c0 + 1u; c < mask_cols; ++c) {
-                        if (mr[c] != 0xFC00u) { simple_causal_m1 = false; break; }
-                    }
-                }
-            }
-        }
+        const bool simple_causal_m1 = g.M == 1u && !compact.rows && n_kv_streams == 1u &&
+            mask_view.simple_decode(local_c0, ctx.host_pos_buf[0]);
         uint8_t* mapped_rope = ctx.opt_mmap_ion ? static_cast<uint8_t*>(ctx.rope_mask_ion.map()) : nullptr;
         if (mapped_rope) {
             auto* cos_p = reinterpret_cast<float*>(mapped_rope + plan->rope_layout.cos_off);
@@ -7019,24 +6937,8 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
         const uint32_t strm0 = static_cast<uint32_t>(ctx.host_kidxs_buf[0] / max_seq);
         const uint32_t local_c0 = static_cast<uint32_t>(ctx.host_kidxs_buf[0] % max_seq);
         const uint64_t kv_epoch = kv_buf->clear_epoch.load(std::memory_order_relaxed);
-        bool simple_causal_m1 = false;
-        if (n_kv_streams == 1u && !has_kv_rows) {
-            if (!has_kq_mask) {
-                simple_causal_m1 = true;
-            } else if (local_c0 == static_cast<uint32_t>(ctx.host_pos_buf[0]) && local_c0 < mask_cols) {
-                simple_causal_m1 = true;
-                const uint16_t* mr = ctx.host_mask_f16.data();
-                for (uint32_t c = 0; c <= local_c0; ++c) {
-                    if (mr[c] != 0x0000u) { simple_causal_m1 = false; break; }
-                }
-                if (simple_causal_m1) {
-                    for (uint32_t c = local_c0 + 1u; c < mask_cols; ++c) {
-                        if (mr[c] != 0xFC00u) { simple_causal_m1 = false; break; }
-                    }
-                }
-            }
-        }
-
+        const bool simple_causal_m1 = n_kv_streams == 1u &&
+            mask_view.simple_decode(local_c0, ctx.host_pos_buf[0]);
         uint8_t* mapped_rope = ctx.opt_mmap_ion ? static_cast<uint8_t*>(ctx.rope_mask_ion.map()) : nullptr;
         if (mapped_rope) {
             auto* cos_p = reinterpret_cast<float*>(mapped_rope + plan->rope_layout.cos_off);
@@ -8941,82 +8843,15 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
         kv_buf->remember_positions(max_seq, ctx.host_kidxs_buf, ctx.host_pos_buf);
 
     // Helper: compute active max KV cell and fill exact F32 attention mask [row_count, kv_bucket]
-    auto compute_max_active_kv_for_tokens = [&](const std::vector<uint32_t>& tok_list) -> uint32_t {
-        uint32_t max_col = 0;
-        for (uint32_t m : tok_list) {
-            uint32_t local_c = static_cast<uint32_t>(ctx.host_kidxs_buf[m] % max_seq);
-            max_col = std::max(max_col, local_c);
-        }
-        if (has_kq_mask && has_kv_rows) {
-            const uint32_t n_tps_r = g.M / kv_rows_slices;
-            for (uint32_t m : tok_list) {
-                const uint32_t s = m / n_tps_r;
-                const uint16_t* mrow = ctx.host_mask_f16.data() + static_cast<size_t>(m) * mask_cols;
-                const int32_t* rrow = ctx.host_kv_rows_buf.data() + static_cast<size_t>(s) * mask_cols;
-                for (uint32_t j = 0; j < mask_cols; ++j) {
-                    int32_t cell = rrow[j];
-                    if (cell >= 0 && f16_to_f32(mrow[j]) > -1e4f) {
-                        max_col = std::max(max_col, static_cast<uint32_t>(cell));
-                    }
-                }
-            }
-        } else if (has_kq_mask) {
-            for (uint32_t m : tok_list) {
-                const uint16_t* mrow = ctx.host_mask_f16.data() + static_cast<size_t>(m) * mask_cols;
-                for (int c = static_cast<int>(mask_cols) - 1; c > static_cast<int>(max_col); --c) {
-                    if (f16_to_f32(mrow[c]) > -1e4f) {
-                        max_col = static_cast<uint32_t>(c);
-                        break;
-                    }
-                }
-            }
-        }
-        return std::min(max_col, max_seq - 1u);
+    const detail::AttentionMask mask_view(ctx.host_kidxs_buf.data(),
+                                          has_kq_mask ? ctx.host_mask_f16.data() : nullptr,
+                                          has_kv_rows ? ctx.host_kv_rows_buf.data() : nullptr,
+                                          max_seq, mask_cols, g.M, kv_rows_slices);
+    auto compute_max_active_kv_for_tokens = [&](const std::vector<uint32_t>& tokens) {
+        return mask_view.last(tokens.size(), [&](size_t i) { return tokens[i]; });
     };
-
-    auto fill_mask_rows_for_tokens = [&](const std::vector<uint32_t>& tok_list,
-                                         uint32_t kv_bucket, float* mask_out) {
-        const size_t total = tok_list.size() * kv_bucket;
-        if (has_kq_mask && has_kv_rows) {
-            std::fill(mask_out, mask_out + total, -1e9f);
-            const uint32_t n_tps_r = g.M / kv_rows_slices;
-            for (size_t idx = 0; idx < tok_list.size(); ++idx) {
-                const uint32_t m = tok_list[idx];
-                const uint32_t s = m / n_tps_r;
-                const uint16_t* mrow = ctx.host_mask_f16.data() + static_cast<size_t>(m) * mask_cols;
-                const int32_t* rrow = ctx.host_kv_rows_buf.data() + static_cast<size_t>(s) * mask_cols;
-                float* dst = mask_out + idx * kv_bucket;
-                for (uint32_t j = 0; j < mask_cols; ++j) {
-                    int32_t cell = rrow[j];
-                    if (cell >= 0 && static_cast<uint32_t>(cell) < kv_bucket) {
-                        float v = f16_to_f32(mrow[j]);
-                        dst[cell] = std::isfinite(v) ? std::max(v, -1e9f) : -1e9f;
-                    }
-                }
-            }
-        } else if (has_kq_mask) {
-            const uint32_t copy_c = std::min(mask_cols, kv_bucket);
-            for (size_t idx = 0; idx < tok_list.size(); ++idx) {
-                const uint32_t m = tok_list[idx];
-                const uint16_t* mrow = ctx.host_mask_f16.data() + static_cast<size_t>(m) * mask_cols;
-                float* dst = mask_out + idx * kv_bucket;
-                for (uint32_t c = 0; c < copy_c; ++c) {
-                    float v = f16_to_f32(mrow[c]);
-                    dst[c] = std::isfinite(v) ? std::max(v, -1e9f) : -1e9f;
-                }
-                for (uint32_t c = copy_c; c < kv_bucket; ++c) {
-                    dst[c] = -1e9f;
-                }
-            }
-        } else {
-            for (size_t idx = 0; idx < tok_list.size(); ++idx) {
-                uint32_t local_p = static_cast<uint32_t>(ctx.host_kidxs_buf[tok_list[idx]] % max_seq);
-                float* dst = mask_out + idx * kv_bucket;
-                for (uint32_t c = 0; c < kv_bucket; ++c) {
-                    dst[c] = (c <= local_p) ? 0.0f : -1e9f;
-                }
-            }
-        }
+    auto fill_mask_rows_for_tokens = [&](const std::vector<uint32_t>& tokens, uint32_t bucket, float* out) {
+        for (size_t i = 0; i < tokens.size(); ++i) mask_view.fill(tokens[i], bucket, out + i * bucket);
     };
 
     // Ensure neuron / rope / logits scratch ION buffers are large enough (mmap + zero-initialized for NaN-poison safety)
@@ -9389,24 +9224,8 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
         // Fill RoPE cos/sin [B, half_R] + attention mask [B, kv_bucket] directly in mapped rope_mask_ion!
         const uint64_t kv_epoch = kv_buf->clear_epoch.load(std::memory_order_relaxed);
         const uint32_t k0 = static_cast<uint32_t>(ctx.host_kidxs_buf[0] % max_seq);
-        bool simple_causal_m1 = false;
-        if (g.M == 1u && n_kv_streams == 1u && !has_kv_rows) {
-            if (!has_kq_mask) {
-                simple_causal_m1 = true;
-            } else if (k0 == static_cast<uint32_t>(ctx.host_pos_buf[0]) && k0 < mask_cols) {
-                simple_causal_m1 = true;
-                const uint16_t* mr = ctx.host_mask_f16.data();
-                for (uint32_t c = 0; c <= k0; ++c) {
-                    if (mr[c] != 0x0000u) { simple_causal_m1 = false; break; }
-                }
-                if (simple_causal_m1) {
-                    for (uint32_t c = k0 + 1u; c < mask_cols; ++c) {
-                        if (mr[c] != 0xFC00u) { simple_causal_m1 = false; break; }
-                    }
-                }
-            }
-        }
-
+        const bool simple_causal_m1 = g.M == 1u && !compact.rows && n_kv_streams == 1u &&
+            mask_view.simple_decode(k0, ctx.host_pos_buf[0]);
         uint8_t* mapped_rope = ctx.opt_mmap_ion ? static_cast<uint8_t*>(ctx.rope_mask_ion.map()) : nullptr;
         if (mapped_rope) {
             auto* cos_p = reinterpret_cast<float*>(mapped_rope + plan->rope_layout.cos_off);
@@ -9742,8 +9561,8 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
                 detail::fill_diagonal_mask(mask_p);
             } else if (cur_M >= 64u && kv_bucket >= 256u) {
                 g_thread_pool().parallel_for(cur_M, 32u, [&](size_t mb, size_t me) {
-                    std::vector<uint32_t> sub_toks(tok_list.begin() + mb, tok_list.begin() + me);
-                    fill_mask_rows_for_tokens(sub_toks, kv_bucket, mask_p + mb * kv_bucket);
+                    for (size_t i = mb; i < me; ++i)
+                        mask_view.fill(tok_list[i], kv_bucket, mask_p + i * kv_bucket);
                 });
             } else {
                 fill_mask_rows_for_tokens(tok_list, kv_bucket, mask_p);
@@ -11368,6 +11187,7 @@ enum ggml_status execute_matched_mtp_graph(Cv84x6BackendContext& ctx,
     }
     if (has_kv_rows) {
         kv_rows_slices = static_cast<uint32_t>(std::max<int64_t>(1, l.kv_rows->ne[1]));
+        if (!has_kq_mask || l.kv_rows->ne[0] != mask_cols || m.M % kv_rows_slices) return GGML_STATUS_FAILED;
         const size_t r_elems = static_cast<size_t>(l.kv_rows->ne[0]) * kv_rows_slices;
         ctx.host_kv_rows_buf.resize(r_elems);
         if (!read_tensor_to_host(l.kv_rows, ctx.host_kv_rows_buf.data(), r_elems * sizeof(int32_t))) {
@@ -11565,76 +11385,15 @@ enum ggml_status execute_matched_mtp_graph(Cv84x6BackendContext& ctx,
         }
     };
 
-    // Mask helpers (same exact semantics as execute_matched_llm_graph)
-    auto compute_max_active_kv = [&](uint32_t c0, uint32_t cur_M) -> uint32_t {
-        uint32_t max_col = 0;
-        for (uint32_t i = 0; i < cur_M; ++i) {
-            max_col = std::max(max_col, static_cast<uint32_t>(ctx.host_kidxs_buf[c0 + i] % max_seq));
-        }
-        if (has_kq_mask && has_kv_rows) {
-            const uint32_t n_tps_r = m.M / kv_rows_slices;
-            for (uint32_t i = 0; i < cur_M; ++i) {
-                const uint32_t tm = c0 + i;
-                const uint32_t s = tm / n_tps_r;
-                const uint16_t* mrow = ctx.host_mask_f16.data() + static_cast<size_t>(tm) * mask_cols;
-                const int32_t* rrow = ctx.host_kv_rows_buf.data() + static_cast<size_t>(s) * mask_cols;
-                for (uint32_t j = 0; j < mask_cols; ++j) {
-                    int32_t cell = rrow[j];
-                    if (cell >= 0 && f16_to_f32(mrow[j]) > -1e4f) {
-                        max_col = std::max(max_col, static_cast<uint32_t>(cell));
-                    }
-                }
-            }
-        } else if (has_kq_mask) {
-            for (uint32_t i = 0; i < cur_M; ++i) {
-                const uint16_t* mrow = ctx.host_mask_f16.data() + static_cast<size_t>(c0 + i) * mask_cols;
-                for (int c = static_cast<int>(mask_cols) - 1; c > static_cast<int>(max_col); --c) {
-                    if (f16_to_f32(mrow[c]) > -1e4f) {
-                        max_col = static_cast<uint32_t>(c);
-                        break;
-                    }
-                }
-            }
-        }
-        return std::min(max_col, max_seq - 1u);
+    const detail::AttentionMask mask_view(ctx.host_kidxs_buf.data(),
+                                          has_kq_mask ? ctx.host_mask_f16.data() : nullptr,
+                                          has_kv_rows ? ctx.host_kv_rows_buf.data() : nullptr,
+                                          max_seq, mask_cols, m.M, kv_rows_slices);
+    auto compute_max_active_kv = [&](uint32_t start, uint32_t count) {
+        return mask_view.last(count, [&](uint32_t i) { return start + i; });
     };
-
-    auto fill_mask_rows = [&](uint32_t c0, uint32_t cur_M, uint32_t kv_bucket, float* mask_out) {
-        if (has_kq_mask && has_kv_rows) {
-            std::fill(mask_out, mask_out + static_cast<size_t>(cur_M) * kv_bucket, -1e9f);
-            const uint32_t n_tps_r = m.M / kv_rows_slices;
-            for (uint32_t i = 0; i < cur_M; ++i) {
-                const uint32_t tm = c0 + i;
-                const uint32_t s = tm / n_tps_r;
-                const uint16_t* mrow = ctx.host_mask_f16.data() + static_cast<size_t>(tm) * mask_cols;
-                const int32_t* rrow = ctx.host_kv_rows_buf.data() + static_cast<size_t>(s) * mask_cols;
-                float* dst = mask_out + static_cast<size_t>(i) * kv_bucket;
-                for (uint32_t j = 0; j < mask_cols; ++j) {
-                    int32_t cell = rrow[j];
-                    if (cell >= 0 && static_cast<uint32_t>(cell) < kv_bucket) {
-                        float v = f16_to_f32(mrow[j]);
-                        dst[cell] = std::isfinite(v) ? std::max(v, -1e9f) : -1e9f;
-                    }
-                }
-            }
-        } else if (has_kq_mask) {
-            const uint32_t copy_c = std::min(mask_cols, kv_bucket);
-            for (uint32_t i = 0; i < cur_M; ++i) {
-                const uint16_t* mrow = ctx.host_mask_f16.data() + static_cast<size_t>(c0 + i) * mask_cols;
-                float* dst = mask_out + static_cast<size_t>(i) * kv_bucket;
-                for (uint32_t c = 0; c < copy_c; ++c) {
-                    float v = f16_to_f32(mrow[c]);
-                    dst[c] = std::isfinite(v) ? std::max(v, -1e9f) : -1e9f;
-                }
-                for (uint32_t c = copy_c; c < kv_bucket; ++c) dst[c] = -1e9f;
-            }
-        } else {
-            for (uint32_t i = 0; i < cur_M; ++i) {
-                uint32_t local_p = static_cast<uint32_t>(ctx.host_kidxs_buf[c0 + i] % max_seq);
-                float* dst = mask_out + static_cast<size_t>(i) * kv_bucket;
-                for (uint32_t c = 0; c < kv_bucket; ++c) dst[c] = (c <= local_p) ? 0.0f : -1e9f;
-            }
-        }
+    auto fill_mask_rows = [&](uint32_t start, uint32_t count, uint32_t bucket, float* out) {
+        for (uint32_t i = 0; i < count; ++i) mask_view.fill(start + i, bucket, out + size_t(i) * bucket);
     };
 
     // Build helper for a single-launch MTP plan

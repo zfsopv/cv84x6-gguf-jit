@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cv84x6/jit_ops.hpp"
+#include "attention_mask.hpp"
 
 #include <algorithm>
 #include <stdexcept>
@@ -236,10 +237,7 @@ inline bool causal_suffix(uint32_t rows, uint64_t cell, uint32_t bucket,
     if (stride < bucket) return false;
     for (uint32_t r = 0; r < rows; ++r) {
         const uint32_t end = bucket - rows + r + 1;
-        uint32_t mismatch = 0;
-        for (uint32_t c = 0; c < end; ++c) mismatch |= mask[c];
-        for (uint32_t c = end; c < bucket; ++c) mismatch |= mask[c] ^ 0xfc00u; // FP16 -inf
-        if (mismatch) return false;
+        if (!causal_row(mask, end, bucket)) return false;
         mask += stride;
     }
     return true;

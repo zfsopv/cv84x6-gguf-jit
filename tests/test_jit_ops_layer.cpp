@@ -365,6 +365,60 @@ TEST_CASE(test_unified_kv_chunk_keeps_stream_columns_and_masks) {
     ASSERT_EQ(make().view.rows, 0u);
 }
 
+TEST_CASE(test_kv_mask_matches_scalar_for_every_half_value) {
+    constexpr uint32_t n = 65536;
+    std::vector<uint16_t> mask(n);
+    std::vector<int32_t> map(n);
+    std::vector<float> expected(n), actual(n);
+    const int64_t write = 15;
+    for (unsigned mode : {0u, 1u, 2u}) {
+        uint32_t last = uint32_t(write);
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t cell = mode == 2 ? (i * 3203u) % n : i;
+            map[i] = int32_t(cell);
+            mask[i] = uint16_t(i);
+            const float f = f16_to_f32(mask[i]);
+            expected[cell] = std::isfinite(f) ? std::max(f, -1e9f) : -1e9f;
+            if (f > -1e4f) last = std::max(last, cell);
+        }
+        detail::AttentionMask view(&write, mask.data(), mode ? map.data() : nullptr, n, n, 1, 1);
+        ASSERT_EQ(view.last(1, [](size_t) { return 0u; }), last);
+        ASSERT_TRUE(!view.simple_decode(15, 15));
+        view.fill(0, n, actual.data());
+        ASSERT_TRUE(std::memcmp(expected.data(), actual.data(), n * sizeof(float)) == 0);
+    }
+}
+
+TEST_CASE(test_kv_mask_respects_padding_scatter_and_subsets) {
+    constexpr uint16_t z = 0xfc00u;
+    const int64_t writes[] = {1, 2, 17, 18};
+    const int32_t map[] = {0, 1, 2, -1, 5, 1, -1, 6};
+    uint16_t mask[] = {0, 0, z, 0, 0, 0, 0, 0,
+                       z, 0, 0, 0x8000u, 0, 0x3c00u, z, z};
+    detail::AttentionMask first(writes, mask, map, 16, 4, 2, 1);
+    ASSERT_TRUE(first.simple_decode(1, 1));
+    ASSERT_TRUE(!first.simple_decode(1, 0));
+    ASSERT_TRUE(!first.simple_decode(3, 3));
+    ASSERT_EQ(first.last(2, [](size_t j) { return 1u - j; }), 2u);
+    float out[8]{};
+    first.fill(1, 8, out);
+    for (int i = 0; i < 8; ++i) ASSERT_EQ(out[i], i < 3 ? 0.f : -1e9f);
+    detail::AttentionMask split(writes, mask, map, 16, 4, 4, 2);
+    ASSERT_EQ(split.last(1, [](size_t) { return 3u; }), 5u);
+    ASSERT_EQ(split.last(1, [](size_t) { return 2u; }), 6u);
+    split.fill(2, 8, out);
+    ASSERT_TRUE(std::signbit(out[6]) && out[6] == 0.f);
+    ASSERT_EQ(out[1], 0.f);
+    ASSERT_EQ(out[5], -1e9f);
+    split.fill(3, 8, out);
+    ASSERT_EQ(out[1], 1.f);
+    ASSERT_EQ(out[5], 0.f);
+    ASSERT_EQ(out[6], -1e9f);
+    detail::AttentionMask implicit(writes, nullptr, nullptr, 16, 0, 4, 1);
+    implicit.fill(3, 8, out);
+    for (int i = 0; i < 8; ++i) ASSERT_EQ(out[i], i < 3 ? 0.f : -1e9f);
+}
+
 TEST_CASE(test_causal_suffix_requires_an_exact_mask) {
     std::vector<uint16_t> mask(6 * 10, 0xfc00);
     for (uint32_t r = 0; r < 6; ++r) {
