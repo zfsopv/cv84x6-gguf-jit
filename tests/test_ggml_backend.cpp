@@ -3,6 +3,7 @@
 #include "cv84x6/isa.hpp"
 #include "cv84x6/jit_layer.hpp"
 #include "cv84x6/jit_ops.hpp"
+#include "../src/sampling_prefix.hpp"
 #include "test_framework.hpp"
 
 #include "ggml-backend.h"
@@ -2421,6 +2422,80 @@ TEST_CASE(match_qwen4_hc_qsa_ple_gdn_topology) {
     ASSERT_EQ(m.layers[1].qsa.top_k_tokens, static_cast<uint32_t>(top_k_tok));
     ASSERT_TRUE(m.layers[1].attn_output_gate);
 
+    ggml_free(ctx);
+}
+
+TEST_CASE(sampling_prefix_matches_full_sort) {
+    std::vector<float> x(983), bias(37), delta(x.size()), values, scores;
+    std::vector<int32_t> ids(37), expected(x.size()), order;
+    for (int round = 0; round < 32; ++round) {
+        for (size_t i = 0; i < x.size(); ++i) x[i] = static_cast<float>((i * 31 + round) % 41);
+        std::fill(delta.begin(), delta.end(), 0.0f);
+        for (size_t i = 0; i < ids.size(); ++i) {
+            ids[i] = static_cast<int32_t>(((i % 24) * 53 + round * 97) % x.size());
+            bias[i] = i % 6 == 0 ? -INFINITY : static_cast<float>(i) - 9;
+            delta[ids[i]] = bias[i];
+        }
+        for (bool pad : {false, true}) {
+            auto score = [&](int a) { return (pad ? 0.0f : x[a]) + delta[a]; };
+            std::iota(expected.begin(), expected.end(), 0);
+            std::stable_sort(expected.begin(), expected.end(), [&](int a, int b) { return score(a) > score(b); });
+            for (int k : {1, 2, 16, 40, 128}) {
+                ASSERT_TRUE(detail::SamplingPrefix::select(pad ? nullptr : x.data(), x.size(), k,
+                            bias.data(), ids.data(), ids.size(), order, values, scores));
+                for (int j = 0; j < k; ++j) {
+                    ASSERT_EQ(order[j], expected[j]);
+                    ASSERT_EQ(values[j], score(expected[j]));
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE(sampling_prefix_bias_and_padding) {
+    using Plan = detail::SamplingPrefix;
+    const float logits[] = {4, 3, 2, 1};
+    const float bias[] = {-10, 8, 1, 2};
+    const int32_t ids[] = {0, 2, 2, 3};
+    std::vector<int32_t> order;
+    std::vector<float> values, scores;
+    ASSERT_TRUE(Plan::select(logits, 4, 3, bias, ids, 4, order, values, scores));
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_EQ(order[i], i + 1);
+        ASSERT_EQ(values[i], 3.0f);
+    }
+    ASSERT_TRUE(Plan::select(nullptr, 4, 1, bias, ids, 4, order, values, scores));
+    ASSERT_EQ(order[0], 3);
+    ASSERT_EQ(values[0], 2.0f);
+    int32_t outside = 4;
+    ASSERT_TRUE(!Plan::select(logits, 4, 1, bias, &outside, 1, order, values, scores));
+
+    std::vector<uint8_t> arena(2 << 20);
+    auto* ctx = ggml_init({arena.size(), arena.data(), true});
+    ASSERT_TRUE(ctx != nullptr);
+    auto* graph = ggml_new_graph(ctx);
+    auto* src = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 128, 2);
+    auto* pad = ggml_pad(ctx, src, 0, 1, 0, 0);
+    ggml_tensor* extra = nullptr;
+    for (int r : {1, 0, 2}) {
+        auto* view = ggml_view_1d(ctx, pad, 128, r * pad->nb[1]);
+        auto* buf = ggml_reshape_2d(ctx, ggml_fill(ctx, view, 0.0f), 1, 128);
+        auto* delta = ggml_set_rows(ctx, buf, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, 3),
+                                    ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 3));
+        auto* add = ggml_add(ctx, view, ggml_reshape_1d(ctx, delta, 128));
+        auto* row = ggml_reshape_1d(ctx, add, 128);
+        auto* top = ggml_top_k(ctx, row, 4);
+        ggml_build_forward_expand(graph, ggml_reshape_1d(ctx, top, 4));
+        ggml_build_forward_expand(graph, ggml_get_rows(ctx, ggml_reshape_2d(ctx, row, 1, 128), top));
+        extra = add;
+    }
+    auto plan = Plan::match(graph, 0, src);
+    ASSERT_EQ(plan.rows.size(), 3u);
+    ASSERT_EQ(plan.rows[0].index, 1u);
+    ASSERT_EQ(plan.rows[1].index, 0u);
+    ASSERT_EQ(plan.rows[2].index, 2u);
+    ggml_build_forward_expand(graph, ggml_soft_max(ctx, extra));
+    ASSERT_TRUE(Plan::match(graph, 0, src).rows.empty());
     ggml_free(ctx);
 }
 

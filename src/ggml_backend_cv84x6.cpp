@@ -11,6 +11,7 @@
 #include "moe_program.hpp"
 #include "expert_gather.hpp"
 #include "recurrent_move.hpp"
+#include "sampling_prefix.hpp"
 #include "cv84x6/ggml_backend.hpp"
 #include "cv84x6/ggml_graph_plan.hpp"
 #include "cv84x6/gguf.hpp"
@@ -1985,6 +1986,7 @@ struct FusionStats {
     uint64_t backend_argmax_hits = 0;
     uint64_t backend_stoch_hits = 0;
     uint64_t fused_get_rows_hits = 0;
+    uint64_t bias_topk_rows = 0;
 };
 
 struct ProfileAccum {
@@ -2489,7 +2491,7 @@ struct Cv84x6BackendContext {
                          "[cv84x6-ggml-stats] graphs=%llu llm_fused=%llu mtp_fused=%llu vit_fused=%llu "
                          "fallback=%llu plan_hits=%llu plan_misses=%llu multi_fullnet=%llu "
                          "cgraph_hits=%llu lazy_head_skip=%llu lazy_head_run=%llu argmax_bf16=%llu "
-                         "stoch_bf16=%llu fused_get_rows=%llu\n",
+                         "stoch_bf16=%llu fused_get_rows=%llu bias_topk_rows=%llu\n",
                          static_cast<unsigned long long>(stats.graph_calls),
                          static_cast<unsigned long long>(stats.llm_fused_calls),
                          static_cast<unsigned long long>(stats.mtp_fused_calls),
@@ -2503,7 +2505,8 @@ struct Cv84x6BackendContext {
                          static_cast<unsigned long long>(stats.lazy_head_materialized),
                          static_cast<unsigned long long>(stats.backend_argmax_hits),
                          static_cast<unsigned long long>(stats.backend_stoch_hits),
-                         static_cast<unsigned long long>(stats.fused_get_rows_hits));
+                         static_cast<unsigned long long>(stats.fused_get_rows_hits),
+                         static_cast<unsigned long long>(stats.bias_topk_rows));
         }
         if (profile && (prof.dec_calls > 0 || prof.verify_calls > 0 || prof.mtp_calls > 0 ||
                         prof.pp_calls > 0 || prof.vit_calls > 0)) {
@@ -12317,6 +12320,42 @@ const CachedCgraphMtpEntry& insert_cgraph_mtp_cache(Cv84x6BackendContext& ctx,
 // ggml_backend_i implementation
 // ============================================================================
 
+struct HostSamplerRows {
+    struct Selected {
+        std::vector<int32_t> ids;
+        std::vector<float> values;
+    };
+    detail::SamplingPrefix plan;
+    std::vector<Selected> selected;
+
+    bool prepare(ggml_cgraph* graph, int first, const ggml_tensor* logits) {
+        plan = detail::SamplingPrefix::match(graph, first, logits);
+        if (plan.rows.empty()) return false;
+        const size_t width = logits->ne[0];
+        std::vector<float> source(ggml_nelements(logits));
+        if (!source.empty() && !read_tensor_to_host(logits, source.data(), source.size() * sizeof(float))) {
+            return false;
+        }
+        std::vector<float> scores;
+        std::vector<int32_t> order;
+        selected.reserve(plan.rows.size());
+        for (const auto& row : plan.rows) {
+            const size_t count = ggml_nelements(row.ids);
+            std::vector<float> bias(count);
+            std::vector<int32_t> ids(count);
+            if (!read_tensor_to_host(row.bias, bias.data(), count * sizeof(float)) ||
+                !read_tensor_to_host(row.ids, ids.data(), count * sizeof(int32_t))) return false;
+            const float* src = row.index < static_cast<size_t>(logits->ne[1])
+                                   ? source.data() + row.index * width : nullptr;
+            auto& out = selected.emplace_back();
+            if (!detail::SamplingPrefix::select(src, width, row.top->ne[0], bias.data(), ids.data(),
+                                               count, order, out.values, scores)) return false;
+            out.ids.assign(order.begin(), order.end());
+        }
+        return true;
+    }
+};
+
 const char* cv84x6_backend_get_name(ggml_backend_t backend) {
     (void)backend;
     return "CV84X6";
@@ -12476,7 +12515,23 @@ enum ggml_status cv84x6_backend_graph_compute(ggml_backend_t backend, ggml_cgrap
                             }
                         }
                     }
-                    for (int i = tail_start; i < n_nodes; ++i) {
+                    // Materialize only the selected ids/scores, at their
+                    // original point of use. The allocator may recycle
+                    // the same addresses for successive sequences.
+                    HostSamplerRows samples;
+                    const bool folded = tail_start < n_nodes && !env_flag("CV84X6_NO_BIAS_TOPK") &&
+                        samples.prepare(cgraph, tail_start, llm.logits_tensor);
+                    if (folded) ctx->stats.bias_topk_rows += samples.selected.size();
+                    size_t row = 0;
+                    for (int i = tail_start + int(folded); i < n_nodes; ++i) {
+                        if (folded && row < samples.plan.rows.size() && i == samples.plan.rows[row].first) {
+                            const auto& spec = samples.plan.rows[row];
+                            const auto& data = samples.selected[row++];
+                            write_tensor_from_host(spec.top, data.ids.data(), data.ids.size() * sizeof(int32_t), true);
+                            store_f32_to_tensor(spec.values, data.values);
+                            i += 10;
+                            continue;
+                        }
                         // A sampler can leave part of the tail on the host. The
                         // target already scattered the normalized rows. Replaying
                         // this SET_ROWS from a virtual reshape overwrites them.
