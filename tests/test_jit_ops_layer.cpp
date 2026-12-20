@@ -38,6 +38,30 @@ TEST_CASE(test_gqa_partial_kv_tile) {
     }
 }
 
+TEST_CASE(test_read_only_gqa_splits_query_heads) {
+    for (uint32_t heads : {6u, 16u}) {
+        MultiCoreCmdBuffer cmd(4);
+        GqaAttentionConfig a;
+        a.M = 8;
+        a.kv_bucket = a.max_seq = 2112;
+        a.n_heads = heads;
+        a.n_kv_heads = 2;
+        a.head_dim = 256;
+        a.skip_kv_write = true;
+        a.emit_end_barrier = false;
+        a.has_qk_norm = false;
+        emit_gqa_attention_4core(cmd, a);
+        uint32_t total = 0;
+        for (uint32_t c = 0; c < 4; ++c) {
+            ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 0u);
+            total += cmd.core(c).gdma_cmd_count();
+        }
+        MultiCoreCmdBuffer serial(1);
+        emit_gqa_attention_4core(serial, a);
+        ASSERT_EQ(total, serial.core(0).gdma_cmd_count());
+    }
+}
+
 TEST_CASE(test_rmsnorm_swiglu_resadd_4core) {
     for (uint32_t M : {1u, 17u, 64u}) {
         MultiCoreCmdBuffer cmd;

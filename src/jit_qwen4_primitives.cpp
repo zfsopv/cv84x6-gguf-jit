@@ -1265,6 +1265,11 @@ std::vector<QsaGroupSelection> qsa_select_top_k_groups(
     std::vector<QsaGroupSelection> result(n_groups);
     std::vector<uint32_t> order(n_pool);
     std::vector<std::vector<uint32_t>> tok_cells(n_group);
+    // One bit per token. A linear walk emits the sorted union and the
+    // exact membership mask together, including repeated pool/tail cells.
+    // Bound memory and walk cost for sparse selections in very large caches.
+    const bool compact = n_group <= 8u && n_kv_sentinel <= 262144u;
+    std::vector<uint8_t> members(compact ? n_kv_sentinel : 0u);
 
     for (uint32_t g = 0; g < n_groups; ++g) {
         auto& gs = result[g];
@@ -1321,13 +1326,23 @@ std::vector<QsaGroupSelection> qsa_select_top_k_groups(
                     }
                 }
             }
+            if (compact) {
+                for (uint32_t cell : tc) members[cell] |= static_cast<uint8_t>(1u << ti);
+                continue;
+            }
             std::sort(tc.begin(), tc.end());
             tc.erase(std::unique(tc.begin(), tc.end()), tc.end());
             union_cells.insert(union_cells.end(), tc.begin(), tc.end());
         }
 
-        std::sort(union_cells.begin(), union_cells.end());
-        union_cells.erase(std::unique(union_cells.begin(), union_cells.end()), union_cells.end());
+        if (compact) {
+            for (uint32_t cell = 0; cell < n_kv_sentinel; ++cell) {
+                if (members[cell]) union_cells.push_back(cell);
+            }
+        } else {
+            std::sort(union_cells.begin(), union_cells.end());
+            union_cells.erase(std::unique(union_cells.begin(), union_cells.end()), union_cells.end());
+        }
 
         gs.n_selected = static_cast<uint32_t>(union_cells.size());
         gs.n_sel_aligned = std::max<uint32_t>(64u, align_up(std::max<uint32_t>(1u, gs.n_selected), 64u));
@@ -1350,6 +1365,16 @@ std::vector<QsaGroupSelection> qsa_select_top_k_groups(
 
         // Build exact local FP32 attention mask [tok_count, n_sel_aligned]
         gs.local_mask.assign(static_cast<size_t>(gs.tok_count) * gs.n_sel_aligned, -1e9f);
+        if (compact) {
+            for (size_t j = 0; j < gs.cells.size(); ++j) {
+                auto& bits = members[gs.cells[j]];
+                for (uint32_t ti = 0; ti < gs.tok_count; ++ti) {
+                    if (bits & (1u << ti)) gs.local_mask[static_cast<size_t>(ti) * gs.n_sel_aligned + j] = 0.0f;
+                }
+                bits = 0;
+            }
+            continue;
+        }
         for (uint32_t ti = 0; ti < gs.tok_count; ++ti) {
             float* mrow = gs.local_mask.data() + static_cast<size_t>(ti) * gs.n_sel_aligned;
             const auto& tc = tok_cells[ti];
@@ -1363,6 +1388,45 @@ std::vector<QsaGroupSelection> qsa_select_top_k_groups(
         }
     }
     return result;
+}
+
+void emit_qsa_indexed_gather_kv(MultiCoreCmdBuffer& cmd, const QsaSparseGatherKvConfig& cfg,
+                               uint8_t index_tag, uint64_t index_offset) {
+    const uint32_t width = cfg.head_dim;
+    const uint32_t rows = cfg.dst_max_seq;
+    if (!cfg.n_kv_heads || !width || width % 16 || width > UINT16_MAX ||
+        !rows || !cfg.src_max_seq || index_offset % sizeof(uint32_t) ||
+        std::max(cfg.src_max_seq, rows) > UINT32_MAX / width) {
+        throw std::invalid_argument("invalid indexed KV gather shape");
+    }
+    // Split rows rather than heads so a two-head archive can use four cores.
+    // Keep the index and result in device memory. No per-run command patches.
+    for (uint32_t c = 0; c < cmd.num_cores(); ++c) {
+        const uint32_t first = uint64_t(rows) * c / cmd.num_cores();
+        const uint32_t end = uint64_t(rows) * (c + 1u) / cmd.num_cores();
+        if (first == end) continue;
+        DmaGatherDesc d;
+        d.src_data_format = DmaFormat::Bf16;
+        d.fill_constant_en = 1;
+        d.src_hstride = d.dst_hstride = d.src_wsize = d.dst_wsize = static_cast<uint16_t>(width);
+        d.src_hsize = cfg.src_max_seq;
+        d.dst_hsize = d.index_hsize = end - first;
+        d.src_cstride = width * cfg.src_max_seq;
+        d.dst_cstride = width * rows;
+        d.index_cstride = end - first;
+        d.index_addr = make_tagged_addr(index_tag, index_offset + first * sizeof(uint32_t));
+        for (uint32_t h = 0; h < cfg.n_kv_heads; ++h) {
+            const uint64_t src = uint64_t(h) * d.src_cstride * sizeof(uint16_t);
+            const uint64_t dst = (uint64_t(h) * rows + first) * width * sizeof(uint16_t);
+            d.src_addr = make_tagged_addr(cfg.tag_src_k, cfg.offset_src_k + src);
+            d.dst_addr = make_tagged_addr(cfg.tag_dst_k, cfg.offset_dst_k + dst);
+            cmd.core(c).emit_dma_gather(d);
+            d.src_addr = make_tagged_addr(cfg.tag_src_v, cfg.offset_src_v + src);
+            d.dst_addr = make_tagged_addr(cfg.tag_dst_v, cfg.offset_dst_v + dst);
+            cmd.core(c).emit_dma_gather(d);
+        }
+    }
+    if (cfg.emit_end_barrier) cmd.emit_all_cores_barrier(cfg.barrier_msg_id);
 }
 
 uint32_t emit_qsa_sparse_gather_kv_4core(MultiCoreCmdBuffer& cmd_buf, const QsaSparseGatherKvConfig& cfg) {

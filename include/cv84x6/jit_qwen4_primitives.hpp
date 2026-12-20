@@ -251,6 +251,10 @@ struct QsaSparseGatherKvConfig {
 uint32_t emit_qsa_indexer_prep_4core(MultiCoreCmdBuffer& cmd_buf, const QsaIndexerPrepConfig& cfg);
 uint32_t emit_qsa_indexer_score_4core(MultiCoreCmdBuffer& cmd_buf, const QsaIndexerScoreConfig& cfg);
 uint32_t emit_qsa_sparse_gather_kv_4core(MultiCoreCmdBuffer& cmd_buf, const QsaSparseGatherKvConfig& cfg);
+// Head-major BF16 S2S gather. The caller supplies dst_max_seq physical
+// uint32 row indices, padding with src_max_seq to request zero-filled rows.
+void emit_qsa_indexed_gather_kv(MultiCoreCmdBuffer& cmd, const QsaSparseGatherKvConfig& cfg,
+                               uint8_t index_tag, uint64_t index_offset);
 
 // Pure C++17 CPU reference for Lightning Indexer scoring
 void qsa_indexer_score_ref_f32(const float* q_idx, const float* k_pool, const float* pool_mask,

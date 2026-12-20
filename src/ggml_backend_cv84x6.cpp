@@ -2171,14 +2171,20 @@ struct Cv84x6BackendContext {
     };
     std::unordered_map<const ggml_tensor*, QsaIdxMirror> qsa_idx_mirrors;
     using ScoreKey = std::array<uint64_t, 5>;
-    struct ScoreHash {
-        size_t operator()(const ScoreKey& key) const noexcept {
+    struct ShapeHash {
+        template<size_t N>
+        size_t operator()(const std::array<uint64_t, N>& key) const noexcept {
             size_t hash = 0;
             for (const auto field : key) hash = (hash ^ field) * 1099511628211ULL;
             return hash;
         }
     };
-    detail::BoundedCache<ScoreKey, UploadedCmdBuffer, ScoreHash> qsa_score_cmd_cache{32, 16u << 20};
+    detail::BoundedCache<ScoreKey, UploadedCmdBuffer, ShapeHash> qsa_score_cmd_cache{32, 16u << 20};
+
+    // Sparse prefill changes physical indices every group, but not the operation shape.
+    using SparseKey = std::array<uint64_t, 12>;
+    detail::BoundedCache<SparseKey, UploadedCmdBuffer, ShapeHash> sparse_gdn_plans{64, 128u << 20};
+    detail::BoundedCache<SparseKey, UploadedCmdBuffer, ShapeHash> sparse_fa_plans{96, 96u << 20};
 
     // Reusable scratch ION buffers (grown on demand, mmap'd when opt_mmap_ion is ON)
     IonBuffer neuron_ion;

@@ -2207,6 +2207,13 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
     const uint32_t num_cores = cmd_buf.num_cores();
     const uint32_t half_R = R / 2u;
     const uint32_t gqa = cfg.n_heads / cfg.n_kv_heads;
+    // Read-only grouped prefill can split independent Q heads across idle
+    // cores. Each Q head keeps its complete KV range and reduction order.
+    // Decode already computes all Q heads for a KV head in a single MM2.
+    const bool share_kv = cfg.skip_kv_write && !cfg.kv_write_only && n_tps > 1u &&
+                          cfg.n_kv_heads < num_cores && num_cores % cfg.n_kv_heads == 0u &&
+                          gqa >= num_cores / cfg.n_kv_heads;
+    const uint32_t q_shards = share_kv ? num_cores / cfg.n_kv_heads : 1u;
     uint32_t kv_start[kCoreNum] = {0, 0, 0, 0};
     uint32_t kv_len[kCoreNum] = {0, 0, 0, 0};
     {
@@ -2214,6 +2221,11 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
         uint32_t rem = cfg.n_kv_heads % num_cores;
         uint32_t pos = 0;
         for (uint32_t c = 0; c < num_cores; ++c) {
+            if (share_kv) {
+                kv_start[c] = c / q_shards;
+                kv_len[c] = 1u;
+                continue;
+            }
             kv_start[c] = pos;
             kv_len[c] = base + (c < rem ? 1u : 0u);
             pos += kv_len[c];
@@ -2837,7 +2849,10 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                 for (uint32_t s = 0; s < cfg.n_streams; ++s) {
                     const uint8_t r_tag_k = cfg.per_stream_kv_read ? cfg.kv_read_tags[s] : cfg.tag_kv_k_read;
                     const uint8_t r_tag_v = cfg.per_stream_kv_read ? cfg.kv_read_tags[s] : cfg.tag_kv_v_read;
-                    for (uint32_t g = 0; g < gqa; ++g) {
+                    const uint32_t shard = c % q_shards;
+                    const uint32_t begin = gqa * shard / q_shards;
+                    const uint32_t end = gqa * (shard + 1u) / q_shards;
+                    for (uint32_t g = begin; g < end; ++g) {
                         const uint32_t h_q = h_kv * gqa + g;
                         for (uint32_t q_local = 0; q_local < n_tps; q_local += B_q) {
                             uint32_t cur_bq = std::min(B_q, n_tps - q_local);

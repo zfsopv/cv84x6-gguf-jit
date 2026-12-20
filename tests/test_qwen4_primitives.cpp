@@ -214,6 +214,51 @@ TEST_CASE(hc_primitives_emit_1_2_4_cores_and_ref_math) {
 // 3. QSA Compressed Indexer (1/2/4 cores), Top-K Selection & Run Coalescing
 // ============================================================================
 
+TEST_CASE(qsa_indexed_kv_gather_is_shape_only) {
+    for (const auto& topo : all_topologies()) {
+        MultiCoreCmdBuffer cmd(topo);
+        QsaSparseGatherKvConfig gc;
+        gc.n_kv_heads = 2;
+        gc.head_dim = 256;
+        gc.src_max_seq = 8192;
+        gc.dst_max_seq = 513;
+        gc.emit_end_barrier = false;
+        emit_qsa_indexed_gather_kv(cmd, gc, 12u, 4096u);
+        for (uint32_t c = 0; c < cmd.num_cores(); ++c) {
+            ASSERT_EQ(cmd.core(c).gdma_cmd_count(), 2u * gc.n_kv_heads);
+        }
+        bool rejected = false;
+        try {
+            emit_qsa_indexed_gather_kv(cmd, gc, 12u, 3u);
+        } catch (const std::invalid_argument&) { rejected = true; }
+        ASSERT_TRUE(rejected);
+        cmd.finalize();
+    }
+}
+
+TEST_CASE(qsa_compact_membership_matches_sort) {
+    std::mt19937 rand(3645);
+    constexpr uint32_t m = 17, pools = 39, k = 4, cap = 173;
+    std::vector<float> scores(m * pools);
+    std::vector<int32_t> ids(pools * k), tail(m * (k - 1));
+    for (auto& v : scores) v = (rand() % 5) ? float(rand() % 7) : -INFINITY;
+    for (auto& v : ids) v = int(rand() % cap) - 1;
+    for (auto& v : tail) v = int(rand() % cap) - 1;
+    for (uint32_t count : {1u, 2u, 8u}) {
+        const auto compact = qsa_select_top_k_groups(scores.data(), ids.data(), tail.data(),
+                                                     m, pools, k, 68, cap, count);
+        // No valid input reaches cap. A larger sentinel selects the sort fallback.
+        const auto sorted = qsa_select_top_k_groups(scores.data(), ids.data(), tail.data(),
+                                                    m, pools, k, 68, 1u << 24, count);
+        ASSERT_EQ(compact.size(), sorted.size());
+        for (size_t i = 0; i < compact.size(); ++i) {
+            ASSERT_TRUE(compact[i].cells == sorted[i].cells);
+            ASSERT_TRUE(compact[i].local_mask == sorted[i].local_mask);
+            ASSERT_EQ(compact[i].n_sel_aligned, sorted[i].n_sel_aligned);
+        }
+    }
+}
+
 TEST_CASE(qsa_indexer_emit_and_topk_selection) {
     for (const auto& topo : all_topologies()) {
         // Prep (M=1 and M=16, IMRoPE rotary_dim=64)
