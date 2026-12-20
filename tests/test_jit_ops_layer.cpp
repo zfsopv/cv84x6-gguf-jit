@@ -268,6 +268,46 @@ TEST_CASE(test_decode_rows_require_disjoint_writes_and_literal_masks) {
     ASSERT_EQ(detail::DecodeRows::make(2, 8, dst, nullptr, 6).rows, 0u);
 }
 
+TEST_CASE(test_unified_kv_holes_keep_logical_order_and_mask) {
+    constexpr uint16_t z = 0xfc00u;
+    const int32_t map[] = {2, 3, 7, 8, 0, 1, 9, -1};
+    const uint16_t mask[] = {0, z, 0, 0, 0, 0, 0, 0,
+                             0, z, 0, z, 0, 0, 0, z};
+    const std::vector<uint32_t> toks{0, 1, 2, 3};
+    auto make = [&] { return detail::PrefillRows::make(2, 4, 16, toks, map, mask, 4); };
+    auto p = make();
+    ASSERT_EQ(p.view.rows, 2u);
+    // The first request appended two tokens in lower cells. The second
+    // contains a repeated temporal coordinate and keeps physical order.
+    std::vector<int32_t> pos{1, 2, 2, 3, -1, -1, -1, 0, 1, 1};
+    p.view.chronological(pos, &p.columns);
+    ASSERT_TRUE(p.view.cells == std::vector<uint32_t>({7, 8, 2, 3, 0, 1, 9}));
+    ASSERT_TRUE(p.columns == std::vector<uint32_t>({2, 3, 0, 1, 0, 1, 2}));
+    float weights[256]{};
+    uint32_t indices[128]{};
+    p.fill(toks, mask, weights, 64, indices);
+    ASSERT_EQ(indices[0], 7u);
+    ASSERT_EQ(indices[12], 3u);
+    for (size_t r = 0; r < 4; ++r) {
+        for (size_t c = 0; c < 64; ++c) {
+            const bool visible = r < 2 ? c < 3 + r : (c < 3 && (c != 1 || r == 3));
+            ASSERT_TRUE(weights[r * 64 + c] == (visible ? 0.f : -1e9f));
+        }
+    }
+    auto original = make();
+    for (int32_t v : {-1, 2, 4, 100}) {
+        auto q = original;
+        pos[3] = v;
+        q.view.chronological(pos, &q.columns);
+        ASSERT_TRUE(q.view.cells == original.view.cells);
+        ASSERT_TRUE(q.columns == original.columns);
+    }
+    pos.resize(2);
+    auto q = original;
+    q.view.chronological(pos);
+    ASSERT_TRUE(q.view.cells == original.view.cells);
+}
+
 TEST_CASE(test_unified_kv_chunk_keeps_stream_columns_and_masks) {
     constexpr uint16_t z = 0xfc00u;
     int32_t map[] = {3, 4, 10, -1, 2, 6, 9, 15};

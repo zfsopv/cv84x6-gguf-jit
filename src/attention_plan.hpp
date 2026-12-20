@@ -53,6 +53,38 @@ struct DecodeRows {
     uint32_t rows = 0;
     uint32_t longest = 0;
 
+    // A new request can fill holes *before* an earlier physical prefix.
+    // Attention is mathematically permutation invariant, but the BF16 dot
+    // products and reductions are not. Restore serial order only for a
+    // complete permutation of [0,n). Unknown/restored or repeated positions
+    // (e.g. image patches) keep the order supplied by the graph. Never
+    // change membership or the physical addresses used for writes.
+    void chronological(const std::vector<int32_t>& positions, std::vector<uint32_t>* columns = nullptr) {
+        if (positions.empty()) return;
+        std::vector<uint32_t> index, scratch;
+        for (uint32_t s = 0; s < rows; ++s) {
+            const uint32_t begin = offsets[s], n = offsets[s + 1] - begin;
+            if (n < 2 || cells[begin + n - 1] >= positions.size()) continue;
+            uint32_t i = 0;
+            while (i < n && uint32_t(positions[cells[begin + i]]) == i) ++i;
+            if (i == n) continue;
+            index.assign(n, UINT32_MAX);
+            for (i = 0; i < n; ++i) {
+                const auto pos = uint32_t(positions[cells[begin + i]]);
+                if (pos >= n || index[pos] != UINT32_MAX) break;
+                index[pos] = i;
+            }
+            if (i != n) continue;
+            auto reorder = [&](std::vector<uint32_t>& v) {
+                scratch.resize(n);
+                for (uint32_t j = 0; j < n; ++j) scratch[j] = v[begin + index[j]];
+                std::copy_n(scratch.begin(), n, v.begin() + begin);
+            };
+            reorder(cells);
+            if (columns) reorder(*columns);
+        }
+    }
+
     static DecodeRows make(uint32_t batch, uint32_t max_seq, const int64_t* writes,
                            const uint16_t* mask, uint32_t stride,
                            const int32_t* map = nullptr, uint32_t slices = 1) {
