@@ -285,6 +285,8 @@ struct GqaAttentionConfig {
     // Nonzero reserves a separate fence between a single writer for each KV
     // head and all of its query readers. Read-only attention needs no fence.
     uint16_t kv_ready_msg_id = 0;
+    // Verified on every invocation: row r sees [0, kv_bucket - M + r].
+    bool causal_suffix = false;
 
     bool can_shard_queries(uint32_t cores) const {
         return !kv_write_only && n_streams && M / n_streams > 1u &&

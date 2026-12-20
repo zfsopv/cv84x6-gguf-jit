@@ -3627,6 +3627,7 @@ struct LlmPlanExecConfig {
     bool fa_per_token_kv_write = false;
     bool fa_per_stream_kv_read = false;
     std::vector<KvWriteRun> fa_kv_write_runs;
+    bool fa_causal_suffix = false;
     uint32_t gdn_n_seqs = 1;
     uint64_t gdn_conv_slot_stride = 0;
     uint64_t gdn_rec_slot_stride = 0;
@@ -3780,6 +3781,7 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
             tcfg.fa_kv_write_tags[s] = pcfg.fa_per_token_kv_write ? kMultiKvWriteTags[s] : kTagKvKWrite;
         }
         tcfg.fa_kv_write_runs = pcfg.fa_kv_write_runs;
+        tcfg.fa_causal_suffix = pcfg.fa_causal_suffix;
         tcfg.gdn_n_seqs = pcfg.gdn_n_seqs;
         tcfg.gdn_conv_slot_stride = pcfg.gdn_conv_slot_stride;
         tcfg.gdn_rec_slot_stride = pcfg.gdn_rec_slot_stride;
@@ -4553,6 +4555,7 @@ struct MoeAttnCbParams {
     bool fa_per_stream_kv_read = false;
     bool fa_per_token_kv_write = false;
     std::vector<KvWriteRun> fa_kv_write_runs;
+    bool fa_causal_suffix = false;
     uint32_t gdn_n_seqs = 1;
     uint64_t gdn_conv_slot_stride = 0;
     uint64_t gdn_rec_slot_stride = 0;
@@ -4628,6 +4631,7 @@ void fill_moe_attn_layer_cfg(const Cv84x6BackendContext& ctx,
     tcfg.fa_per_stream_kv_read = cb.fa_per_stream_kv_read;
     tcfg.fa_per_token_kv_write = cb.fa_per_token_kv_write;
     tcfg.fa_kv_write_runs = cb.fa_kv_write_runs;
+    tcfg.fa_causal_suffix = cb.fa_causal_suffix;
     for (uint32_t s = 0; s < GqaAttentionConfig::kMaxTagStreams; ++s) {
         tcfg.fa_kv_read_tags[s] = cb.fa_per_stream_kv_read ? kMoeMultiKvReadTags[s] : kTagKvKRead;
         tcfg.fa_kv_write_tags[s] = cb.fa_per_token_kv_write ? kMoeMultiKvWriteTags[s] : kTagKvKWrite;
@@ -7722,16 +7726,20 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             std::vector<uint32_t> tok_list(cur_M);
             for (uint32_t i = 0; i < cur_M; ++i) tok_list[i] = c0 + i;
             const uint32_t max_col = compute_max_active_kv_for_tokens(tok_list);
-            const uint32_t kv_bucket = choose_kv_bucket(max_col + 1u, max_seq);
+            const uint32_t kv_bucket = choose_kv_bucket(max_col + 1u, max_seq, cur_M >= 256u && !has_kv_rows);
+            const bool causal = !has_kv_rows && detail::causal_suffix(cur_M, cur_kv_start, kv_bucket,
+                has_kq_mask ? ctx.host_mask_f16.data() + static_cast<size_t>(c0) * mask_cols : nullptr, mask_cols);
             const uint64_t plan_key = g.structural_hash ^
                                       (static_cast<uint64_t>(cur_M) << 32) ^
                                       (static_cast<uint64_t>(kv_bucket) * 0x9e3779b97f4a7c15ULL) ^
                                       (static_cast<uint64_t>(gdn_fp32 ? 1u : 0u) << 56) ^
                                       (static_cast<uint64_t>(static_shexp ? 1u : 0u) << 57) ^
+                                      (static_cast<uint64_t>(causal) << 58) ^
                                       0x4D4F4550ULL;
 
             CachedMoePrefillAttnPlan* plan = nullptr;
             MoeAttnCbParams cb;
+            cb.fa_causal_suffix = causal;
             cb.gdn_n_seqs = 1u;
             cb.gdn_conv_slot_stride = gdn_conv4_slot_bytes;
             cb.gdn_rec_slot_stride = gdn_rec_slot_bytes;
@@ -9639,6 +9647,10 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
         const bool use_256_prefill_bucket = single_contiguous && !has_kv_rows && gdn_n_seqs == 1u;
         const uint32_t kv_bucket = choose_kv_bucket(max_active_col + 1u, max_seq, use_256_prefill_bucket);
 
+        const bool causal = use_256_prefill_bucket && !gdn_is_replay &&
+                            detail::causal_suffix(cur_M, runs.front().cell_offset, kv_bucket,
+                                has_kq_mask ? ctx.host_mask_f16.data() + static_cast<size_t>(c0) * mask_cols : nullptr,
+                                mask_cols);
         const bool chunk_rep_first = (c0 == 0u);
         const bool chunk_rep_last = (c0 + cur_M >= g.M);
         uint64_t chunk_rep_key = 0;
@@ -9655,7 +9667,7 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
         uint64_t plan_key = g.structural_hash ^
                             (static_cast<uint64_t>(cur_M) << 32) ^
                             (static_cast<uint64_t>(kv_bucket) * 0x9e3779b97f4a7c15ULL) ^
-                            chunk_rep_key;
+                            (static_cast<uint64_t>(causal) << 58) ^ chunk_rep_key;
         if (!single_contiguous) {
             plan_key ^= 0x52554E53ULL;
             for (const auto& r : runs) {
@@ -9683,6 +9695,7 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
                 pcfg.kv_bucket = kv_bucket;
                 pcfg.max_seq = max_seq;
                 pcfg.fuse_head = false;
+                pcfg.fa_causal_suffix = causal;
                 pcfg.gdn_n_seqs = (n_gdn_layers > 0 && cur_M == g.M) ? gdn_n_seqs : 1u;
                 pcfg.gdn_conv_slot_stride = gdn_conv4_slot_bytes;
                 pcfg.gdn_rec_slot_stride = gdn_rec_slot_bytes;
@@ -9715,6 +9728,7 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
                 pcfg.kv_bucket = kv_bucket;
                 pcfg.max_seq = max_seq;
                 pcfg.fuse_head = false;
+                pcfg.fa_causal_suffix = causal;
                 if (!single_contiguous) {
                     pcfg.fa_kv_write_runs = runs;
                 }

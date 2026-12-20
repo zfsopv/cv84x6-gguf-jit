@@ -86,6 +86,36 @@ TEST_CASE(test_noncontiguous_kv_write_ranges) {
     }
 }
 
+TEST_CASE(test_causal_suffix_requires_an_exact_mask) {
+    std::vector<uint16_t> mask(6 * 10, 0xfc00);
+    for (uint32_t r = 0; r < 6; ++r) {
+        for (uint32_t c = 0; c <= 2 + r; ++c) mask[r * 10 + c] = 0;
+    }
+    ASSERT_TRUE(detail::causal_suffix(6, 2, 8, mask.data(), 10));
+    ASSERT_TRUE(detail::causal_suffix(6, 2, 8, nullptr, 0));
+    ASSERT_TRUE(!detail::causal_suffix(6, 0, 8, mask.data(), 10));
+    ASSERT_TRUE(!detail::causal_suffix(6, 2, 8, mask.data(), 7));
+    ASSERT_TRUE(!detail::causal_suffix(6, 0, 4, nullptr, 0));
+    mask[3] = 0;
+    ASSERT_TRUE(!detail::causal_suffix(6, 2, 8, mask.data(), 10));
+    mask[3] = 0xfc00;
+    mask[54] = 0xbc00;
+    ASSERT_TRUE(!detail::causal_suffix(6, 2, 8, mask.data(), 10));
+
+    GqaAttentionConfig a;
+    a.M = 512;
+    a.kv_bucket = a.max_seq = 1024;
+    a.n_heads = a.n_kv_heads = 4;
+    MultiCoreCmdBuffer full, causal;
+    emit_gqa_attention_4core(full, a);
+    a.causal_suffix = true;
+    emit_gqa_attention_4core(causal, a);
+    for (uint32_t c = 0; c < 4; ++c) {
+        ASSERT_TRUE(causal.core(c).gdma_cmd_count() < full.core(c).gdma_cmd_count());
+        ASSERT_TRUE(causal.core(c).bdc_cmd_count() < full.core(c).bdc_cmd_count());
+    }
+}
+
 TEST_CASE(test_gqa_partial_kv_tile) {
     for (uint32_t m : {1u, 8u}) {
         uint32_t full = 0, extra = 0;

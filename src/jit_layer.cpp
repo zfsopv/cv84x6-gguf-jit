@@ -482,6 +482,7 @@ void emit_transformer_attn_and_resnorm_4core(MultiCoreCmdBuffer& cmd,
             attn.rms_eps = cfg.rms_eps;
             attn.n_streams = cfg.fa_n_streams;
             attn.per_token_kv_write = cfg.fa_per_token_kv_write;
+            attn.causal_suffix = cfg.fa_causal_suffix;
             attn.per_stream_kv_read = cfg.fa_per_stream_kv_read;
             for (uint32_t s = 0; s < GqaAttentionConfig::kMaxTagStreams; ++s) {
                 attn.kv_read_tags[s] = cfg.fa_kv_read_tags[s];

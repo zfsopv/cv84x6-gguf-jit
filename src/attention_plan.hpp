@@ -19,4 +19,23 @@ std::vector<KvWriteRun> kv_write_runs(uint32_t rows, CellAt cell_at) {
     return runs;
 }
 
+// This specialization is for an exact, contiguous causal suffix ending
+// at the bucket boundary. Prefix sharing, image spans and nonzero attention
+// biases must keep their supplied masks. nullptr denotes the implicit mask.
+inline bool causal_suffix(uint32_t rows, uint64_t cell, uint32_t bucket,
+                          const uint16_t* mask, uint32_t stride) {
+    if (rows <= 1 || rows > bucket || cell != bucket - rows) return false;
+    if (!mask) return true;
+    if (stride < bucket) return false;
+    for (uint32_t r = 0; r < rows; ++r) {
+        const uint32_t end = bucket - rows + r + 1;
+        uint32_t mismatch = 0;
+        for (uint32_t c = 0; c < end; ++c) mismatch |= mask[c];
+        for (uint32_t c = end; c < bucket; ++c) mismatch |= mask[c] ^ 0xfc00u; // FP16 -inf
+        if (mismatch) return false;
+        mask += stride;
+    }
+    return true;
+}
+
 } // namespace cv84x6::detail

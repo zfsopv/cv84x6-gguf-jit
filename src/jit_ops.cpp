@@ -2398,6 +2398,14 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                                         uint8_t r_tag_k, uint8_t r_tag_v) {
         const uint64_t kv_head_off = static_cast<uint64_t>(h_kv) * kv_head_stride_bytes;
 
+        // Preserve the original tile width and online reduction order.
+        // Only boundary tiles need a mask. Never read a fully hidden tile.
+        const bool causal = cfg.causal_suffix && cfg.n_streams == 1u &&
+                            !is_decode && cfg.M <= cfg.kv_bucket;
+        const uint32_t past = causal ? cfg.kv_bucket - cfg.M + q_row_off : 0u;
+        const uint32_t blocks = causal ? div_up(past + cur_bq, B_kv) : num_kv_blocks;
+        const uint32_t visible_blocks = causal ? (past + 1u) / B_kv : 0u;
+
         auto load_kv_and_mask = [&](uint32_t blk) {
             const uint32_t slot = blk & 1u;
             const uint32_t kv_off = blk * B_kv;
@@ -2413,6 +2421,7 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                             r_tag_v, cfg.offset_kv_v_read + kv_blk_byte_off, v_blk_bf_addr[slot]),
                 PatchRole::KvCacheV, PatchRole::None, cfg.slot_kv_v_read);
 
+            if (blk < visible_blocks) return;
             if (is_decode) {
                 uint64_t m_off_b = (static_cast<uint64_t>(q_row_off) * cfg.kv_bucket + kv_off) * 4ULL;
                 st.emit_dma_tensor(
@@ -2431,12 +2440,12 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
         // Prologue: prefetch block 0
         load_kv_and_mask(0);
 
-        for (uint32_t blk = 0; blk < num_kv_blocks; ++blk) {
+        for (uint32_t blk = 0; blk < blocks; ++blk) {
             const uint32_t width = block_width(blk);
             const uint32_t slot = blk & 1u;
 
             st.parallel_begin();
-            if (blk + 1 < num_kv_blocks) {
+            if (blk + 1 < blocks) {
                 load_kv_and_mask(blk + 1);
             }
 
@@ -2452,7 +2461,7 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
             if (is_decode) {
                 emit_ar_bcast_c(st, ArEuType::Add, TiuPrec::Fp32, cur_bq, width,
                                 s_f32_addr, s_f32_addr, mask_bc_addr);
-            } else {
+            } else if (blk >= visible_blocks) {
                 emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, cur_bq, width,
                             s_f32_addr, s_f32_addr, mask0_addr[slot]);
             }
@@ -2467,7 +2476,7 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                                    exp_t0_addr, exp_t1_addr, exp_t2_addr);
                 emit_reduce_w(st, ReduceEuType::Sum, TiuPrec::Fp32, cur_bq, width,
                               l_prev_addr, p_f32_addr);
-                if (num_kv_blocks > 1u) {
+                if (blocks > 1u) {
                     emit_ar_copy(st, TiuPrec::Fp32, cur_bq, 1, m_prev_addr, m_blk_addr);
                 }
                 emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, cur_bq, width, s_bf_addr, p_f32_addr);
