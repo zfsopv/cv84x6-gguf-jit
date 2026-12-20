@@ -2123,6 +2123,7 @@ struct CachedMoePrefillAttnPlan {
     std::vector<MultiCoreCmdBuffer> cb_tails;
     std::vector<UploadedCmdBuffer> shexp_cmds; // Static per-layer SharedExp (launched async before routing!)
     UploadedCmdBuffer head_cmd;                // Optional M=B batched OutputNorm + lm_head (for CB B=2..8)
+    std::vector<std::shared_ptr<const UploadedCmdBuffer>> q4_gdn_cmds;
     UploadedCmdBuffer q4_hc_init_cmd;          // Optional Qwen4 HcInit
     UploadedCmdBuffer q4_ple_cmd;              // Optional Qwen4 HcCombine(i-1)+PLE
     UploadedCmdBuffer q4_last_combine_cmd;     // Optional Qwen4 final HcCombine_ffn
