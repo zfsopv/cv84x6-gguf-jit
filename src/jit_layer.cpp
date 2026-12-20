@@ -304,6 +304,7 @@ void emit_transformer_attn_and_resnorm_4core(MultiCoreCmdBuffer& cmd,
             gdn.slot_rec_state = kSlotGdnRecState;
             gdn.offset_wy_const = cfg.neuron.gdn_wy_const;
             gdn.use_chunkwise_wy = cfg.gdn_chunkwise_wy;
+            gdn.serial_short = cfg.gdn_serial_short;
             gdn.n_seqs = cfg.gdn_n_seqs;
             gdn.conv_state_slot_stride = cfg.gdn_conv_slot_stride;
             gdn.rec_state_slot_stride = cfg.gdn_rec_slot_stride;

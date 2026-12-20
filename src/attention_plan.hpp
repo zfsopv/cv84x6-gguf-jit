@@ -21,6 +21,15 @@ std::vector<KvWriteRun> kv_write_runs(uint32_t rows, CellAt cell_at) {
     return runs;
 }
 
+// Each upstream slice is sorted in increasing physical cell order with a
+// trailing -1 pad. An isolated late arrival may still have gaps or an offset.
+inline bool displaced_slice(const int32_t* map, uint32_t stride) {
+    if (!map || !stride) return false;
+    if (map[0] != 0) return map[0] > 0;
+    const auto* end = std::partition_point(map, map + stride, [](int32_t cell) { return cell >= 0; });
+    return end[-1] != end - map - 1;
+}
+
 // A shared physical cache interleaves unrelated streams. Build a per-stream
 // view once per batch and use it at all attention layers. Keep the original
 // path for additive masks, shared writes (verify) or an invalid mapping.
@@ -33,7 +42,7 @@ struct DecodeRows {
     static DecodeRows make(uint32_t batch, uint32_t max_seq, const int64_t* writes,
                            const uint16_t* mask, uint32_t stride,
                            const int32_t* map = nullptr, uint32_t slices = 1) {
-        if (batch < 2 || batch > GqaAttentionConfig::kMaxTagStreams ||
+        if (!batch || batch > GqaAttentionConfig::kMaxTagStreams ||
             !writes || !mask || !stride || stride > max_seq || !slices || batch % slices ||
             stride > UINT32_MAX / batch) return {};
         DecodeRows plan;
@@ -93,7 +102,7 @@ struct PrefillRows {
     static PrefillRows make(uint32_t streams, uint32_t full_rows, uint32_t max_seq,
                             const std::vector<uint32_t>& tokens, const int32_t* map,
                             const uint16_t* mask, uint32_t stride) {
-        if (streams < 2 || streams > GqaAttentionConfig::kMaxTagStreams ||
+        if (!streams || streams > GqaAttentionConfig::kMaxTagStreams ||
             !stride || stride > max_seq || stride > UINT32_MAX / streams ||
             !map || !mask || !full_rows || full_rows % streams ||
             tokens.empty() || tokens.size() % streams) return {};

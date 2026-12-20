@@ -403,6 +403,7 @@ struct GdnCoreConfig {
     // Chunkwise WY prefill constants (uploaded once into tag_act at offset_wy_const)
     uint64_t offset_wy_const = 0;
     bool use_chunkwise_wy = true;   // Enabled automatically when use_chunkwise_wy && n_seq_tokens > 8
+    bool serial_short = false;      // Match single-token recurrence on short interactive tails
 
     // Continuous Batching / Multi-Slot persistent state indexing (M == n_seqs * n_seq_tokens)
     uint32_t n_seqs = 1;

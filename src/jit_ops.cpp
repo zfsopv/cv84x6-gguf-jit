@@ -3124,7 +3124,11 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
     const uint32_t replay_n_rep = cfg.gdn_is_replay ? cfg.gdn_replay_n_rep[0] : 0u;
     const bool replay_keep = cfg.gdn_is_replay && cfg.gdn_replay_keep;
     const uint32_t replay_n_pend = cfg.gdn_is_replay ? cfg.gdn_replay_n_pend : 0u;
-    const bool use_wy = cfg.use_chunkwise_wy && (n_seq_tokens > 8u) && !replay_keep;
+    // In continuous batching a short prompt may be split at different
+    // checkpoints. Match a chain of M=1 calls, including the state round
+    // trip at every step. Bound the unrolled program and leave MTP alone.
+    const bool serial = cfg.serial_short && n_seq_tokens <= 32u && !cfg.gdn_is_replay;
+    const bool use_wy = !serial && cfg.use_chunkwise_wy && (n_seq_tokens > 8u) && !replay_keep;
 
     uint32_t peak_lmem = 0;
 
@@ -4279,7 +4283,7 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
                                                            o_col, cfg.tag_act, o_off));
 
                             // Bit-exact BF16 round-trip between K+1 verify tokens matching M=1 decode!
-                            if (cfg.rec_state_bf16 && cfg.gdn_is_replay && tl + 1u < tok_loops) {
+                            if (cfg.rec_state_bf16 && (cfg.gdn_is_replay || serial) && tl + 1u < tok_loops) {
                                 emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, D, D, s_bf_tmp, s_mat);
                                 emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, D, D, s_mat, s_bf_tmp);
                             }

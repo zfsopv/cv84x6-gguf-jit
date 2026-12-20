@@ -3595,7 +3595,9 @@ bool try_materialize_pending_logits(Cv84x6BufferContext* bctx, uint64_t base_off
 static detail::DecodeRows compact_decode_rows(const Cv84x6BackendContext& ctx, uint32_t batch,
                                               uint32_t streams, uint32_t max_seq, uint32_t cols,
                                               bool mapped, uint32_t slices) {
-    if (batch < 2 || streams != 1 || !cols || env_flag("CV84X6_NO_COMPACT_KV")) return {};
+    if (streams != 1 || !cols ||
+        (batch == 1 && (!mapped || !detail::displaced_slice(ctx.host_kv_rows_buf.data(), cols))) ||
+        env_flag("CV84X6_NO_COMPACT_KV")) return {};
     return detail::DecodeRows::make(batch, max_seq, ctx.host_kidxs_buf.data(),
                                     ctx.host_mask_f16.data(), cols,
                                     mapped ? ctx.host_kv_rows_buf.data() : nullptr, slices);
@@ -3840,6 +3842,7 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
         tcfg.rms_eps = l.attn_norm_eps;
         tcfg.is_gdn = l.is_gdn;
         tcfg.gdn_chunkwise_wy = true;
+        tcfg.gdn_serial_short = env_flag("CV84X6_GDN_SERIAL_SHORT");
         tcfg.gdn_num_k_heads = l.gdn_num_k_heads;
         tcfg.gdn_num_v_heads = l.gdn_num_v_heads;
         tcfg.gdn_head_dim = l.gdn_head_dim;
@@ -4750,6 +4753,7 @@ void fill_moe_attn_layer_cfg(const Cv84x6BackendContext& ctx,
     tcfg.rms_eps = l.attn_norm_eps;
     tcfg.is_gdn = l.is_gdn;
     tcfg.gdn_chunkwise_wy = true;
+    tcfg.gdn_serial_short = env_flag("CV84X6_GDN_SERIAL_SHORT");
     tcfg.gdn_num_k_heads = l.gdn_num_k_heads;
     tcfg.gdn_num_v_heads = l.gdn_num_v_heads;
     tcfg.gdn_head_dim = l.gdn_head_dim;
@@ -7423,7 +7427,9 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
     }
 
     // Check single-stream contiguous layout
-    bool is_single_contiguous = (n_kv_streams == 1u);
+    bool is_single_contiguous = n_kv_streams == 1u &&
+        (!has_kv_rows || !detail::displaced_slice(ctx.host_kv_rows_buf.data(), mask_cols) ||
+         env_flag("CV84X6_NO_COMPACT_KV"));
     if (is_single_contiguous) {
         const int64_t k0 = ctx.host_kidxs_buf[0];
         for (uint32_t m = 1; m < g.M; ++m) {

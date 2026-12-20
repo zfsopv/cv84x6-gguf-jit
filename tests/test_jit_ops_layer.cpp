@@ -103,6 +103,13 @@ TEST_CASE(test_noncontiguous_kv_write_ranges) {
 }
 
 TEST_CASE(test_decode_rows_require_disjoint_writes_and_literal_masks) {
+    int32_t contiguous[] = {0, 1, 2, -1};
+    ASSERT_TRUE(!detail::displaced_slice(contiguous, 4));
+    ASSERT_TRUE(!detail::displaced_slice(contiguous, 3));
+    ASSERT_TRUE(!detail::displaced_slice(contiguous + 3, 1));
+    ASSERT_TRUE(detail::displaced_slice(contiguous + 1, 3));
+    contiguous[2] = 7;
+    ASSERT_TRUE(detail::displaced_slice(contiguous, 4));
     constexpr uint16_t off = 0xfc00u;
     int64_t dst[] = {4, 3};
     uint16_t mask[] = {0, off, 0, off, 0, off, 0, 0, off, 0, off, off};
@@ -807,6 +814,27 @@ TEST_CASE(test_qwen35_gdn_and_gated_fa_32layer_patch_and_single_launch) {
     auto payload = build_multi_fullnet_payload(req);
     ASSERT_TRUE(payload.size() > 3000u);
     ASSERT_TRUE(payload.size() <= kMaxMultiFullnetPayloadBytes);
+}
+
+TEST_CASE(test_short_gdn_matches_decode_state_round_trips_only_within_bound) {
+    auto ops = [](uint32_t m, bool serial, bool bf16) {
+        MultiCoreCmdBuffer cmd;
+        GdnCoreConfig cfg;
+        cfg.M = m;
+        cfg.num_k_heads = cfg.num_v_heads = 4;
+        cfg.head_dim = 128;
+        cfg.conv_kernel = 4;
+        cfg.serial_short = serial;
+        cfg.rec_state_bf16 = bf16;
+        ASSERT_TRUE(emit_gdn_core_4core(cmd, cfg) <= kLaneSize);
+        return cmd.core(0).bdc_cmd_count();
+    };
+    for (bool bf16 : {false, true}) {
+        ASSERT_EQ(ops(1, false, bf16), ops(1, true, bf16));
+        ASSERT_EQ(ops(33, false, bf16), ops(33, true, bf16));
+        ASSERT_EQ(ops(4, true, bf16), ops(4, false, bf16) + (bf16 ? 6u : 0u));
+        ASSERT_TRUE(ops(13, true, bf16) != ops(13, false, bf16));
+    }
 }
 
 TEST_CASE(test_gdn_bf16_state_and_multistream_fa_decode) {

@@ -199,6 +199,7 @@ struct TransformerLayerConfig {
     // GDN layer configuration (when is_gdn == true)
     bool is_gdn = false;
     bool gdn_chunkwise_wy = true;
+    bool gdn_serial_short = false;
     bool gdn_alpha_is_bf16 = false; // True when ssm_alpha.weight is BF16/F32 (converted to BF16)
     bool gdn_beta_is_bf16 = false;  // True when ssm_beta.weight is BF16/F32 (converted to BF16)
     uint8_t gdn_aux_bf16_tag = 16;  // Tag for BF16-converted GDN aux weights (alpha/beta/conv_w)
