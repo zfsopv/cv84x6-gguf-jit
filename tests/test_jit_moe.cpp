@@ -259,6 +259,42 @@ TEST_CASE(emit_moe_ffn_decode_4core_sparse_active_only) {
     }
 }
 
+TEST_CASE(prefill_indexed_rows_keep_compute_while_removing_token_dmas) {
+    for (const uint32_t m : {32u, 67u}) {
+        MoeRoutingParams rp;
+        rp.n_experts = 16;
+        rp.top_k = 4;
+        std::vector<float> logits(m * rp.n_experts);
+        for (uint32_t i = 0; i < logits.size(); ++i) logits[i] = static_cast<float>((i * 17) % 13);
+        auto route = moe_route_tokens(logits.data(), m, rp, false, nullptr, 64);
+        MoeFfnPrefillConfig cfg;
+        cfg.M = m;
+        cfg.hidden_size = 2048;
+        cfg.ffn_exp_size = 512;
+        cfg.vectorize_scatter_64lane = true;
+        const auto s = plan_moe_scratch_layout(m, 2048, 512, rp.top_k);
+        ASSERT_TRUE(s.gather_tok >= s.routing_w_t + m * rp.top_k * sizeof(float));
+        ASSERT_TRUE(s.scatter_t >= s.gather_tok + m * rp.top_k * sizeof(uint32_t));
+        ASSERT_TRUE(s.router_scores >= s.scatter_t + m * rp.top_k * sizeof(uint32_t));
+        cfg.offset_packed_in = s.packed_in;
+        cfg.offset_packed_swiglu = s.packed_swiglu;
+        cfg.offset_packed_out = s.packed_out;
+        cfg.offset_routing_w_t = s.routing_w_t;
+        for (uint32_t width : {1u, 2u, 4u}) {
+            MultiCoreCmdBuffer ref(width), indexed(width);
+            emit_moe_ffn_prefill_4core(ref, cfg, route);
+            auto via_rows = cfg;
+            via_rows.offset_gather_tok = s.gather_tok;
+            via_rows.offset_scatter_t = s.scatter_t;
+            emit_moe_ffn_prefill_4core(indexed, via_rows, route);
+            for (uint32_t c = 0; c < width; ++c) {
+                ASSERT_EQ(indexed.core(c).bdc_cmd_count(), ref.core(c).bdc_cmd_count());
+                ASSERT_TRUE(indexed.core(c).gdma_cmd_count() + m * rp.top_k / width < ref.core(c).gdma_cmd_count());
+            }
+        }
+    }
+}
+
 TEST_CASE(emit_moe_ffn_prefill_4core_bucketed_sparse) {
     // 1. Qwen3.6-35B-A3B Prefill (M=32, E=256, top_k=8, W4/W4/W5 + gated shared expert)
     {

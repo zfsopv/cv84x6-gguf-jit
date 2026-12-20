@@ -4510,6 +4510,42 @@ MoeDecodeMode parse_moe_decode_mode() {
     return MoeDecodeMode::ZeroBubble;
 }
 
+// One permutation describes the gather into expert-major order, the
+// inverse permutation and the FP32 weights are token-major per output term.
+void upload_moe_routes(Cv84x6BackendContext& ctx, const MoeRouteResult& route, uint64_t base,
+                       const MoeScratchLayout& layout, MoeFfnPrefillConfig& pc) {
+    const uint32_t M = route.M, K = route.top_k;
+    const size_t bytes = static_cast<size_t>(M) * K * sizeof(float);
+    const bool mapped = ctx.opt_mmap_ion && ctx.neuron_ion.is_mapped();
+    const bool gather = mapped && M >= 8u && !env_flag("CV84X6_MOE_NO_INDEX_GATHER");
+    const bool scatter = mapped && M >= 8u && !env_flag("CV84X6_MOE_NO_INDEX_SCATTER");
+    auto* mem = mapped ? static_cast<uint8_t*>(ctx.neuron_ion.map()) + base : nullptr;
+    std::vector<float> host;
+    if (!mapped) host.resize(static_cast<size_t>(M) * K);
+    auto* weights = mapped ? reinterpret_cast<float*>(mem + layout.routing_w_t) : host.data();
+    auto* rows = scatter ? reinterpret_cast<uint32_t*>(mem + layout.scatter_t) : nullptr;
+    for (uint32_t k = 0; k < K; ++k) {
+        for (uint32_t m = 0; m < M; ++m) {
+            const size_t out = static_cast<size_t>(k) * M + m;
+            const size_t in = static_cast<size_t>(m) * K + k;
+            weights[out] = route.expert_weights[in];
+            if (rows) rows[out] = route.scatter_pos[in];
+        }
+    }
+    pc.offset_routing_w_t = base + layout.routing_w_t;
+    if (gather) {
+        std::memcpy(mem + layout.gather_tok, route.gather_tok.data(), bytes);
+        pc.offset_gather_tok = base + layout.gather_tok;
+    }
+    if (scatter) pc.offset_scatter_t = base + layout.scatter_t;
+    if (mapped) {
+        const size_t last = scatter ? layout.scatter_t : (gather ? layout.gather_tok : layout.routing_w_t);
+        ctx.neuron_ion.flush(pc.offset_routing_w_t, last - layout.routing_w_t + bytes);
+    } else {
+        ctx.neuron_ion.upload(host.data(), bytes, pc.offset_routing_w_t);
+    }
+}
+
 // Shared experts use the same weight planes and scratch addresses for
 // batched decode, ordinary prefill and HC/QSA graphs.
 MoeFfnPrefillConfig shared_expert_config(const MatchedLlmGraph& g, size_t i,
@@ -7511,28 +7547,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             pc.offset_shexp_out = moe_base + plan->moe_scratch.shexp_out;
             pc.offset_shexp_gate_f = moe_base + plan->moe_scratch.shexp_gate_f;
             if (vec_s4 && cur_M >= 8u && !env_flag("CV84X6_MOE_NO_BATCH_SCATTER")) {
-                const uint64_t rwt_off = moe_base + plan->moe_scratch.routing_w_t;
-                const size_t rwt_bytes = static_cast<size_t>(cur_M) * route.top_k * sizeof(float);
-                if (mapped_neuron) {
-                    auto* dst = reinterpret_cast<float*>(mapped_neuron + rwt_off);
-                    for (uint32_t k = 0; k < route.top_k; ++k) {
-                        float* row_k = dst + static_cast<size_t>(k) * cur_M;
-                        for (uint32_t m = 0; m < cur_M; ++m) {
-                            row_k[m] = route.expert_weights[static_cast<size_t>(m) * route.top_k + k];
-                        }
-                    }
-                    ctx.neuron_ion.flush(rwt_off, rwt_bytes);
-                } else {
-                    std::vector<float> rwt_host(static_cast<size_t>(cur_M) * route.top_k);
-                    for (uint32_t k = 0; k < route.top_k; ++k) {
-                        for (uint32_t m = 0; m < cur_M; ++m) {
-                            rwt_host[static_cast<size_t>(k) * cur_M + m] =
-                                route.expert_weights[static_cast<size_t>(m) * route.top_k + k];
-                        }
-                    }
-                    ctx.neuron_ion.upload(rwt_host.data(), rwt_bytes, rwt_off);
-                }
-                pc.offset_routing_w_t = rwt_off;
+                upload_moe_routes(ctx, route, moe_base, plan->moe_scratch, pc);
             }
             pc.emit_shared_expert = !launched_static_sh;
             pc.vectorize_scatter_64lane = vec_s4;

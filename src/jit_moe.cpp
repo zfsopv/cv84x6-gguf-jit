@@ -5101,7 +5101,24 @@ uint32_t emit_moe_ffn_prefill_4core(
         if (cfg.emit_stage1_gather) {
             const uint32_t pb = p_start[c];
             const uint32_t pl = p_len[c];
-            for (uint32_t off = 0; off < pl; off += s1_batch_rows) {
+            // The routing permutation is shared by all H columns. A single
+            // DDR-to-DDR gather per core avoids O(M * top_k) scalar DMAs.
+            const bool indexed = cfg.offset_gather_tok != UINT64_MAX && H <= UINT16_MAX;
+            if (indexed && pl) {
+                DmaGatherDesc d;
+                d.src_data_format = DmaFormat::Bf16;
+                d.src_hstride = d.dst_hstride = d.src_wsize = d.dst_wsize = static_cast<uint16_t>(H);
+                d.src_hsize = cfg.M;
+                d.dst_hsize = d.index_hsize = pl;
+                d.src_cstride = H * cfg.M;
+                d.dst_cstride = H * pl;
+                d.index_cstride = pl;
+                d.src_addr = make_tagged_addr(cfg.tag_act, cfg.offset_norm_x);
+                d.dst_addr = make_tagged_addr(cfg.tag_act, cfg.offset_packed_in + uint64_t(pb) * H * 2);
+                d.index_addr = make_tagged_addr(cfg.tag_act, cfg.offset_gather_tok + uint64_t(pb) * 4);
+                st.emit_dma_gather(d);
+            }
+            for (uint32_t off = 0; !indexed && off < pl; off += s1_batch_rows) {
                 const uint32_t cur_b = std::min(s1_batch_rows, pl - off);
                 dma_tmp = s1_s2l_16;
                 for (uint32_t r = 0; r < cur_b; ++r) {
@@ -5254,17 +5271,38 @@ uint32_t emit_moe_ffn_prefill_4core(
 
                     auto load_term_batch = [&](uint32_t term_idx, uint32_t buf) {
                         if (term_idx < route.top_k) {
-                            dma_tmp = br.s2l_row[buf];
-                            for (uint32_t r = 0; r < cur_nb; ++r) {
-                                const uint32_t p =
-                                    route.scatter_pos[static_cast<size_t>(m_abs + r) * route.top_k + term_idx];
-                                patch_dma_addr64(dma_tmp.data(), false,
-                                                 make_tagged_addr(cfg.tag_act,
-                                                                  cfg.offset_packed_out +
-                                                                      static_cast<uint64_t>(p) * H * 2ULL));
-                                patch_dma_addr64(dma_tmp.data(), true,
-                                                 make_lmem_dma_addr(br.v_tmpbf[buf] + r * w_lane_bf_bytes));
-                                st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
+                            if (cfg.offset_scatter_t != UINT64_MAX && H <= UINT16_MAX) {
+                                // Distribute each row over the same 16 local lanes
+                                // as the scalar path. Reduction order is unchanged.
+                                DmaGatherDesc d;
+                                d.src_data_format = DmaFormat::Bf16;
+                                d.src_csize = d.dst_csize = kNpuNum;
+                                d.src_cstride = w_lane;
+                                d.src_hstride = static_cast<uint16_t>(H);
+                                d.src_hsize = P;
+                                d.src_wsize = d.dst_wsize = static_cast<uint16_t>(w_lane);
+                                d.dst_hsize = d.index_hsize = cur_nb;
+                                d.dst_cstride = cur_nb * w_lane_bf_eu;
+                                d.dst_hstride = static_cast<uint16_t>(w_lane_bf_eu);
+                                d.index_cstride = cur_nb;
+                                d.src_addr = make_tagged_addr(cfg.tag_act, cfg.offset_packed_out);
+                                d.dst_addr = make_lmem_dma_addr(br.v_tmpbf[buf]);
+                                d.index_addr = make_tagged_addr(cfg.tag_act,
+                                    cfg.offset_scatter_t + (uint64_t(term_idx) * cfg.M + m_abs) * 4);
+                                st.emit_dma_gather(d);
+                            } else {
+                                dma_tmp = br.s2l_row[buf];
+                                for (uint32_t r = 0; r < cur_nb; ++r) {
+                                    const uint32_t p =
+                                        route.scatter_pos[static_cast<size_t>(m_abs + r) * route.top_k + term_idx];
+                                    patch_dma_addr64(dma_tmp.data(), false,
+                                                     make_tagged_addr(cfg.tag_act,
+                                                                      cfg.offset_packed_out +
+                                                                          static_cast<uint64_t>(p) * H * 2ULL));
+                                    patch_dma_addr64(dma_tmp.data(), true,
+                                                     make_lmem_dma_addr(br.v_tmpbf[buf] + r * w_lane_bf_bytes));
+                                    st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
+                                }
                             }
                             dma_tmp = br.s2l_w[buf];
                             patch_dma_addr64(dma_tmp.data(), false,
@@ -5554,6 +5592,10 @@ MoeScratchLayout plan_moe_scratch_layout(uint32_t M,
         l.shexp_gate_f = alloc_bytes(static_cast<size_t>(M) * sizeof(float));
     }
     l.routing_w_t = alloc_bytes(static_cast<size_t>(P) * sizeof(float));
+    if (M >= 8u) {
+        l.gather_tok = alloc_bytes(static_cast<size_t>(P) * sizeof(uint32_t));
+        l.scatter_t = alloc_bytes(static_cast<size_t>(P) * sizeof(uint32_t));
+    }
     l.router_scores = alloc_bytes(4096u); // Up to 1024 experts F32
     l.top_idx_eu = alloc_bytes(static_cast<size_t>(std::max<uint32_t>(top_k, 16u)) * kEuBytes);
     l.top_w_eu = alloc_bytes(static_cast<size_t>(std::max<uint32_t>(top_k, 16u)) * kEuBytes);

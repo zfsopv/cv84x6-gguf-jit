@@ -430,6 +430,8 @@ struct MoeFfnPrefillConfig {
     uint64_t offset_shexp_swiglu = 0; // Scratch [M, ffn_shexp_size] BF16
     uint64_t offset_shexp_out = 0;    // Scratch [M, hidden] BF16
     uint64_t offset_shexp_gate_f = 0; // Scratch [M] F32
+    uint64_t offset_gather_tok = UINT64_MAX; // [M * top_k] U32 -> token in norm_x
+    uint64_t offset_scatter_t = UINT64_MAX;  // [top_k, M] U32 -> row in packed_out
     uint64_t offset_routing_w_t = UINT64_MAX; // Optional [top_k, M] F32 transposed routing weights for N-batched Stage 4!
 
     // Wave-split & optimization toggles (defaults = full single-wave with all opts ON)
@@ -478,6 +480,8 @@ struct MoeScratchLayout {
     uint64_t shexp_swiglu = 0;  // [M, ffn_shexp] BF16
     uint64_t shexp_out = 0;     // [M, hidden] BF16 (M > 1)
     uint64_t shexp_gate_f = 0;  // [M] F32
+    uint64_t gather_tok = 0;    // [M * top_k] U32
+    uint64_t scatter_t = 0;     // [top_k, M] U32
     uint64_t routing_w_t = 0;   // [top_k, M] F32 transposed routing weights for batched Stage 4
     uint64_t router_scores = 0; // [max_E] F32 on-chip router scores (M=1 1-launch)
     uint64_t top_idx_eu = 0;    // [top_k * 8] U32 on-chip Top-K indices (M=1 1-launch)

@@ -2675,29 +2675,6 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                                       : aux.layers[i].exp_probs_b_host.data();
             MoeRouteResult route = moe_route_tokens(scores_ptr, M, rp, probs_on_npu, bias_p, 2048u);
 
-            if (vec_s4) {
-                const size_t rtb = static_cast<size_t>(l.moe.top_k) * M * sizeof(float);
-                if (ctx.opt_mmap_ion && ctx.neuron_ion.is_mapped()) {
-                    auto* dst = reinterpret_cast<float*>(
-                        static_cast<uint8_t*>(ctx.neuron_ion.map()) + moe_base + mscratch.routing_w_t);
-                    for (uint32_t k = 0; k < l.moe.top_k; ++k) {
-                        float* row_k = dst + static_cast<size_t>(k) * M;
-                        for (uint32_t m = 0; m < M; ++m) {
-                            row_k[m] = route.expert_weights[static_cast<size_t>(m) * l.moe.top_k + k];
-                        }
-                    }
-                    ctx.neuron_ion.flush(static_cast<size_t>(moe_base + mscratch.routing_w_t), rtb);
-                } else {
-                    std::vector<float> rw_t(static_cast<size_t>(l.moe.top_k) * M);
-                    for (uint32_t m = 0; m < M; ++m) {
-                        for (uint32_t k = 0; k < l.moe.top_k; ++k) {
-                            rw_t[static_cast<size_t>(k) * M + m] = route.expert_weights[static_cast<size_t>(m) * l.moe.top_k + k];
-                        }
-                    }
-                    ctx.neuron_ion.upload(rw_t.data(), rtb, static_cast<size_t>(moe_base + mscratch.routing_w_t));
-                }
-            }
-
             MoeFfnPrefillConfig pc;
             pc.M = M;
             pc.hidden_size = g.hidden_size;
@@ -2735,7 +2712,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
             pc.offset_shexp_swiglu = moe_base + mscratch.shexp_swiglu;
             pc.offset_shexp_out = moe_base + mscratch.shexp_out;
             pc.offset_shexp_gate_f = moe_base + mscratch.shexp_gate_f;
-            if (vec_s4) pc.offset_routing_w_t = moe_base + mscratch.routing_w_t;
+            if (vec_s4) upload_moe_routes(ctx, route, moe_base, mscratch, pc);
             pc.emit_shared_expert = !launched_sh;
             pc.vectorize_scatter_64lane = vec_s4;
             pc.cross_bucket_zero_bubble = cb_zb;
@@ -3342,30 +3319,6 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                                   : aux.layers[i].exp_probs_b_host.data();
         MoeRouteResult route = moe_route_tokens(rscores.data(), M, rp, probs_on_npu, bias_p, 2048u);
 
-        // Upload transposed routing weights [top_k, M] F32 for vectorized 64-lane Stage 4 scatter-reduce!
-        if (vec_s4) {
-            const size_t rtb = static_cast<size_t>(l.moe.top_k) * M * sizeof(float);
-            if (ctx.opt_mmap_ion && ctx.neuron_ion.is_mapped()) {
-                auto* dst = reinterpret_cast<float*>(
-                    static_cast<uint8_t*>(ctx.neuron_ion.map()) + moe_base + mscratch.routing_w_t);
-                for (uint32_t k = 0; k < l.moe.top_k; ++k) {
-                    float* row_k = dst + static_cast<size_t>(k) * M;
-                    for (uint32_t m = 0; m < M; ++m) {
-                        row_k[m] = route.expert_weights[static_cast<size_t>(m) * l.moe.top_k + k];
-                    }
-                }
-                ctx.neuron_ion.flush(static_cast<size_t>(moe_base + mscratch.routing_w_t), rtb);
-            } else {
-                std::vector<float> rw_t(static_cast<size_t>(l.moe.top_k) * M);
-                for (uint32_t m = 0; m < M; ++m) {
-                    for (uint32_t k = 0; k < l.moe.top_k; ++k) {
-                        rw_t[static_cast<size_t>(k) * M + m] = route.expert_weights[static_cast<size_t>(m) * l.moe.top_k + k];
-                    }
-                }
-                ctx.neuron_ion.upload(rw_t.data(), rtb, static_cast<size_t>(moe_base + mscratch.routing_w_t));
-            }
-        }
-
         // Emit Bucketed MoE FFN via 4-thread direct-mapped-ION + 2-Wave Async Overlap!
         // (HcCombine_ffn is fused at the start of layer i+1, or after the loop for layer n_layers-1.)
         {
@@ -3406,7 +3359,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
             pc.offset_shexp_swiglu = moe_base + mscratch.shexp_swiglu;
             pc.offset_shexp_out = moe_base + mscratch.shexp_out;
             pc.offset_shexp_gate_f = moe_base + mscratch.shexp_gate_f;
-            if (vec_s4) pc.offset_routing_w_t = moe_base + mscratch.routing_w_t;
+            if (vec_s4) upload_moe_routes(ctx, route, moe_base, mscratch, pc);
             pc.vectorize_scatter_64lane = vec_s4;
             pc.cross_bucket_zero_bubble = cb_zb;
             pc.fuse_residual_add = false;
