@@ -348,6 +348,7 @@ TEST_CASE(test_gqa_partial_kv_tile) {
         for (uint32_t rows : {2048u, 2112u, 2176u, 2240u, 2304u}) {
             MultiCoreCmdBuffer cmd(1);
             GqaAttentionConfig a;
+            a.prefill_head_tile = 1; // Count transfers per head.
             a.M = m;
             a.kv_bucket = a.max_seq = rows;
             a.n_heads = 16;
@@ -368,10 +369,45 @@ TEST_CASE(test_gqa_partial_kv_tile) {
     }
 }
 
+TEST_CASE(short_gqa_uses_one_kv_sweep_per_head_tile) {
+    for (uint32_t cores : {1u, 2u, 4u}) {
+        for (uint32_t tokens : {2u, 3u, 5u, 8u, 16u, 17u, 31u, 32u}) {
+            GqaAttentionConfig a;
+            a.M = tokens;
+            a.n_heads = 16;
+            a.n_kv_heads = 2;
+            a.head_dim = 256;
+            a.skip_kv_write = true;
+            a.attn_output_gate = true;
+            a.emit_end_barrier = false;
+            auto transfers = [&](uint32_t rows, uint32_t heads) {
+                a.prefill_head_tile = heads;
+                a.kv_bucket = a.max_seq = rows;
+                MultiCoreCmdBuffer cmd(cores, 4 - cores);
+                ASSERT_TRUE(emit_gqa_attention_4core(cmd, a) <= kLaneSize);
+                uint32_t total = 0;
+                for (uint32_t i = 0; i < cores; ++i) {
+                    ASSERT_TRUE(cmd.core(i).gdma_cmd_count() > 0u);
+                    total += cmd.core(i).gdma_cmd_count();
+                }
+                return total;
+            };
+            const auto packed = transfers(2112u, 8u);
+            ASSERT_TRUE(packed < transfers(2112u, 1u));
+            if (tokens == 8u) {
+                // Tail consumes two KV commands and two mask broadcasts
+                // (8 lanes each), per reader of a physical KV head.
+                ASSERT_EQ(packed - transfers(2048u, 8u), 4u * std::max(2u, cores));
+            }
+        }
+    }
+}
+
 TEST_CASE(test_read_only_gqa_splits_query_heads) {
     for (uint32_t heads : {6u, 16u}) {
         MultiCoreCmdBuffer cmd(4);
         GqaAttentionConfig a;
+        a.prefill_head_tile = 1; // Isolate the sharding schedule.
         a.M = 8;
         a.kv_bucket = a.max_seq = 2112;
         a.n_heads = heads;
@@ -430,6 +466,7 @@ TEST_CASE(test_gqa_one_writer_per_sharded_head) {
     for (uint32_t cores : {2u, 4u}) {
         for (uint32_t kv : {1u, 2u}) {
             GqaAttentionConfig a;
+            a.prefill_head_tile = 1; // Same work per reader before folding.
             a.M = 18;
             a.n_streams = 2;
             a.kv_bucket = a.max_seq = 320;

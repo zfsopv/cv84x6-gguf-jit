@@ -305,6 +305,9 @@ struct GqaAttentionConfig {
     // Maximum number of independent query rows to process per KV load.
     // 64 uses the original layout. Does not change the reduction tile.
     uint32_t prefill_query_tile = 256;
+    // Fold independent query heads into the row dimension on short
+    // prompts. Set to 1 to compare with the one-head-per-tile schedule.
+    uint32_t prefill_head_tile = 8;
 
     bool can_shard_queries(uint32_t cores) const {
         return !kv_write_only && n_streams && M / n_streams > 1u &&
