@@ -287,6 +287,9 @@ struct GqaAttentionConfig {
     uint16_t kv_ready_msg_id = 0;
     // Verified on every invocation: row r sees [0, kv_bucket - M + r].
     bool causal_suffix = false;
+    // Maximum number of independent query rows to process per KV load.
+    // 64 uses the original layout. Does not change the reduction tile.
+    uint32_t prefill_query_tile = 256;
 
     bool can_shard_queries(uint32_t cores) const {
         return !kv_write_only && n_streams && M / n_streams > 1u &&

@@ -278,6 +278,34 @@ TEST_CASE(test_gqa_flash_attention_decode_and_prefill) {
     }
 }
 
+TEST_CASE(prefill_flash_shares_scratch_without_retiling_kv) {
+    for (uint32_t cores : {1u, 2u, 4u}) {
+        for (uint32_t width : {128u, 256u}) {
+            for (bool causal : {false, true}) {
+                GqaAttentionConfig cfg;
+                cfg.M = 513;       // final Q row must run independently
+                cfg.head_dim = width;
+                cfg.n_heads = 4;
+                cfg.n_kv_heads = 2;
+                cfg.max_seq = 2048;
+                cfg.kv_bucket = 1088; // four full blocks and a 64-column tail
+                cfg.attn_output_gate = width == 256;
+                cfg.rotary_dim = cfg.attn_output_gate ? 64 : width;
+                cfg.causal_suffix = causal;
+                cfg.kv_ready_msg_id = 0x1b;
+                MultiCoreCmdBuffer compact(cores), original(cores);
+                ASSERT_TRUE(emit_gqa_attention_4core(compact, cfg) <= kLaneSize);
+                cfg.prefill_query_tile = 64;
+                ASSERT_TRUE(emit_gqa_attention_4core(original, cfg) <= kLaneSize);
+                for (uint32_t c = 0; c < cores; ++c) {
+                    ASSERT_TRUE(compact.core(c).gdma_cmd_count() < original.core(c).gdma_cmd_count());
+                    ASSERT_TRUE(compact.core(c).bdc_cmd_count() < original.core(c).bdc_cmd_count());
+                }
+            }
+        }
+    }
+}
+
 TEST_CASE(test_rope_and_causal_mask_buffer) {
     const uint32_t M = 4, D = 128, kv = 64;
     auto layout = plan_rope_mask_layout(M, D, kv);

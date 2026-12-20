@@ -2248,6 +2248,13 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
     const uint32_t rope_cache_n = is_decode ? cfg.n_streams : 1u;
     uint32_t B_q = is_decode ? gqa : std::min<uint32_t>(n_tps, 64u);
     uint32_t B_kv = std::min<uint32_t>(cfg.kv_bucket, 256u);
+    // The prefill phases run serially: QK norm + RoPE, then online
+    // attention, then the optional gate. A wider tile can use the five
+    // FP32 score/exp buffers for norm and gate scratch between phases.
+    // Keep every DMA ping-pong buffer, the query and the accumulator live.
+    auto shared_scratch = [&](uint32_t bq, uint32_t bkv) {
+        return !is_decode && bq > 64u && bkv >= D;
+    };
     auto calc_fa_lmem = [&](uint32_t bq, uint32_t bkv) -> uint32_t {
         uint32_t cur = 0;
         auto add = [&](uint32_t sz) { cur += align64(sz); };
@@ -2268,8 +2275,10 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
             }
         }
         add(lmem_tensor_bytes(bq, D, TiuPrec::Bf16));
-        add(lmem_tensor_bytes(bq, D, TiuPrec::Fp32));
-        add(lmem_tensor_bytes(bq, D, TiuPrec::Fp32));
+        if (!shared_scratch(bq, bkv)) {
+            add(lmem_tensor_bytes(bq, D, TiuPrec::Fp32));
+            add(lmem_tensor_bytes(bq, D, TiuPrec::Fp32));
+        }
         add(lmem_tensor_bytes(bq, half_R, TiuPrec::Fp32));
         add(lmem_tensor_bytes(bq, half_R, TiuPrec::Fp32));
         // Double-buffered K_blk[2], V_blk[2], mask0[2] for full GDMA/BDC overlap!
@@ -2285,10 +2294,12 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
         if (is_decode) add(lmem_tensor_bytes(kNpuNum, bkv, TiuPrec::Fp32));
         add(lmem_tensor_bytes(bq, D, TiuPrec::Fp32));
         add(lmem_tensor_bytes(bq, D, TiuPrec::Bf16));
-        add(lmem_tensor_bytes(bq, D, TiuPrec::Fp32));
-        if (cfg.attn_output_gate) {
+        if (!shared_scratch(bq, bkv)) {
             add(lmem_tensor_bytes(bq, D, TiuPrec::Fp32));
-            add(lmem_tensor_bytes(bq, D, TiuPrec::Fp32));
+            if (cfg.attn_output_gate) {
+                add(lmem_tensor_bytes(bq, D, TiuPrec::Fp32));
+                add(lmem_tensor_bytes(bq, D, TiuPrec::Fp32));
+            }
         }
         for (int i = 0; i < 9; ++i) add(lmem_tensor_bytes(bq, 1, TiuPrec::Fp32));
         return cur;
@@ -2297,6 +2308,20 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
     if (!is_decode) {
         while (calc_fa_lmem(B_q, B_kv) > kLaneSize && B_q > 16u) B_q = std::max<uint32_t>(16u, B_q / 2u);
     }
+
+    // Pick the original KV block width first. Widen only along independent
+    // queries, keeping dot products, softmax reductions and tail widths intact.
+    if (!is_decode && n_tps > 64u) {
+        for (uint32_t limit : {256u, 128u}) {
+            uint32_t rows = std::min(n_tps, limit);
+            if (rows > cfg.prefill_query_tile || rows <= B_q || !shared_scratch(rows, B_kv)) continue;
+            if (calc_fa_lmem(rows, B_kv) <= kLaneSize) {
+                B_q = rows;
+                break;
+            }
+        }
+    }
+    const bool share = shared_scratch(B_q, B_kv);
 
     // Unified LMEM layout (verify <= 256 KiB/lane)
     uint32_t cursor = 0;
@@ -2333,8 +2358,8 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
 
     // Q/K/V working buffers
     const uint32_t qk_bf_addr = alloc_lmem(lmem_tensor_bytes(B_q, D, TiuPrec::Bf16));
-    const uint32_t qk_f32_addr = alloc_lmem(lmem_tensor_bytes(B_q, D, TiuPrec::Fp32));
-    const uint32_t qk_rot_f32_addr = alloc_lmem(lmem_tensor_bytes(B_q, D, TiuPrec::Fp32));
+    const uint32_t qk_f32_addr_storage = share ? 0u : alloc_lmem(lmem_tensor_bytes(B_q, D, TiuPrec::Fp32));
+    const uint32_t qk_rot_f32_addr_storage = share ? 0u : alloc_lmem(lmem_tensor_bytes(B_q, D, TiuPrec::Fp32));
     const uint32_t rope_t0_addr = alloc_lmem(lmem_tensor_bytes(B_q, half_R, TiuPrec::Fp32));
     const uint32_t rope_t1_addr = alloc_lmem(lmem_tensor_bytes(B_q, half_R, TiuPrec::Fp32));
 
@@ -2363,9 +2388,13 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
 
     const uint32_t o_acc_f32_addr = alloc_lmem(lmem_tensor_bytes(B_q, D, TiuPrec::Fp32));
     const uint32_t pv_bf_addr = alloc_lmem(lmem_tensor_bytes(B_q, D, TiuPrec::Bf16));
-    const uint32_t pv_f32_addr = alloc_lmem(lmem_tensor_bytes(B_q, D, TiuPrec::Fp32));
-    const uint32_t gate_t0_addr = cfg.attn_output_gate ? alloc_lmem(lmem_tensor_bytes(B_q, D, TiuPrec::Fp32)) : 0u;
-    const uint32_t gate_t1_addr = cfg.attn_output_gate ? alloc_lmem(lmem_tensor_bytes(B_q, D, TiuPrec::Fp32)) : 0u;
+    const uint32_t qk_f32_addr = share ? s_f32_addr : qk_f32_addr_storage;
+    const uint32_t qk_rot_f32_addr = share ? p_f32_addr : qk_rot_f32_addr_storage;
+    const uint32_t pv_f32_addr = share ? exp_t0_addr : alloc_lmem(lmem_tensor_bytes(B_q, D, TiuPrec::Fp32));
+    const uint32_t gate_t0_addr = share ? exp_t1_addr :
+            cfg.attn_output_gate ? alloc_lmem(lmem_tensor_bytes(B_q, D, TiuPrec::Fp32)) : 0u;
+    const uint32_t gate_t1_addr = share ? exp_t2_addr :
+            cfg.attn_output_gate ? alloc_lmem(lmem_tensor_bytes(B_q, D, TiuPrec::Fp32)) : 0u;
 
     // Online softmax scalars [B_q, 1] F32
     const uint32_t col_sz = lmem_tensor_bytes(B_q, 1, TiuPrec::Fp32);
