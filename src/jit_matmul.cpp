@@ -768,6 +768,15 @@ Dq2MatMulTilingInfo plan_dq2_matmul_tiling(const Dq2MatMulConfig& cfg,
         uint32_t ideal_tn = align_up(div_up(max_core_n, target_tiles), kNpuNum);
         ideal_tn = std::max<uint32_t>(kNpuNum, std::min(ideal_tn, tn_cap));
 
+        // With short K and enough rows to fill the lanes, the four-tile
+        // policy spends too much time restarting the down projection. Prefer
+        // a wider output stripe if the *same* (tm, tk) fits. This changes
+        // neither the order of K reduction nor the forced-tiling contract.
+        if (cfg.M > kNpuNum && cfg.K <= 1024u && max_core_n >= 256u) {
+            const uint32_t stripe = cfg.M < 32u ? 192u : (cfg.K <= 512u ? 256u : 160u);
+            tn_candidates.push_back(stripe);
+        }
+
         for (uint32_t t = std::min(tn_cap, align_up(max_core_n, kNpuNum)); t >= kNpuNum; t -= kNpuNum) {
             uint32_t eff_t = std::min(t, max_core_n);
             if (eff_t <= ideal_tn && (max_core_n % eff_t) == 0) {
