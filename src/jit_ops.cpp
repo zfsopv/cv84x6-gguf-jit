@@ -2187,6 +2187,12 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
     if (cfg.n_streams == 0 || (cfg.M % cfg.n_streams) != 0) {
         throw std::invalid_argument("GqaAttentionConfig: n_streams must be > 0 and divide M");
     }
+    for (const auto& run : cfg.kv_write_runs) {
+        if (!run.tok_len || run.tok_start >= cfg.M || run.tok_len > cfg.M - run.tok_start ||
+            run.cell_offset >= cfg.max_seq || run.tok_len > cfg.max_seq - run.cell_offset) {
+            throw std::invalid_argument("GqaAttentionConfig: KV write outside token pack or cache");
+        }
+    }
     if ((cfg.per_token_kv_write || cfg.per_stream_kv_read) &&
         cfg.n_streams > GqaAttentionConfig::kMaxTagStreams) {
         throw std::invalid_argument("GqaAttentionConfig: per-stream tag count exceeds kMaxTagStreams");

@@ -1,3 +1,4 @@
+#include "attention_plan.hpp"
 #include "bounded_cache.hpp"
 #include "parallel.hpp"
 #include "qsa_pool.hpp"
@@ -7792,17 +7793,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
         const uint32_t max_col = compute_max_active_kv_for_tokens(tok_list);
         const uint32_t kv_bucket = choose_kv_bucket(max_col + 1u, max_seq);
 
-        std::vector<KvWriteRun> runs;
-        uint32_t m = 0;
-        while (m < g.M) {
-            uint32_t k0 = static_cast<uint32_t>(ctx.host_kidxs_buf[m]);
-            uint32_t len = 1;
-            while (m + len < g.M && static_cast<uint32_t>(ctx.host_kidxs_buf[m + len]) == k0 + len) {
-                ++len;
-            }
-            runs.push_back(KvWriteRun{m, k0, len});
-            m += len;
-        }
+        const auto runs = detail::kv_write_runs(g.M, [&](uint32_t i) { return ctx.host_kidxs_buf[i]; });
         MoeAttnCbParams cb;
         cb.fa_n_streams = 1u;
         cb.fa_kv_write_runs = runs;
@@ -9542,22 +9533,9 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
                     tok_list.push_back(s * gdn_tps + t0 + ii);
                 }
             }
-            std::vector<KvWriteRun> runs;
-            {
-                uint32_t r_start = 0;
-                int64_t r_cell = ctx.host_kidxs_buf[tok_list[0]];
-                for (uint32_t i = 1; i <= cur_M; ++i) {
-                    bool cont = (i < cur_M) &&
-                                (ctx.host_kidxs_buf[tok_list[i]] == r_cell + static_cast<int64_t>(i - r_start));
-                    if (!cont) {
-                        runs.push_back(KvWriteRun{r_start, i - r_start, static_cast<uint64_t>(r_cell)});
-                        if (i < cur_M) {
-                            r_start = i;
-                            r_cell = ctx.host_kidxs_buf[tok_list[i]];
-                        }
-                    }
-                }
-            }
+            const auto runs = detail::kv_write_runs(cur_M, [&](uint32_t i) {
+                return ctx.host_kidxs_buf[tok_list[i]];
+            });
             const uint32_t max_active_col = compute_max_active_kv_for_tokens(tok_list);
             const uint32_t kv_bucket = choose_kv_bucket(max_active_col + 1u, max_seq);
 
@@ -9652,22 +9630,9 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
         for (uint32_t i = 0; i < cur_M; ++i) tok_list[i] = c0 + i;
 
         // Decompose this chunk's k_idxs into contiguous runs
-        std::vector<KvWriteRun> runs;
-        {
-            uint32_t r_start = 0;
-            int64_t r_cell = ctx.host_kidxs_buf[c0];
-            for (uint32_t i = 1; i <= cur_M; ++i) {
-                bool cont = (i < cur_M) &&
-                            (ctx.host_kidxs_buf[c0 + i] == r_cell + static_cast<int64_t>(i - r_start));
-                if (!cont) {
-                    runs.push_back(KvWriteRun{r_start, i - r_start, static_cast<uint64_t>(r_cell)});
-                    if (i < cur_M) {
-                        r_start = i;
-                        r_cell = ctx.host_kidxs_buf[c0 + i];
-                    }
-                }
-            }
-        }
+        const auto runs = detail::kv_write_runs(cur_M, [&](uint32_t i) {
+            return ctx.host_kidxs_buf[c0 + i];
+        });
 
         const bool single_contiguous = (runs.size() == 1u);
         const uint32_t max_active_col = compute_max_active_kv_for_tokens(tok_list);
@@ -11156,22 +11121,9 @@ enum ggml_status execute_matched_mtp_graph(Cv84x6BackendContext& ctx,
 
     for (uint32_t c0 = 0; c0 < m.M; c0 += chunk_cap) {
         const uint32_t cur_M = std::min(chunk_cap, m.M - c0);
-        std::vector<KvWriteRun> runs;
-        {
-            uint32_t r_start = 0;
-            int64_t r_cell = ctx.host_kidxs_buf[c0];
-            for (uint32_t i = 1; i <= cur_M; ++i) {
-                bool cont = (i < cur_M) &&
-                            (ctx.host_kidxs_buf[c0 + i] == r_cell + static_cast<int64_t>(i - r_start));
-                if (!cont) {
-                    runs.push_back(KvWriteRun{r_start, i - r_start, static_cast<uint64_t>(r_cell)});
-                    if (i < cur_M) {
-                        r_start = i;
-                        r_cell = ctx.host_kidxs_buf[c0 + i];
-                    }
-                }
-            }
-        }
+        const auto runs = detail::kv_write_runs(cur_M, [&](uint32_t i) {
+            return ctx.host_kidxs_buf[c0 + i];
+        });
         const bool single_contiguous = (runs.size() == 1u);
         const uint32_t max_active_col = compute_max_active_kv(c0, cur_M);
         const uint32_t kv_bucket = choose_kv_bucket(max_active_col + 1u, max_seq, cur_M > 16u);

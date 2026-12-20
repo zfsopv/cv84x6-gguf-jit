@@ -4,6 +4,7 @@
 #include "cv84x6/jit_ops.hpp"
 #include "cv84x6/runtime.hpp"
 #include "../src/layer_bindings.hpp"
+#include "../src/attention_plan.hpp"
 #include "test_framework.hpp"
 
 #include <cmath>
@@ -50,6 +51,38 @@ TEST_CASE(layer_bindings_match_independent_descriptor_rewrites) {
             ASSERT_TRUE(bytes == expected.core(c).gdma_bytes());
             ASSERT_TRUE(bytes != src.gdma_bytes());
         }
+    }
+}
+
+TEST_CASE(test_noncontiguous_kv_write_ranges) {
+    const int64_t cells[] = {0, 1, 2, 509, 510, 8, 511};
+    auto runs = detail::kv_write_runs(7, [&](uint32_t i) { return cells[i]; });
+    ASSERT_EQ(runs.size(), 4u);
+    uint32_t row = 0;
+    for (auto run : runs) {
+        ASSERT_EQ(run.tok_start, row);
+        for (uint32_t i = 0; i < run.tok_len; ++i) {
+            ASSERT_TRUE(row < 7);
+            ASSERT_EQ(run.cell_offset + i, static_cast<uint64_t>(cells[row]));
+            ++row;
+        }
+    }
+    ASSERT_EQ(row, 7u);
+    GqaAttentionConfig a;
+    a.M = 7;
+    a.max_seq = a.kv_bucket = 512;
+    a.kv_write_runs = runs;
+    MultiCoreCmdBuffer cmd;
+    emit_gqa_attention_4core(cmd, a);
+    for (const auto& bad : {KvWriteRun{3, 509, 2}, KvWriteRun{2, 2, 511}, KvWriteRun{0, 1, UINT64_MAX}}) {
+        a.kv_write_runs = {bad};
+        bool rejected = false;
+        try {
+            emit_gqa_attention_4core(cmd, a);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        ASSERT_TRUE(rejected);
     }
 }
 
