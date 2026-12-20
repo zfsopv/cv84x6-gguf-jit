@@ -84,6 +84,51 @@ struct SamplingPrefix {
         return plan;
     }
 
+    // At most B entries can leave the first K+B after B sparse edits.
+    // Merge the edited entries (even those outside the prefix), then rank
+    // in FP32. A duplicate SET_ROWS id receives only its final value.
+    template<class Read>
+    static bool merge(size_t width, size_t k, const std::vector<int32_t>& best,
+                      const float* bias, const int32_t* ids, size_t count, Read read,
+                      std::vector<int32_t>& order, std::vector<float>& values) {
+        if (!k || k > width || count > 64 || width > INT32_MAX ||
+            best.size() != std::min(width, k + count)) return false;
+        struct Entry { int32_t id; float score; };
+        std::vector<Entry> candidates;
+        candidates.reserve(best.size() + count);
+        auto contains = [&](int32_t id) {
+            return std::any_of(candidates.begin(), candidates.end(),
+                               [id](const Entry& a) { return a.id == id; });
+        };
+        for (size_t i = count; i-- > 0;) {
+            const int32_t id = ids[i];
+            if (id < 0 || static_cast<size_t>(id) >= width) return false;
+            if (contains(id)) continue;
+            float score = read(id) + bias[i];
+            if (std::isnan(score)) return false;
+            candidates.push_back({id, score});
+        }
+        for (int32_t id : best) {
+            if (id < 0 || static_cast<size_t>(id) >= width) return false;
+            if (contains(id)) continue;
+            float score = read(id) + 0.0f;
+            if (std::isnan(score)) return false;
+            candidates.push_back({id, score});
+        }
+        if (candidates.size() < k) return false;
+        std::partial_sort(candidates.begin(), candidates.begin() + k, candidates.end(),
+                          [](const Entry& a, const Entry& b) {
+                              return a.score == b.score ? a.id < b.id : a.score > b.score;
+                          });
+        order.resize(k);
+        values.resize(k);
+        for (size_t i = 0; i < k; ++i) {
+            order[i] = candidates[i].id;
+            values[i] = candidates[i].score;
+        }
+        return true;
+    }
+
     // Multiple biases for an id follow SET_ROWS semantics: last write wins.
     // A padded slot is an all-zero logit row. Resolve equal scores by the
     // same lowest source index used by the ordinary CPU TOP_K fallback.

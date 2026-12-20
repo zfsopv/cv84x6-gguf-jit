@@ -2460,8 +2460,18 @@ TEST_CASE(sampling_prefix_matches_full_sort) {
             std::iota(expected.begin(), expected.end(), 0);
             std::stable_sort(expected.begin(), expected.end(), [&](int a, int b) { return score(a) > score(b); });
             for (int k : {1, 2, 16, 40, 128}) {
+                std::vector<int32_t> best(x.size());
+                std::iota(best.begin(), best.end(), 0);
+                auto read = [&](int a) { return pad ? 0.0f : x[a]; };
+                std::stable_sort(best.begin(), best.end(), [&](int a, int b) { return read(a) > read(b); });
+                best.resize(k + ids.size());
+                std::vector<int32_t> merged;
+                std::vector<float> changed;
+                ASSERT_TRUE(detail::SamplingPrefix::merge(x.size(), k, best, bias.data(), ids.data(),
+                                                          ids.size(), read, merged, changed));
                 ASSERT_TRUE(detail::SamplingPrefix::select(pad ? nullptr : x.data(), x.size(), k,
                             bias.data(), ids.data(), ids.size(), order, values, scores));
+                ASSERT_TRUE(merged == order && values == changed);
                 for (int j = 0; j < k; ++j) {
                     ASSERT_EQ(order[j], expected[j]);
                     ASSERT_EQ(values[j], score(expected[j]));

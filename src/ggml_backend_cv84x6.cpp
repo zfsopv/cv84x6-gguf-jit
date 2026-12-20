@@ -232,10 +232,11 @@ struct SampleCand {
     float logit = 0.0f;
 };
 
-void bf16_topk_neon(const uint16_t* logits_bf16, size_t vocab_size, size_t k,
+template<bool RejectNaN = false>
+bool bf16_topk_neon(const uint16_t* logits_bf16, size_t vocab_size, size_t k,
                     std::vector<SampleCand>& out) {
     out.clear();
-    if (vocab_size == 0 || k == 0) return;
+    if (vocab_size == 0 || k == 0) return false;
     k = std::min(k, vocab_size);
 
     struct HeapItem {
@@ -267,6 +268,7 @@ void bf16_topk_neon(const uint16_t* logits_bf16, size_t vocab_size, size_t k,
 
     size_t i = 0;
     for (; i < k; ++i) {
+        if (RejectNaN && (logits_bf16[i] & 0x7fffu) > 0x7f80u) return false;
         push_cand(bf16_order_key(logits_bf16[i]), static_cast<int32_t>(i));
     }
 
@@ -285,6 +287,7 @@ void bf16_topk_neon(const uint16_t* logits_bf16, size_t vocab_size, size_t k,
         v = vbslq_u16(is_nz, zero_u, v);
         uint16x8_t mag = vandq_u16(v, mask_mag);
         uint16x8_t is_nan = vcgtq_u16(mag, inf_mag);
+        if (RejectNaN && vmaxvq_u16(is_nan)) return false;
         uint16x8_t is_neg = vcltq_s16(vreinterpretq_s16_u16(v), zero_s);
         uint16x8_t ku = veorq_u16(v, vandq_u16(is_neg, mask_mag));
         int16x8_t ks = vreinterpretq_s16_u16(vbslq_u16(is_nan, neg_zero, ku));
@@ -303,6 +306,7 @@ void bf16_topk_neon(const uint16_t* logits_bf16, size_t vocab_size, size_t k,
     }
 #endif
     for (; i < vocab_size; ++i) {
+        if (RejectNaN && (logits_bf16[i] & 0x7fffu) > 0x7f80u) return false;
         int16_t key = bf16_order_key(logits_bf16[i]);
         if (key > heap.front().key) {
             push_cand(key, static_cast<int32_t>(i));
@@ -314,6 +318,7 @@ void bf16_topk_neon(const uint16_t* logits_bf16, size_t vocab_size, size_t k,
     for (size_t j = 0; j < heap.size(); ++j) {
         out[j] = {heap[j].id, bf16_to_f32(logits_bf16[heap[j].id])};
     }
+    return true;
 }
 
 // Fast NEON BF16 threshold filter (extracts all elements strictly greater than cutoff_f32)
@@ -1987,6 +1992,7 @@ struct FusionStats {
     uint64_t backend_stoch_hits = 0;
     uint64_t fused_get_rows_hits = 0;
     uint64_t bias_topk_rows = 0;
+    uint64_t bias_mapped_rows = 0;
 };
 
 struct ProfileAccum {
@@ -2491,7 +2497,7 @@ struct Cv84x6BackendContext {
                          "[cv84x6-ggml-stats] graphs=%llu llm_fused=%llu mtp_fused=%llu vit_fused=%llu "
                          "fallback=%llu plan_hits=%llu plan_misses=%llu multi_fullnet=%llu "
                          "cgraph_hits=%llu lazy_head_skip=%llu lazy_head_run=%llu argmax_bf16=%llu "
-                         "stoch_bf16=%llu fused_get_rows=%llu bias_topk_rows=%llu\n",
+                         "stoch_bf16=%llu fused_get_rows=%llu bias_topk_rows=%llu bias_mapped_rows=%llu\n",
                          static_cast<unsigned long long>(stats.graph_calls),
                          static_cast<unsigned long long>(stats.llm_fused_calls),
                          static_cast<unsigned long long>(stats.mtp_fused_calls),
@@ -2506,7 +2512,8 @@ struct Cv84x6BackendContext {
                          static_cast<unsigned long long>(stats.backend_argmax_hits),
                          static_cast<unsigned long long>(stats.backend_stoch_hits),
                          static_cast<unsigned long long>(stats.fused_get_rows_hits),
-                         static_cast<unsigned long long>(stats.bias_topk_rows));
+                         static_cast<unsigned long long>(stats.bias_topk_rows),
+                         static_cast<unsigned long long>(stats.bias_mapped_rows));
         }
         if (profile && (prof.dec_calls > 0 || prof.verify_calls > 0 || prof.mtp_calls > 0 ||
                         prof.pp_calls > 0 || prof.vit_calls > 0)) {
@@ -12320,6 +12327,7 @@ const CachedCgraphMtpEntry& insert_cgraph_mtp_cache(Cv84x6BackendContext& ctx,
 // ggml_backend_i implementation
 // ============================================================================
 
+#ifdef CV84X6_ENABLE_BMLIB
 struct HostSamplerRows {
     struct Selected {
         std::vector<int32_t> ids;
@@ -12328,33 +12336,78 @@ struct HostSamplerRows {
     detail::SamplingPrefix plan;
     std::vector<Selected> selected;
 
-    bool prepare(ggml_cgraph* graph, int first, const ggml_tensor* logits) {
+    // Only read the mapped device result when its owner, generation and
+    // shape still match. A deferred output head uses the ordinary reader.
+    static const uint16_t* mapped_logits(Cv84x6BackendContext& ctx, const ggml_tensor* logits) {
+        if (!ctx.opt_mmap_ion || !logits->buffer || ggml_is_empty(logits) ||
+            env_flag("CV84X6_NO_BIAS_SHORTLIST")) return nullptr;
+        auto* buf = g_buf_reg().find(logits->buffer);
+        if (!buf) return nullptr;
+        const uint64_t off = buf->offset_of(logits);
+        {
+            std::lock_guard<std::mutex> lock(buf->mu);
+            const auto it = buf->pending_logits.find(off);
+            if (it == buf->pending_logits.end()) return nullptr;
+            const auto& entry = it->second;
+            if (entry.backend_ctx != &ctx || entry.gen != ctx.pending_logits_gen ||
+                entry.kind != PendingLogitsKind::ReadyIon || entry.n_outputs != logits->ne[1] ||
+                entry.vocab_size != logits->ne[0]) return nullptr;
+        }
+        auto* base = static_cast<const uint16_t*>(ctx.logits_ion.map());
+        if (base) ctx.logits_ion.invalidate(0, ggml_nelements(logits) * sizeof(uint16_t));
+        return base;
+    }
+
+    bool prepare(Cv84x6BackendContext& ctx, ggml_cgraph* graph, int first, const ggml_tensor* logits) {
         plan = detail::SamplingPrefix::match(graph, first, logits);
         if (plan.rows.empty()) return false;
         const size_t width = logits->ne[0];
-        std::vector<float> source(ggml_nelements(logits));
-        if (!source.empty() && !read_tensor_to_host(logits, source.data(), source.size() * sizeof(float))) {
-            return false;
+        const bool sparse = std::all_of(plan.rows.begin(), plan.rows.end(), [](const auto& row) {
+            return ggml_nelements(row.ids) <= 64;
+        });
+        const auto* mapped = sparse ? mapped_logits(ctx, logits) : nullptr;
+        std::vector<float> source, scores;
+        if (!mapped && !ggml_is_empty(logits)) {
+            source.resize(ggml_nelements(logits));
+            if (!read_tensor_to_host(logits, source.data(), source.size() * sizeof(float))) return false;
         }
-        std::vector<float> scores;
         std::vector<int32_t> order;
+        std::vector<SampleCand> best;
         selected.reserve(plan.rows.size());
         for (const auto& row : plan.rows) {
             const size_t count = ggml_nelements(row.ids);
+            const size_t k = row.top->ne[0];
             std::vector<float> bias(count);
             std::vector<int32_t> ids(count);
             if (!read_tensor_to_host(row.bias, bias.data(), count * sizeof(float)) ||
                 !read_tensor_to_host(row.ids, ids.data(), count * sizeof(int32_t))) return false;
-            const float* src = row.index < static_cast<size_t>(logits->ne[1])
-                                   ? source.data() + row.index * width : nullptr;
+            const bool pad = row.index == static_cast<size_t>(logits->ne[1]);
             auto& out = selected.emplace_back();
-            if (!detail::SamplingPrefix::select(src, width, row.top->ne[0], bias.data(), ids.data(),
-                                               count, order, out.values, scores)) return false;
-            out.ids.assign(order.begin(), order.end());
+            if (mapped || (sparse && pad)) {
+                const size_t prefix = std::min(width, k + count);
+                const auto* src = pad ? nullptr : mapped + row.index * width;
+                order.resize(prefix);
+                if (src) {
+                    if (!bf16_topk_neon<true>(src, width, prefix, best)) return false;
+                    for (size_t i = 0; i < prefix; ++i) order[i] = best[i].id;
+                } else {
+                    std::iota(order.begin(), order.end(), 0);
+                }
+                auto read = [src](int32_t id) { return src ? bf16_to_f32(src[id]) : 0.0f; };
+                if (!detail::SamplingPrefix::merge(width, k, order, bias.data(), ids.data(),
+                                                   count, read, out.ids, out.values)) return false;
+                if (src) ++ctx.stats.bias_mapped_rows;
+            } else {
+                const float* src = pad ? nullptr : source.data() + row.index * width;
+                if (!detail::SamplingPrefix::select(src, width, k, bias.data(), ids.data(),
+                                                    count, order, out.values, scores)) return false;
+                out.ids.assign(order.begin(), order.end());
+            }
         }
         return true;
     }
 };
+#endif
 
 const char* cv84x6_backend_get_name(ggml_backend_t backend) {
     (void)backend;
@@ -12521,7 +12574,7 @@ enum ggml_status cv84x6_backend_graph_compute(ggml_backend_t backend, ggml_cgrap
                     // the same addresses for successive sequences.
                     HostSamplerRows samples;
                     const bool folded = tail_start < n_nodes && !env_flag("CV84X6_NO_BIAS_TOPK") &&
-                        samples.prepare(cgraph, tail_start, llm.logits_tensor);
+                        samples.prepare(*ctx, cgraph, tail_start, llm.logits_tensor);
                     if (folded) ctx->stats.bias_topk_rows += samples.selected.size();
                     size_t row = 0;
                     for (int i = tail_start + int(folded); i < n_nodes; ++i) {
