@@ -239,6 +239,36 @@ TEST_CASE(qsa_indexed_kv_gather_is_shape_only) {
     }
 }
 
+TEST_CASE(qsa_batch_preserves_rows_tails_and_effective_width) {
+    std::vector<QsaGroupSelection> groups;
+    for (uint32_t w : {2112u, 3072u, 2112u, 3200u, 2112u, 2048u, 2048u, 2048u, 2048u, 2048u}) {
+        QsaGroupSelection g{};
+        g.tok_begin = groups.size() * 8u;
+        g.tok_count = g.tok_begin == 72 ? 3u : 8u;
+        g.n_sel_aligned = w;
+        g.cells = {g.tok_begin + 9u};
+        groups.push_back(g);
+    }
+    auto simple = detail::batch_qsa_groups(groups, 4096, false);
+    ASSERT_EQ(simple.size(), groups.size());
+    for (auto b : simple) ASSERT_EQ(groups[b.first].tok_begin, b.first * 8u);
+    const auto batches = detail::batch_qsa_groups(groups, 4096, true);
+    ASSERT_EQ(batches.size(), 5u);
+    uint32_t seen = 0;
+    for (auto b : batches) {
+        ASSERT_TRUE(b.count == 1 || b.count == 2 || b.count == 4);
+        for (uint32_t j = 0; j < b.count; ++j) {
+            const auto& g = groups.at(b.first + j);
+            ASSERT_EQ(g.tok_count, groups[b.first].tok_count);
+            ASSERT_EQ(b.indexed, g.n_sel_aligned < 3072);
+            ASSERT_EQ(b.width, b.indexed ? g.n_sel_aligned : 4096u);
+            ASSERT_EQ(g.cells.at(0), g.tok_begin + 9u);
+            seen |= 1u << (g.tok_begin / 8);
+        }
+    }
+    ASSERT_EQ(seen, 1023u);
+}
+
 TEST_CASE(qsa_compact_membership_matches_sort) {
     std::mt19937 rand(3645);
     constexpr uint32_t m = 17, pools = 39, k = 4, cap = 173;

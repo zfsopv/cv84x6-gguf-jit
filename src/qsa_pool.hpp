@@ -11,6 +11,44 @@
 
 namespace cv84x6::detail {
 
+// KV writeback finishes before selection. Each group now reads the same
+// archive and writes disjoint query rows. Reorder whole groups to reuse a
+// plan, never cells within a group. A partly filled last group stays intact.
+struct QsaBatch {
+    uint32_t first;
+    uint32_t count;
+    uint32_t width;
+    bool indexed;
+};
+
+inline std::vector<QsaBatch> batch_qsa_groups(std::vector<QsaGroupSelection>& groups,
+                                               uint32_t full_width, bool combine) {
+    auto width = [=](const QsaGroupSelection& g) {
+        return g.n_sel_aligned < (full_width * 3u) / 4u ? g.n_sel_aligned : full_width;
+    };
+    if (combine) {
+        std::sort(groups.begin(), groups.end(), [&](const auto& a, const auto& b) {
+            if (width(a) != width(b)) return width(a) < width(b);
+            if (a.tok_count != b.tok_count) return a.tok_count < b.tok_count;
+            return a.tok_begin < b.tok_begin;
+        });
+    }
+    std::vector<QsaBatch> batches;
+    for (uint32_t i = 0; i < groups.size();) {
+        const auto w = width(groups[i]);
+        uint32_t count = 1;
+        while (combine && count < 4 && i + count < groups.size() &&
+               width(groups[i + count]) == w && groups[i + count].tok_count == groups[i].tok_count) {
+            ++count;
+        }
+        // Restrict the cache to three variants for a given shape.
+        if (count == 3) count = 2;
+        batches.push_back({i, count, w, w != full_width});
+        i += count;
+    }
+    return batches;
+}
+
 struct PoolUpdate {
     size_t begin;
     size_t end;

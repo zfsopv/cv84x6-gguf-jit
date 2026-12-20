@@ -2377,6 +2377,7 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
         !GqaAttentionConfig::can_tile_mask(cfg.M, cfg.kv_bucket) || tile % B_q || tile % B_kv)) {
         throw std::invalid_argument("GqaAttentionConfig: unaligned diagonal mask");
     }
+    const uint8_t mask_tag = cfg.tag_attn_mask ? cfg.tag_attn_mask : cfg.tag_rope_mask;
     const bool indexed = cfg.offset_kv_rows || cfg.tag_kv_rows;
     if (indexed && (cfg.diagonal_mask || cfg.causal_suffix || D > UINT16_MAX || B_kv % kNpuNum ||
                     cfg.kv_bucket % kNpuNum || cfg.offset_kv_rows % sizeof(uint32_t)))
@@ -2548,7 +2549,7 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                 uint64_t m_off_b = (static_cast<uint64_t>(q_row_off) * cfg.kv_bucket + kv_off) * 4ULL;
                 st.emit_dma_tensor(
                     make_s2l_2d(1, width, cfg.kv_bucket, DmaFormat::Fp32,
-                                cfg.tag_rope_mask,
+                                mask_tag,
                                 cfg.offset_attn_mask + m_off_b,
                                 mask0_addr[slot]));
             } else {
@@ -2559,7 +2560,7 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                 const uint32_t col = cfg.diagonal_mask ? kv_off % tile : kv_off;
                 const uint64_t m_off_b = (static_cast<uint64_t>(row) * stride + col) * 4ULL;
                 transfer_heads(st, cur_bq / heads, heads, width, stride, 0, DmaFormat::Fp32,
-                               cfg.tag_rope_mask, cfg.offset_attn_mask + m_off_b, mask0_addr[slot]);
+                               mask_tag, cfg.offset_attn_mask + m_off_b, mask0_addr[slot]);
             }
         };
 
@@ -2788,7 +2789,7 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                     load_kv(st, it.s, kv_head_off, kv_off, width, kv_slot, r_tag_k, r_tag_v);
                     st.emit_dma_tensor(
                         make_s2l_2d(1, width, cfg.kv_bucket, DmaFormat::Fp32,
-                                    cfg.tag_rope_mask, cfg.offset_attn_mask + m_off_b, mask0_addr[kv_slot]));
+                                    mask_tag, cfg.offset_attn_mask + m_off_b, mask0_addr[kv_slot]));
                 };
 
                 auto store_o = [&](size_t idx, uint32_t o_slot) {

@@ -1338,6 +1338,17 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
     // strided ID vector is reused for all GQA heads. No DDR copy of K/V.
     const bool direct_archive = !env_flag("CV84X6_NO_QSA_DIRECT");
     std::vector<uint32_t> indices;
+    auto upload_indices = [&](size_t offset) {
+        auto& buf = ctx.qsa_sparse_kv_ion;
+        const size_t bytes = indices.size() * sizeof(uint32_t);
+        ensure_ion(buf, offset + bytes);
+        if (ctx.opt_mmap_ion && buf.is_mapped()) {
+            std::memcpy(static_cast<uint8_t*>(buf.map()) + offset, indices.data(), bytes);
+            buf.flush(offset, bytes);
+        } else {
+            buf.upload(indices.data(), bytes, offset);
+        }
+    };
     auto stage_indices = [&](const QsaGroupSelection& gs, uint32_t rows, size_t offset) {
         if (gs.cells.size() > rows) throw std::logic_error("QSA selection exceeds gather capacity");
         indices.resize(rows);
@@ -1350,15 +1361,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
             std::fill(indices.begin(), indices.end(), max_seq);
             std::copy(gs.cells.begin(), gs.cells.end(), indices.begin());
         }
-        auto& buf = ctx.qsa_sparse_kv_ion;
-        const size_t bytes = indices.size() * sizeof(uint32_t);
-        ensure_ion(buf, offset + bytes);
-        if (ctx.opt_mmap_ion && buf.is_mapped()) {
-            std::memcpy(static_cast<uint8_t*>(buf.map()) + offset, indices.data(), bytes);
-            buf.flush(offset, bytes);
-        } else {
-            buf.upload(indices.data(), bytes, offset);
-        }
+        upload_indices(offset);
     };
 
     // ========================================================================
@@ -3189,50 +3192,29 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                 } else {
                     const uint32_t q_proj_dim = l.n_heads * l.head_dim * (l.attn_output_gate ? 2u : 1u);
                     const uint32_t q_out_dim = l.n_heads * l.head_dim;
-                    for (const auto& gs : groups) {
-                        const bool do_gather = (gs.n_sel_aligned < (kv_bucket_full * 3u) / 4u);
-                        const uint32_t eff_kv_b = do_gather ? gs.n_sel_aligned : kv_bucket_full;
-                        const size_t gmask_bytes = static_cast<size_t>(gs.tok_count) * eff_kv_b * sizeof(float);
-                        // Slide the mask by the same byte delta as the RoPE tables.
-                        const size_t rope_shift = static_cast<size_t>(gs.tok_begin) * half_R * sizeof(float);
-                        const size_t mask_off = rlayout.mask_off + rope_shift;
-                        if (mask_off + gmask_bytes > routing_w_off) throw std::logic_error("QSA mask exceeds scratch");
-                        if (do_gather) {
-                            if (ctx.opt_mmap_ion && ctx.rope_mask_ion.is_mapped()) {
-                                std::memcpy(static_cast<uint8_t*>(ctx.rope_mask_ion.map()) + mask_off,
-                                            gs.local_mask.data(), gmask_bytes);
-                                ctx.rope_mask_ion.flush(static_cast<size_t>(mask_off), gmask_bytes);
-                            } else {
-                                ctx.rope_mask_ion.upload(gs.local_mask.data(), gmask_bytes, static_cast<size_t>(mask_off));
-                            }
-                        } else {
-                            std::vector<float> dmask(static_cast<size_t>(gs.tok_count) * eff_kv_b, -1e9f);
-                            for (uint32_t ti = 0; ti < gs.tok_count; ++ti) {
-                                const float* lm = gs.local_mask.data() + static_cast<size_t>(ti) * gs.n_sel_aligned;
-                                float* dm = dmask.data() + static_cast<size_t>(ti) * eff_kv_b;
-                                for (size_t u = 0; u < gs.cells.size(); ++u) {
-                                    if (lm[u] > -1e4f && gs.cells[u] < eff_kv_b) dm[gs.cells[u]] = 0.0f;
-                                }
-                            }
-                            if (ctx.opt_mmap_ion && ctx.rope_mask_ion.is_mapped()) {
-                                std::memcpy(static_cast<uint8_t*>(ctx.rope_mask_ion.map()) + mask_off,
-                                            dmask.data(), gmask_bytes);
-                                ctx.rope_mask_ion.flush(static_cast<size_t>(mask_off), gmask_bytes);
-                            } else {
-                                ctx.rope_mask_ion.upload(dmask.data(), gmask_bytes, static_cast<size_t>(mask_off));
-                            }
-                        }
-
-                        const size_t sp_one = do_gather ? align_up_sz(
-                            static_cast<size_t>(l.n_kv_heads) * eff_kv_b * l.head_dim * 2u, 4096u) : 0u;
-                        if (do_gather) stage_indices(gs, eff_kv_b, 2u * sp_one);
+                    // Each batch consumes identical widths without changing a
+                    // single reduction or adding padding. Tag-shift Q, O and
+                    // positions independently. Masks and row IDs stream once.
+                    const bool combine = direct_archive && !env_flag("CV84X6_NO_QSA_BATCH");
+                    const auto batches = detail::batch_qsa_groups(groups, kv_bucket_full, combine);
+                    auto q_tag = [](uint32_t j) { return uint8_t(14u + j); };
+                    auto out_tag = [](uint32_t j) { return uint8_t(18u + j); };
+                    auto rope_tag = [](uint32_t j) { return uint8_t(22u + j); };
+                    std::vector<float> masks;
+                    for (const auto& batch : batches) {
+                        const auto& gs = groups[batch.first];
+                        const bool do_gather = batch.indexed;
+                        const uint32_t eff_kv_b = batch.width;
+                        const size_t stride = size_t(gs.tok_count) * eff_kv_b;
+                        const size_t gmask_bytes = stride * sizeof(float);
+                        const size_t total = gmask_bytes * batch.count;
+                        if (rlayout.mask_off + total > routing_w_off) throw std::logic_error("QSA mask exceeds scratch");
                         const uint64_t kv = kv_buf->base_addr + kv_stream_off0;
                         const uint64_t q = ctx.neuron_ion.device_addr() + nlayout.q;
                         const uint64_t out = ctx.neuron_ion.device_addr() + nlayout.attn_out;
+                        const uint64_t rope = ctx.rope_mask_ion.device_addr();
                         std::vector<TensorBinding> in = {
-                            {q + uint64_t(gs.tok_begin) * q_proj_dim * 2u, make_tagged_addr(16u, 0), 0},
-                            {out + uint64_t(gs.tok_begin) * q_out_dim * 2u, make_tagged_addr(17u, 0), 0},
-                            {ctx.rope_mask_ion.device_addr() + rope_shift, make_tagged_addr(kTagRopeMask, 0), 0},
+                            {rope + rlayout.mask_off, make_tagged_addr(kTagRopeMask, 0), 0},
                             {kv + kv_buf->offset_of(l.k_cache), make_tagged_addr(kTagKvKRead, 0), 0},
                             {kv + kv_buf->offset_of(l.v_cache), make_tagged_addr(kTagKvVRead, 0), 0},
                         };
@@ -3240,8 +3222,44 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                             in.push_back({wbuf0->base_addr + wbuf0->offset_of(l.q_norm_w),
                                           make_tagged_addr(kTagLayerWeights, 0), 0});
                         }
-                        if (do_gather) in.push_back({ctx.qsa_sparse_kv_ion.device_addr(), make_tagged_addr(12u, 0), 0});
-
+                        const bool mapped = ctx.opt_mmap_ion && ctx.rope_mask_ion.is_mapped();
+                        if (!mapped) masks.resize(stride * batch.count);
+                        auto* dst = mapped ? reinterpret_cast<float*>(
+                            static_cast<uint8_t*>(ctx.rope_mask_ion.map()) + rlayout.mask_off) : masks.data();
+                        if (do_gather && direct_archive) indices.resize(size_t(eff_kv_b) * batch.count);
+                        for (uint32_t j = 0; j < batch.count; ++j) {
+                            const auto& part = groups[batch.first + j];
+                            const uint64_t pos = part.tok_begin;
+                            in.push_back({q + pos * q_proj_dim * 2u, make_tagged_addr(q_tag(j), 0), 0});
+                            in.push_back({out + pos * q_out_dim * 2u, make_tagged_addr(out_tag(j), 0), 0});
+                            in.push_back({rope + pos * half_R * sizeof(float), make_tagged_addr(rope_tag(j), 0), 0});
+                            auto* mask = dst + j * stride;
+                            if (do_gather) {
+                                std::memcpy(mask, part.local_mask.data(), gmask_bytes);
+                                if (direct_archive) {
+                                    detail::stripe_kv_rows(part.cells.data(), uint32_t(part.cells.size()),
+                                                           eff_kv_b, max_seq, indices.data() + j * eff_kv_b);
+                                }
+                            } else {
+                                std::fill_n(mask, stride, -1e9f);
+                                for (uint32_t ti = 0; ti < part.tok_count; ++ti) {
+                                    const auto* lm = part.local_mask.data() + size_t(ti) * part.n_sel_aligned;
+                                    auto* dm = mask + size_t(ti) * eff_kv_b;
+                                    for (size_t u = 0; u < part.cells.size(); ++u) {
+                                        if (lm[u] > -1e4f && part.cells[u] < eff_kv_b) dm[part.cells[u]] = 0.0f;
+                                    }
+                                }
+                            }
+                        }
+                        if (mapped) ctx.rope_mask_ion.flush(rlayout.mask_off, total);
+                        else ctx.rope_mask_ion.upload(masks.data(), total, rlayout.mask_off);
+                        const size_t sp_one = do_gather ? align_up_sz(
+                            static_cast<size_t>(l.n_kv_heads) * eff_kv_b * l.head_dim * 2u, 4096u) : 0u;
+                        if (do_gather) {
+                            if (direct_archive) upload_indices(0);
+                            else stage_indices(gs, eff_kv_b, 2u * sp_one);
+                            in.push_back({ctx.qsa_sparse_kv_ion.device_addr(), make_tagged_addr(12u, 0), 0});
+                        }
                         // K has already been normalized and stored. The group reads only Q norm.
                         uint32_t scale_bits, eps_bits;
                         std::memcpy(&scale_bits, &l.attn_scale, sizeof(scale_bits));
@@ -3251,7 +3269,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                             l.head_dim, rotary_dim, uint64_t(l.rope.mode),
                             (uint64_t(scale_bits) << 32) | eps_bits,
                             (l.q_norm_w ? 1u : 0u) | (l.attn_output_gate ? 2u : 0u) |
-                            (direct_archive && do_gather ? 4u : 0u)};
+                            (direct_archive && do_gather ? 4u : 0u) | (batch.count << 3)};
                         run_sparse_plan(ctx.sparse_fa_plans, key, in, [&](MultiCoreCmdBuffer& cmd) {
                             const bool staged = do_gather && !direct_archive;
                             if (staged) {
@@ -3269,35 +3287,39 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                                 emit_qsa_indexed_gather_kv(cmd, gc, 12u, 2u * sp_one);
                             }
 
-                            GqaAttentionConfig ac;
-                            ac.M = gs.tok_count;
-                            ac.kv_bucket = eff_kv_b;
-                            ac.max_seq = staged ? gs.n_sel_aligned : max_seq;
-                            ac.n_heads = l.n_heads;
-                            ac.n_kv_heads = l.n_kv_heads;
-                            ac.head_dim = l.head_dim;
-                            ac.rotary_dim = rotary_dim;
-                            ac.rope_interleaved = (l.rope.mode == GGML_ROPE_TYPE_NORMAL);
-                            ac.attn_scale = l.attn_scale;
-                            ac.has_qk_norm = (l.q_norm_w != nullptr);
-                            ac.attn_output_gate = l.attn_output_gate;
-                            ac.rms_eps = l.qk_norm_eps;
-                            ac.skip_kv_write = true;
-                            ac.tag_q = 16u;
-                            ac.tag_out = 17u;
-                            ac.tag_qk_norm_w = kTagLayerWeights;
-                            ac.tag_kv_k_read = staged ? 12u : kTagKvKRead;
-                            ac.tag_kv_v_read = staged ? 12u : kTagKvVRead;
-                            ac.offset_kv_k_read = 0;
-                            ac.offset_kv_v_read = staged ? sp_one : 0;
-                            ac.tag_kv_rows = do_gather && direct_archive ? 12u : 0;
-                            ac.tag_rope_mask = kTagRopeMask;
-                            ac.offset_rope_cos = rlayout.cos_off;
-                            ac.offset_rope_sin = rlayout.sin_off;
-                            ac.offset_attn_mask = rlayout.mask_off;
-                            ac.emit_end_barrier = true;
-                            ac.barrier_msg_id = 0x19;
-                            emit_gqa_attention_4core(cmd, ac);
+                            for (uint32_t j = 0; j < batch.count; ++j) {
+                                GqaAttentionConfig ac;
+                                ac.M = gs.tok_count;
+                                ac.kv_bucket = eff_kv_b;
+                                ac.max_seq = staged ? gs.n_sel_aligned : max_seq;
+                                ac.n_heads = l.n_heads;
+                                ac.n_kv_heads = l.n_kv_heads;
+                                ac.head_dim = l.head_dim;
+                                ac.rotary_dim = rotary_dim;
+                                ac.rope_interleaved = (l.rope.mode == GGML_ROPE_TYPE_NORMAL);
+                                ac.attn_scale = l.attn_scale;
+                                ac.has_qk_norm = (l.q_norm_w != nullptr);
+                                ac.attn_output_gate = l.attn_output_gate;
+                                ac.rms_eps = l.qk_norm_eps;
+                                ac.skip_kv_write = true;
+                                ac.tag_q = q_tag(j);
+                                ac.tag_out = out_tag(j);
+                                ac.tag_qk_norm_w = kTagLayerWeights;
+                                ac.tag_kv_k_read = staged ? 12u : kTagKvKRead;
+                                ac.tag_kv_v_read = staged ? 12u : kTagKvVRead;
+                                ac.offset_kv_k_read = 0;
+                                ac.offset_kv_v_read = staged ? sp_one : 0;
+                                ac.tag_kv_rows = do_gather && direct_archive ? 12u : 0;
+                                ac.tag_rope_mask = rope_tag(j);
+                                ac.tag_attn_mask = kTagRopeMask;
+                                if (ac.tag_kv_rows) ac.offset_kv_rows = size_t(j) * eff_kv_b * sizeof(uint32_t);
+                                ac.offset_rope_cos = rlayout.cos_off;
+                                ac.offset_rope_sin = rlayout.sin_off;
+                                ac.offset_attn_mask = j * gmask_bytes;
+                                ac.emit_end_barrier = true;
+                                ac.barrier_msg_id = 0x19 + j;
+                                emit_gqa_attention_4core(cmd, ac);
+                            }
                         });
                     }
 

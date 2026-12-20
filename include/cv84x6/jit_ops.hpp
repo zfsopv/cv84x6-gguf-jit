@@ -352,6 +352,7 @@ struct GqaAttentionConfig {
     uint64_t offset_rope_sin = 0;  // [M, head_dim / 2] F32
     uint64_t offset_attn_mask = 0; // [M, kv_bucket] F32
     uint64_t offset_kv_rows = 0;   // Optional U32 [streams, lanes, kv_bucket/lanes]
+    uint8_t tag_attn_mask = 0;     // Zero shares the RoPE binding.
     uint8_t tag_kv_rows = 0;       // Optional separate index buffer, including offset zero.
 
     bool emit_end_barrier = true;
