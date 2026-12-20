@@ -2559,32 +2559,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                     }
 
                     if (static_shexp_en && mw.has_shared) {
-                        MoeFfnPrefillConfig sc;
-                        sc.M = M;
-                        sc.hidden_size = g.hidden_size;
-                        sc.ffn_exp_size = l.moe.ffn_exp_size;
-                        sc.group_size = mw.group_size;
-                        sc.tag_weights = kTagLayerWeights;
-                        sc.has_shared_expert = true;
-                        sc.has_shared_gate = mw.has_shared_gate;
-                        sc.ffn_shexp_size = l.moe.ffn_shexp_size;
-                        sc.shexp_gate_bits = mw.sh_gate_bits;
-                        sc.shexp_gate_sym_zp = mw.sh_gate_sym_zp;
-                        sc.shexp_up_bits = mw.sh_up_bits;
-                        sc.shexp_up_sym_zp = mw.sh_up_sym_zp;
-                        sc.shexp_down_bits = mw.sh_down_bits;
-                        sc.shexp_down_sym_zp = mw.sh_down_sym_zp;
-                        sc.offset_shexp_gate_w = mw.sh_gate_w; sc.offset_shexp_gate_q = mw.sh_gate_q;
-                        sc.offset_shexp_up_w   = mw.sh_up_w;   sc.offset_shexp_up_q   = mw.sh_up_q;
-                        sc.offset_shexp_down_w = mw.sh_down_w; sc.offset_shexp_down_q = mw.sh_down_q;
-                        sc.offset_shexp_gate_inp = mw.sh_gate_inp;
-                        sc.tag_act = kTagActNeuron;
-                        sc.offset_norm_x = nlayout.norm;
-                        sc.offset_shexp_swiglu = moe_base + mscratch.shexp_swiglu;
-                        sc.offset_shexp_out = moe_base + mscratch.shexp_out;
-                        sc.offset_shexp_gate_f = moe_base + mscratch.shexp_gate_f;
-                        sc.emit_start_barrier = false;
-                        sc.emit_end_barrier = true;
+                        const auto sc = shared_expert_config(g, i, mw, M, nlayout, mscratch);
                         emit_moe_shared_expert_prefill_4core(sh_bufs[i], sc);
                         sh_bufs[i].finalize();
                     }
@@ -2596,10 +2571,10 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                         built.q4_gdn_cmds[i] = cache_program(ctx.sparse_gdn_plans, gdn_key(i), attn_bufs[i]);
                     }
                 } else {
-                    built.attn_router_cmds[i] = detail::StaticProgram::upload(*rt, attn_bufs[i], ctx.opt_mmap_ion);
+                    built.attn_router_cmds[i] = detail::StaticProgram::share(*rt, attn_bufs[i], ctx.opt_mmap_ion);
                 }
                 if (static_shexp_en && moe_w[i].has_shared) {
-                    built.shexp_cmds[i] = detail::StaticProgram::upload(*rt, sh_bufs[i], ctx.opt_mmap_ion);
+                    built.shexp_cmds[i] = detail::StaticProgram::share(*rt, sh_bufs[i], ctx.opt_mmap_ion);
                 }
             }
             auto ins = ctx.moe_prefill_plans.emplace(pkey, std::move(built));
@@ -2613,7 +2588,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
             req.num_cores = nc;
             const bool is_g = g.layers[idx].is_gdn;
             if (is_g) req = pplan->q4_gdn_cmds[idx]->request;
-            else pplan->attn_router_cmds[idx].fill_request(req);
+            else pplan->attn_router_cmds[idx]->fill_request(req);
             req.inputs = make_base_inputs(!is_g, is_g, false, true, false, kv_w_shift_p);
             return req;
         };
@@ -2663,11 +2638,11 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
             }
 
             // 1. Launch static SharedExp_i IMMEDIATELY (overlaps NPU SharedExp with CPU routing + Wave 0 JIT!)
-            const bool launched_sh = static_shexp_en && mw.has_shared && (pplan->shexp_cmds[i].storage.valid());
+            const bool launched_sh = static_shexp_en && mw.has_shared && pplan->shexp_cmds[i];
             if (launched_sh) {
                 MultiFullnetRequest sreq;
                 sreq.num_cores = nc;
-                pplan->shexp_cmds[i].fill_request(sreq);
+                pplan->shexp_cmds[i]->fill_request(sreq);
                 sreq.inputs.push_back({ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
                 sreq.inputs.push_back({wbuf0->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
                 rt->launch_async(sreq);

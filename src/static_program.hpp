@@ -5,6 +5,7 @@
 #include <array>
 #include <cstring>
 #include <limits>
+#include <memory>
 
 namespace cv84x6::detail {
 
@@ -101,6 +102,11 @@ struct StaticProgram {
         out.bdc_cmd_addrs = request.bdc_cmd_addrs;
         out.gdma_cmd_addrs = request.gdma_cmd_addrs;
         out.cmd_groups = request.cmd_groups;
+    }
+
+    static std::shared_ptr<const StaticProgram> share(BareRuntime& rt, const MultiCoreCmdBuffer& cmd,
+                                                      bool allow_map) {
+        return std::make_shared<StaticProgram>(upload(rt, cmd, allow_map));
     }
 
     template<class Commands>

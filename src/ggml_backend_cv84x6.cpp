@@ -2153,9 +2153,14 @@ struct CachedMoePrefillAttnPlan {
     bool fa_per_stream_kv_read = false;
     bool fa_per_token_kv_write = false;
     bool has_head = false;
-    std::vector<detail::StaticProgram> attn_router_cmds;
+    // Only ordinary prefill sets this owner. CB, HC and decode use different
+    // router outputs and cannot lend their programs to a prefill request.
+    using Owner = std::array<uint64_t, 12>;
+    Owner prefill_owner{};
+    using Program = std::shared_ptr<const detail::StaticProgram>;
+    std::vector<Program> attn_router_cmds;
     std::vector<MultiCoreCmdBuffer> cb_tails;
-    std::vector<detail::StaticProgram> shexp_cmds; // Static per-layer SharedExp (launched async before routing!)
+    std::vector<Program> shexp_cmds; // Static per-layer SharedExp (launched async before routing!)
     detail::StaticProgram head_cmd;                // Optional M=B batched OutputNorm + lm_head (for CB B=2..8)
     std::vector<std::shared_ptr<const detail::StaticProgram>> q4_gdn_cmds;
     detail::StaticProgram q4_hc_init_cmd;          // Optional Qwen4 HcInit
@@ -4502,6 +4507,46 @@ MoeDecodeMode parse_moe_decode_mode() {
     return MoeDecodeMode::ZeroBubble;
 }
 
+// Shared experts use the same weight planes and scratch addresses for
+// batched decode, ordinary prefill and HC/QSA graphs.
+MoeFfnPrefillConfig shared_expert_config(const MatchedLlmGraph& g, size_t i,
+                                         const ResolvedMoeWeights& mw, uint32_t rows,
+                                         const NeuronLayout& nlayout,
+                                         const MoeScratchLayout& mscratch) {
+    const uint64_t moe_base = nlayout.total_bytes;
+    const auto& l = g.layers[i];
+    MoeFfnPrefillConfig sc;
+    sc.M = rows;
+    sc.hidden_size = g.hidden_size;
+    sc.ffn_exp_size = l.moe.ffn_exp_size;
+    sc.group_size = mw.group_size;
+    sc.tag_weights = kTagLayerWeights;
+    sc.has_shared_expert = true;
+    sc.has_shared_gate = mw.has_shared_gate;
+    sc.ffn_shexp_size = l.moe.ffn_shexp_size;
+    sc.shexp_gate_bits = mw.sh_gate_bits;
+    sc.shexp_up_bits = mw.sh_up_bits;
+    sc.shexp_down_bits = mw.sh_down_bits;
+    sc.shexp_gate_sym_zp = mw.sh_gate_sym_zp;
+    sc.shexp_up_sym_zp = mw.sh_up_sym_zp;
+    sc.shexp_down_sym_zp = mw.sh_down_sym_zp;
+    sc.offset_shexp_gate_w = mw.sh_gate_w;
+    sc.offset_shexp_gate_q = mw.sh_gate_q;
+    sc.offset_shexp_up_w = mw.sh_up_w;
+    sc.offset_shexp_up_q = mw.sh_up_q;
+    sc.offset_shexp_down_w = mw.sh_down_w;
+    sc.offset_shexp_down_q = mw.sh_down_q;
+    sc.offset_shexp_gate_inp = mw.sh_gate_inp;
+    sc.tag_act = kTagActNeuron;
+    sc.offset_norm_x = nlayout.norm;
+    sc.offset_shexp_swiglu = moe_base + mscratch.shexp_swiglu;
+    sc.offset_shexp_out = moe_base + mscratch.shexp_out;
+    sc.offset_shexp_gate_f = moe_base + mscratch.shexp_gate_f;
+    sc.emit_start_barrier = false;
+    sc.emit_end_barrier = true;
+    return sc;
+}
+
 struct MoeAttnCbParams {
     uint32_t fa_n_streams = 1;
     bool fa_per_stream_kv_read = false;
@@ -6717,7 +6762,6 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             MoeScratchLayout mscratch = plan_moe_scratch_layout(
                 g.M, g.hidden_size, max_ffn_exp, max_top_k, max_ffn_shexp);
             RopeMaskLayout rlayout = plan_rope_mask_layout(g.M, rotary_dim, kv_bucket);
-            const uint64_t moe_base = nlayout.total_bytes;
 
             CachedMoePrefillAttnPlan built;
             built.neuron_layout = nlayout;
@@ -6767,45 +6811,15 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                 if (pair_cb && i > 0) {
                     built.cb_tails.push_back(std::move(cmd));
                 } else {
-                    built.attn_router_cmds[i] = detail::StaticProgram::upload(*rt, cmd, ctx.opt_mmap_ion);
+                    built.attn_router_cmds[i] = detail::StaticProgram::share(*rt, cmd, ctx.opt_mmap_ion);
                 }
 
                 if (static_shexp && moe_w[i].has_shared) {
-                    const auto& l = g.layers[i];
-                    const auto& mw = moe_w[i];
-                    MoeFfnPrefillConfig sc;
-                    sc.M = g.M;
-                    sc.hidden_size = g.hidden_size;
-                    sc.ffn_exp_size = l.moe.ffn_exp_size;
-                    sc.group_size = mw.group_size;
-                    sc.tag_weights = kTagLayerWeights;
-                    sc.has_shared_expert = true;
-                    sc.has_shared_gate = mw.has_shared_gate;
-                    sc.ffn_shexp_size = l.moe.ffn_shexp_size;
-                    sc.shexp_gate_bits = mw.sh_gate_bits;
-                    sc.shexp_up_bits = mw.sh_up_bits;
-                    sc.shexp_down_bits = mw.sh_down_bits;
-                    sc.shexp_gate_sym_zp = mw.sh_gate_sym_zp;
-                    sc.shexp_up_sym_zp = mw.sh_up_sym_zp;
-                    sc.shexp_down_sym_zp = mw.sh_down_sym_zp;
-                    sc.offset_shexp_gate_w = mw.sh_gate_w;
-                    sc.offset_shexp_gate_q = mw.sh_gate_q;
-                    sc.offset_shexp_up_w = mw.sh_up_w;
-                    sc.offset_shexp_up_q = mw.sh_up_q;
-                    sc.offset_shexp_down_w = mw.sh_down_w;
-                    sc.offset_shexp_down_q = mw.sh_down_q;
-                    sc.offset_shexp_gate_inp = mw.sh_gate_inp;
-                    sc.tag_act = kTagActNeuron;
-                    sc.offset_norm_x = nlayout.norm;
-                    sc.offset_shexp_swiglu = moe_base + mscratch.shexp_swiglu;
-                    sc.offset_shexp_out = moe_base + mscratch.shexp_out;
-                    sc.offset_shexp_gate_f = moe_base + mscratch.shexp_gate_f;
-                    sc.emit_start_barrier = false;
-                    sc.emit_end_barrier = true;
+                    const auto sc = shared_expert_config(g, i, moe_w[i], g.M, nlayout, mscratch);
                     MultiCoreCmdBuffer shc(rt->topology());
                     emit_moe_shared_expert_prefill_4core(shc, sc);
                     shc.finalize();
-                    built.shexp_cmds[i] = detail::StaticProgram::upload(*rt, shc, ctx.opt_mmap_ion);
+                    built.shexp_cmds[i] = detail::StaticProgram::share(*rt, shc, ctx.opt_mmap_ion);
                 }
             }
 
@@ -6925,7 +6939,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                 }
             }
             req.outputs.push_back({ctx.router_ion.device_addr(), make_tagged_addr(11u, 0), 0});
-            if (li == 0 || !pair_cb) plan->attn_router_cmds[li].fill_request(req);
+            if (li == 0 || !pair_cb) plan->attn_router_cmds[li]->fill_request(req);
             return req;
         };
 
@@ -6958,12 +6972,12 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             const uint32_t E = l.moe.n_experts;
 
             // Overlap: launch static SharedExp_i on NPU IMMEDIATELY while CPU routes & builds routed buckets!
-            const bool launched_static_sh = static_shexp && mw.has_shared && (plan->shexp_cmds[i].storage.valid());
+            const bool launched_static_sh = static_shexp && mw.has_shared && plan->shexp_cmds[i];
             if (launched_static_sh) {
                 MultiFullnetRequest sreq;
                 sreq.inputs.push_back({ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
                 sreq.inputs.push_back({wbuf0->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
-                plan->shexp_cmds[i].fill_request(sreq);
+                plan->shexp_cmds[i]->fill_request(sreq);
                 rt->launch_async(sreq);
                 ctx.stats.multi_fullnet_launches++;
             }
@@ -7183,7 +7197,6 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
         MoeScratchLayout mscratch = plan_moe_scratch_layout(
             cur_M, g.hidden_size, max_ffn_exp, max_top_k, max_ffn_shexp);
         RopeMaskLayout rlayout = plan_rope_mask_layout(cur_M, rotary_dim, kv_bucket);
-        const uint64_t moe_base = nlayout.total_bytes;
 
         CachedMoePrefillAttnPlan p;
         p.neuron_layout = nlayout;
@@ -7198,58 +7211,64 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
         p.attn_router_cmds.resize(n_layers);
         p.shexp_cmds.resize(n_layers);
 
-        for (size_t i = 0; i < n_layers; ++i) {
-            MultiCoreCmdBuffer cmd(rt->topology());
-            uint16_t msg = 0x18;
-            TransformerLayerConfig tcfg;
-            fill_moe_attn_layer_cfg(ctx, g, i, cur_M, kv_bucket, max_seq,
-                                    n_heads, n_kv_heads, head_dim, rotary_dim,
-                                    nlayout, rlayout, wbuf0, kv_buf, rec_buf,
-                                    aux, gdn_conv4_layer_offs[i], cb, tcfg);
-            emit_transformer_attn_and_resnorm_4core(cmd, tcfg, msg);
-            emit_moe_layer_router_step(cmd, g, i, cur_M, nlayout, aux, msg);
-            cmd.finalize();
-            if (g.layers[i].is_gdn) {
-                cmd.patch_addresses(PatchRole::Weight, 13u, aux.layers[i].gdn_conv_w_off, kSlotGdnConvW);
+        // Recurrent layers and shared experts have no dependency on the KV
+        // window. Share their immutable programs with a live, compatible plan.
+        // No separate cache holds ION after the last referencing plan expires.
+        p.prefill_owner = {g.structural_hash, cur_M, cb.gdn_n_seqs,
+            cb.gdn_conv_slot_stride, cb.gdn_rec_slot_stride, gdn_fp32, static_shexp,
+            cb.skip_start_barrier, nlayout.total_bytes, mscratch.total_bytes,
+            aux.aux_ion.device_addr(), gdn_conv4_base};
+        for (const auto& kv : ctx.moe_prefill_plans) {
+            const auto& other = kv.second;
+            if (other.prefill_owner != p.prefill_owner || other.attn_router_cmds.size() != n_layers)
+                continue;
+            for (size_t i = 0; i < n_layers; ++i) {
+                if (g.layers[i].is_gdn) p.attn_router_cmds[i] = other.attn_router_cmds[i];
             }
-            p.attn_router_cmds[i] = detail::StaticProgram::upload(*rt, cmd, ctx.opt_mmap_ion);
-
-            if (static_shexp && moe_w[i].has_shared) {
-                const auto& l = g.layers[i];
-                const auto& mw = moe_w[i];
-                MoeFfnPrefillConfig sc;
-                sc.M = cur_M;
-                sc.hidden_size = g.hidden_size;
-                sc.ffn_exp_size = l.moe.ffn_exp_size;
-                sc.group_size = mw.group_size;
-                sc.tag_weights = kTagLayerWeights;
-                sc.has_shared_expert = true;
-                sc.has_shared_gate = mw.has_shared_gate;
-                sc.ffn_shexp_size = l.moe.ffn_shexp_size;
-                sc.shexp_gate_bits = mw.sh_gate_bits;
-                sc.shexp_up_bits = mw.sh_up_bits;
-                sc.shexp_down_bits = mw.sh_down_bits;
-                sc.shexp_gate_sym_zp = mw.sh_gate_sym_zp;
-                sc.shexp_up_sym_zp = mw.sh_up_sym_zp;
-                sc.shexp_down_sym_zp = mw.sh_down_sym_zp;
-                sc.offset_shexp_gate_w = mw.sh_gate_w;
-                sc.offset_shexp_gate_q = mw.sh_gate_q;
-                sc.offset_shexp_up_w = mw.sh_up_w;
-                sc.offset_shexp_up_q = mw.sh_up_q;
-                sc.offset_shexp_down_w = mw.sh_down_w;
-                sc.offset_shexp_down_q = mw.sh_down_q;
-                sc.offset_shexp_gate_inp = mw.sh_gate_inp;
-                sc.tag_act = kTagActNeuron;
-                sc.offset_norm_x = nlayout.norm;
-                sc.offset_shexp_swiglu = moe_base + mscratch.shexp_swiglu;
-                sc.offset_shexp_out = moe_base + mscratch.shexp_out;
-                sc.offset_shexp_gate_f = moe_base + mscratch.shexp_gate_f;
-                sc.emit_start_barrier = false;
-                sc.emit_end_barrier = true;
-                MultiCoreCmdBuffer shc(rt->topology());
-                emit_moe_shared_expert_prefill_4core(shc, sc);
-                shc.finalize();
-                p.shexp_cmds[i] = detail::StaticProgram::upload(*rt, shc, ctx.opt_mmap_ion);
+            p.shexp_cmds = other.shexp_cmds;
+            break;
+        }
+        std::vector<size_t> pending;
+        for (size_t i = 0; i < n_layers; ++i) {
+            if (!p.attn_router_cmds[i]) pending.push_back(i);
+        }
+        // Compile at most four layers at once, then upload from the submitting
+        // thread. This bounds host scratch and keeps bmlib calls serialized.
+        for (size_t base = 0; base < pending.size(); base += kCoreNum) {
+            const size_t count = std::min<size_t>(kCoreNum, pending.size() - base);
+            std::array<MultiCoreCmdBuffer, kCoreNum> attn, shared;
+            g_thread_pool().parallel_for(count, 1, [&](size_t begin, size_t end) {
+                for (size_t j = begin; j < end; ++j) {
+                    const size_t i = pending[base + j];
+                    auto& cmd = attn[j];
+                    cmd = MultiCoreCmdBuffer(rt->topology());
+                    uint16_t msg = 0x18;
+                    TransformerLayerConfig tcfg;
+                    fill_moe_attn_layer_cfg(ctx, g, i, cur_M, kv_bucket, max_seq,
+                                            n_heads, n_kv_heads, head_dim, rotary_dim,
+                                            nlayout, rlayout, wbuf0, kv_buf, rec_buf,
+                                            aux, gdn_conv4_layer_offs[i], cb, tcfg);
+                    emit_transformer_attn_and_resnorm_4core(cmd, tcfg, msg);
+                    emit_moe_layer_router_step(cmd, g, i, cur_M, nlayout, aux, msg);
+                    cmd.finalize();
+                    if (g.layers[i].is_gdn) {
+                        cmd.patch_addresses(PatchRole::Weight, 13u, aux.layers[i].gdn_conv_w_off, kSlotGdnConvW);
+                    }
+                    if (static_shexp && moe_w[i].has_shared && !p.shexp_cmds[i]) {
+                        const auto sc = shared_expert_config(g, i, moe_w[i], cur_M, nlayout, mscratch);
+                        auto& shc = shared[j];
+                        shc = MultiCoreCmdBuffer(rt->topology());
+                        emit_moe_shared_expert_prefill_4core(shc, sc);
+                        shc.finalize();
+                    }
+                }
+            });
+            for (size_t j = 0; j < count; ++j) {
+                const size_t i = pending[base + j];
+                p.attn_router_cmds[i] = detail::StaticProgram::share(*rt, attn[j], ctx.opt_mmap_ion);
+                if (static_shexp && moe_w[i].has_shared && !p.shexp_cmds[i]) {
+                    p.shexp_cmds[i] = detail::StaticProgram::share(*rt, shared[j], ctx.opt_mmap_ion);
+                }
             }
         }
         return p;
@@ -7395,12 +7414,12 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             const uint32_t E = l.moe.n_experts;
 
             // 1. Launch static SharedExp_i on NPU IMMEDIATELY (overlaps with CPU routing + Wave 0 assembly!)
-            const bool launched_static_sh = static_shexp && mw.has_shared && (plan->shexp_cmds[i].storage.valid());
+            const bool launched_static_sh = static_shexp && mw.has_shared && plan->shexp_cmds[i];
             if (launched_static_sh) {
                 MultiFullnetRequest sreq;
                 sreq.inputs.push_back({ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
                 sreq.inputs.push_back({wbuf0->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
-                plan->shexp_cmds[i].fill_request(sreq);
+                plan->shexp_cmds[i]->fill_request(sreq);
                 rt->launch_async(sreq);
                 ctx.stats.multi_fullnet_launches++;
             }
@@ -7687,7 +7706,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                     }
                 }
                 req.outputs.push_back({ctx.router_ion.device_addr(), make_tagged_addr(11u, 0), 0});
-                plan->attn_router_cmds[li].fill_request(req);
+                plan->attn_router_cmds[li]->fill_request(req);
                 return req;
             };
             run_moe_prefill_chunk(tok_list, plan, make_ms_req);
@@ -7761,7 +7780,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                     req.inputs.push_back({kv_buf->base_addr + kv_write_shift, make_tagged_addr(kTagKvVWrite, 0), 0});
                 }
                 req.outputs.push_back({ctx.router_ion.device_addr(), make_tagged_addr(11u, 0), 0});
-                plan->attn_router_cmds[li].fill_request(req);
+                plan->attn_router_cmds[li]->fill_request(req);
                 return req;
             };
             run_moe_prefill_chunk(tok_list, plan, make_attn_req);
@@ -7807,7 +7826,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                 req.inputs.push_back({kv_buf->base_addr, make_tagged_addr(kTagKvVWrite, 0), 0});
             }
             req.outputs.push_back({ctx.router_ion.device_addr(), make_tagged_addr(11u, 0), 0});
-            tmp_plan.attn_router_cmds[li].fill_request(req);
+            tmp_plan.attn_router_cmds[li]->fill_request(req);
             return req;
         };
         run_moe_prefill_chunk(tok_list, &tmp_plan, make_mixed_req);
