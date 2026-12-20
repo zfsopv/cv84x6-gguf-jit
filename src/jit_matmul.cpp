@@ -895,6 +895,27 @@ Dq2MatMulTilingInfo plan_dq2_matmul_tiling(const Dq2MatMulConfig& cfg,
     }
 
     if (found_std) {
+        // Widen independent output stripes only after choosing the reduction
+        // order. Inserting these into tn_candidates would also change the
+        // resident-Y search, possibly introducing a different K partition.
+        // Short row panels have more room to amortize DMA setup. Keep at
+        // least two stripes per full core for the load/compute pipeline.
+        if (!cfg.force_tn && !cfg.force_tk && !cfg.force_tm && cfg.M > kNpuNum &&
+            best_std.tk == cfg.K && max_core_n >= 1024u && cfg.K <= 4096u) {
+            const uint32_t budget = cfg.M <= 96u
+                                        ? (is_split_plane_bits(cfg.weight_bits) ? 768u : 1024u)
+                                        : 384u;
+            const uint32_t cap = std::min({max_core_n / 2u, 768u, budget * 1024u / cfg.K});
+            for (uint32_t tn = (cap / 32u) * 32u; tn > best_std.tn; tn -= 32u) {
+                auto plan = layout_lmem(best_std.tm, cfg.K, tn, max_core_n, cfg.K, cfg.group_size,
+                                        cfg.weight_bits, false, best_std.preload_all_scale_zp, false);
+                if (plan.total_bytes <= kLaneSize) {
+                    best_std.tn = tn;
+                    best_std.peak_lmem_bytes_per_lane = plan.total_bytes;
+                    break;
+                }
+            }
+        }
         return best_std;
     }
 

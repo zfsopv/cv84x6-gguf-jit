@@ -496,6 +496,31 @@ TEST_CASE(test_short_k_prefill_widens_only_the_output_stripe) {
     }
 }
 
+TEST_CASE(test_wide_prefill_stripes_preserve_k_partition) {
+    for (uint32_t nc : {1u, 2u, 4u}) {
+        for (uint32_t bits : {4u, 5u, 6u, 8u}) {
+            for (uint32_t k : {512u, 1024u, 2048u, 2560u, 4096u}) {
+                Dq2MatMulConfig cfg;
+                cfg.M = 64;
+                cfg.K = k;
+                cfg.N = nc * 2048u;
+                cfg.weight_bits = bits;
+                auto plan = plan_dq2_matmul_tiling(cfg, nc);
+                ASSERT_EQ(plan.tm, cfg.M);
+                ASSERT_EQ(plan.tk, cfg.K);
+                ASSERT_TRUE(plan.tn >= 128u && plan.tn <= 768u);
+                if (k <= 1024u) ASSERT_EQ(plan.tn, 768u);
+                ASSERT_TRUE(plan.peak_lmem_bytes_per_lane <= kLaneSize);
+                cfg.force_tn = 128;
+                auto forced = plan_dq2_matmul_tiling(cfg, nc);
+                ASSERT_EQ(forced.tn, 128u);
+                ASSERT_EQ(plan.tm, forced.tm);
+                ASSERT_EQ(plan.tk, forced.tk);
+            }
+        }
+    }
+}
+
 TEST_CASE(test_ncore_matmul_1_2_4_cores) {
     struct Shape { uint32_t K, N, bits; };
     const Shape shapes[] = {
