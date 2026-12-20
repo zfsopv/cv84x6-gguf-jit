@@ -374,7 +374,7 @@ struct GdnCoreConfig {
     uint64_t offset_z = 0;        // Input [M, val_dim] BF16
     uint64_t offset_alpha = 0;    // Input [M, num_v_heads] BF16
     uint64_t offset_beta = 0;     // Input [M, num_v_heads] BF16
-    uint64_t offset_conv_buf = 0; // Scratch [3 + M, conv_dim] FP32 (used for M > 1)
+    uint64_t offset_conv_buf = 0; // [3 + M, conv_dim] BF16. Row 3 may alias QKV (consumed in stream order).
     uint64_t offset_qkv_act = 0;  // Scratch [M, conv_dim] FP32
     uint64_t offset_gb_buf = 0;   // Scratch [2 * M, num_v_heads] FP32 (exp_g, beta)
     uint64_t offset_o_buf = 0;    // Scratch [M, val_dim] FP32

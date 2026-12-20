@@ -633,6 +633,37 @@ TEST_CASE(test_parallel_repack_bit_exact_and_accuracy_helper) {
     ASSERT_EQ(acc.inf_count, 0u);
 }
 
+TEST_CASE(gdn_history_aliases_projection_without_overwriting_the_next_sequence) {
+    for (auto nc : {1u, 2u, 4u}) {
+        for (auto d : {64u, 96u, 128u}) {
+            constexpr unsigned m = 2 * 129, k = 8, v = 16;
+            const unsigned channels = (2 * k + v) * d;
+            const auto layout = plan_neuron_layout(m, 1024, 1536, 8, 4, 128, false, k, v, d);
+            ASSERT_EQ(layout.gdn_conv_buf + 3ull * channels * 2, layout.gdn_qkv);
+            ASSERT_EQ(layout.gdn_qkv % 4096, 0u);
+            ASSERT_TRUE(layout.gdn_qkv + uint64_t(m) * channels * 2 <= layout.gdn_z);
+            GdnCoreConfig cfg;
+            cfg.M = m;
+            cfg.n_seqs = 2;
+            cfg.num_k_heads = k;
+            cfg.num_v_heads = v;
+            cfg.head_dim = d;
+            cfg.offset_qkv = layout.gdn_qkv;
+            cfg.offset_conv_buf = layout.gdn_conv_buf;
+            cfg.conv_state_slot_stride = 4ull * channels * 4;
+            cfg.rec_state_slot_stride = uint64_t(v) * d * d * 4;
+            MultiCoreCmdBuffer aliased(nc, 4 - nc), separate(nc, 4 - nc);
+            ASSERT_TRUE(emit_gdn_core_4core(aliased, cfg) <= kLaneSize);
+            cfg.offset_conv_buf = layout.total_bytes;
+            ASSERT_TRUE(emit_gdn_core_4core(separate, cfg) <= kLaneSize);
+            for (unsigned c = 0; c < nc; ++c) {
+                ASSERT_TRUE(aliased.core(c).gdma_cmd_count() < separate.core(c).gdma_cmd_count());
+                ASSERT_EQ(aliased.core(c).bdc_cmd_count(), separate.core(c).bdc_cmd_count());
+            }
+        }
+    }
+}
+
 TEST_CASE(test_qwen35_gdn_and_gated_fa_32layer_patch_and_single_launch) {
     // Verify Qwen3.5-4B hybrid 32-layer architecture:
     //   24 GDN layers (16 k-heads, 32 v-heads, d=128, conv_k=4, Q5_K qkv/out, Q8_0 a/b, Q4_K z)

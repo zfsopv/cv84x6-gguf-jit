@@ -47,11 +47,15 @@ NeuronLayout plan_neuron_layout(uint32_t max_M, uint32_t hidden_size, uint32_t f
     l.swiglu = alloc_bf16(static_cast<uint64_t>(max_M) * ffn_size);
 
     if (gdn_conv_dim > 0) {
-        l.gdn_qkv = alloc_bf16(static_cast<uint64_t>(max_M) * gdn_conv_dim);
+        // Prepend the three BF16 history rows to the projection. The
+        // convolution reads the result in place, so it needs no copy of M
+        // full rows. Keep the projection start page-aligned.
+        const auto prefix = align_up_sz(3u * gdn_conv_dim * 2, 4096u);
+        l.gdn_qkv = alloc_bf16(prefix / 2 + uint64_t(max_M) * gdn_conv_dim) + prefix;
+        l.gdn_conv_buf = l.gdn_qkv - 3u * gdn_conv_dim * 2;
         l.gdn_z = alloc_bf16(static_cast<uint64_t>(max_M) * gdn_val_dim);
         l.gdn_alpha = alloc_bf16(static_cast<uint64_t>(max_M) * gdn_num_v_heads);
         l.gdn_beta = alloc_bf16(static_cast<uint64_t>(max_M) * gdn_num_v_heads);
-        l.gdn_conv_buf = alloc_f32(static_cast<uint64_t>(max_M + 3u) * gdn_conv_dim);
         l.gdn_qkv_act = alloc_f32(static_cast<uint64_t>(max_M) * gdn_conv_dim);
         l.gdn_gb_buf = alloc_f32(static_cast<uint64_t>(2u * max_M) * gdn_num_v_heads);
         l.gdn_o_buf = alloc_f32(static_cast<uint64_t>(max_M) * gdn_val_dim);

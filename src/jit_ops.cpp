@@ -3101,6 +3101,10 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
             sub.M = n_seq_tokens;
             sub.n_seqs = 1u;
             sub.offset_qkv = cfg.offset_qkv + static_cast<uint64_t>(s) * n_seq_tokens * conv_dim * 2ULL;
+            // This stream can reuse the previous stream's last three rows:
+            // each core owns the same channels and those rows are dead.
+            if (cfg.offset_qkv == cfg.offset_conv_buf + 3ULL * conv_dim * 2)
+                sub.offset_conv_buf = sub.offset_qkv - 3ULL * conv_dim * 2;
             sub.offset_z = cfg.offset_z + static_cast<uint64_t>(s) * n_seq_tokens * val_dim * 2ULL;
             sub.offset_alpha = cfg.offset_alpha + static_cast<uint64_t>(s) * n_seq_tokens * cfg.num_v_heads * 2ULL;
             sub.offset_beta = cfg.offset_beta + static_cast<uint64_t>(s) * n_seq_tokens * cfg.num_v_heads * 2ULL;
@@ -3259,27 +3263,29 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
         }
     } else {
         // Prefill (M > 1) path: assemble [3 + M, tw] in gdn_conv_buf, update conv_state, run causal k=4 conv + SiLU
-        const uint32_t tw_cap = std::min<uint32_t>(k_per_core * D, 512u);
+        // Keep complete heads per tile to normalize Q/K before storing.
+        const uint32_t tw_cap = std::min(k_per_core, std::max(1u, 512u / D)) * D;
         uint32_t tm_cap = std::min<uint32_t>(cfg.M, 256u);
         auto calc_s1_lmem = [&](uint32_t tm) -> uint32_t {
             uint32_t f = lmem_tensor_bytes(tm, tw_cap, TiuPrec::Fp32);
             uint32_t bf = lmem_tensor_bytes(tm, tw_cap, TiuPrec::Bf16);
-            return bf + 7u * f + lmem_tensor_bytes(1u, tw_cap, TiuPrec::Fp32) +
+            return 4u * bf + 7u * f + lmem_tensor_bytes(1u, tw_cap, TiuPrec::Fp32) +
                    4u * lmem_tensor_bytes(kNpuNum, tw_cap, TiuPrec::Fp32) +
                    lmem_tensor_bytes(4u, tw_cap, TiuPrec::Fp32);
         };
-        while (tm_cap > 16u && calc_s1_lmem(tm_cap) > kLaneSize) {
-            tm_cap = std::max<uint32_t>(16u, tm_cap / 2u);
-        }
+        while (tm_cap > kNpuNum && calc_s1_lmem(tm_cap) > kLaneSize)
+            tm_cap = ((tm_cap - 1) / kNpuNum) * kNpuNum;
+        if (calc_s1_lmem(tm_cap) > kLaneSize)
+            throw std::invalid_argument("GdnCoreConfig: convolution exceeds LMEM");
         uint32_t cur = 0;
         auto alloc = [&](uint32_t sz) { uint32_t a = cur; cur += align64(sz); return a; };
         const uint32_t f_sz = lmem_tensor_bytes(tm_cap, tw_cap, TiuPrec::Fp32);
         const uint32_t bf_sz = lmem_tensor_bytes(tm_cap, tw_cap, TiuPrec::Bf16);
-        const uint32_t x_bf = alloc(bf_sz);
-        const uint32_t x_f = alloc(f_sz);
-        const uint32_t acc = alloc(f_sz);
-        const uint32_t prod = alloc(f_sz);
+        const uint32_t x_bf = alloc(4u * bf_sz);
+        // Four converted taps become temporary sigmoid scratch after the MACs.
         const uint32_t t0 = alloc(f_sz), t1 = alloc(f_sz), t2 = alloc(f_sz), t3 = alloc(f_sz);
+        const uint32_t accum[2] = {alloc(f_sz), alloc(f_sz)};
+        const uint32_t prod = alloc(f_sz);
         const uint32_t w0 = alloc(lmem_tensor_bytes(1u, tw_cap, TiuPrec::Fp32));
         uint32_t w_bc[4];
         for (uint32_t k = 0; k < 4u; ++k) w_bc[k] = alloc(lmem_tensor_bytes(kNpuNum, tw_cap, TiuPrec::Fp32));
@@ -3328,8 +3334,10 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
                                                    x_bf, cfg.tag_act,
                                                    cfg.offset_conv_buf + static_cast<uint64_t>(ch) * 2ULL));
 
-                    // 2. Copy qkv[0..M-1, ch] BF16 -> conv_buf[3..M+2, ch] BF16 (half DDR traffic!)
-                    for (uint32_t m_off = 0; m_off < cfg.M; m_off += tm_cap) {
+                    // 2. The layer projects straight into rows 3..M+2. Keep
+                    // the copy for standalone users with disjoint buffers.
+                    const bool staged = cfg.offset_qkv == cfg.offset_conv_buf + 3ULL * conv_dim * 2;
+                    for (uint32_t m_off = 0; !staged && m_off < cfg.M; m_off += tm_cap) {
                         uint32_t tm = std::min(tm_cap, cfg.M - m_off);
                         st.emit_dma_tensor(make_s2l_2d(tm, tw, conv_dim, DmaFormat::Bf16,
                                                        cfg.tag_act,
@@ -3371,56 +3379,59 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
                                            PatchRole::None, PatchRole::Custom, cfg.slot_conv_state);
                     }
 
-                    // 4. Causal depthwise conv1d + SiLU over M tokens (reads BF16 conv_buf at 2x speed!)
-                    for (uint32_t m_off = 0; m_off < cfg.M; m_off += tm_cap) {
-                        uint32_t tm = std::min(tm_cap, cfg.M - m_off);
-                        for (uint32_t k = 0; k < 4u; ++k) {
-                            st.emit_dma_tensor(make_s2l_2d(tm, tw, conv_dim, DmaFormat::Bf16,
-                                                           cfg.tag_act,
-                                                           cfg.offset_conv_buf + (static_cast<uint64_t>(m_off + k) * conv_dim + ch) * 2ULL,
-                                                           x_bf));
-                            emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tm, tw, x_f, x_bf);
-                            if (k == 0) {
-                                emit_ar_bcast_c(st, ArEuType::Mul, TiuPrec::Fp32, tm, tw, acc, x_f, w_bc[k]);
-                            } else {
-                                emit_ar_bcast_c(st, ArEuType::Mul, TiuPrec::Fp32, tm, tw, prod, x_f, w_bc[k]);
-                                emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, tm, tw, acc, acc, prod);
-                            }
+                    // 4. GDMA materializes the four shifted windows using its
+                    // N stride. The current TIU work overlaps the previous
+                    // output store and the next BF16 input load.
+                    auto load = [&](uint32_t start) {
+                        const auto tm = std::min(tm_cap, cfg.M - start);
+                        auto d = make_s2l_2d(tm, tw, conv_dim, DmaFormat::Bf16, cfg.tag_act,
+                            cfg.offset_conv_buf + (uint64_t(start) * conv_dim + ch) * 2, x_bf);
+                        d.src_nsize = d.dst_nsize = 4;
+                        d.src_nstride = conv_dim;
+                        st.emit_dma_tensor(d);
+                    };
+                    auto store = [&](uint32_t start, uint32_t slot) {
+                        const auto tm = std::min(tm_cap, cfg.M - start);
+                        auto d = make_l2s_2d(tm, D, D, DmaFormat::Fp32, accum[slot], cfg.tag_act,
+                            cfg.offset_qkv_act + (uint64_t(ch) * cfg.M + uint64_t(start) * D) * 4);
+                        d.src_nsize = d.dst_nsize = static_cast<uint16_t>(tw / D);
+                        d.src_nstride = D;
+                        d.src_cstride = tw;
+                        d.dst_nstride = cfg.M * D;
+                        st.emit_dma_tensor(d);
+                    };
+                    load(0);
+                    uint32_t slot = 0;
+                    for (uint32_t start = 0; start < cfg.M; start += tm_cap, slot ^= 1u) {
+                        const auto tm = std::min(tm_cap, cfg.M - start);
+                        const auto acc = accum[slot];
+                        emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tm, tw, t0, x_bf, 4);
+                        st.parallel_begin();
+                        if (start > 0) store(start - tm_cap, slot ^ 1u);
+                        if (cfg.M - start > tm_cap) load(start + tm_cap);
+                        const uint32_t pitch = div_up(tm, kNpuNum) * tw * 4;
+                        for (uint32_t k = 0; k < 4; ++k) {
+                            emit_ar_bcast_c(st, ArEuType::Mul, TiuPrec::Fp32, tm, tw,
+                                            k == 0 ? acc : prod, t0 + k * pitch, w_bc[k]);
+                            if (k) emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, tm, tw, acc, acc, prod);
                         }
                         emit_lmem_fp32_sigmoid(st, tm, tw, acc, prod, t0, t1, t2, t3);
                         emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, tm, tw, acc, acc, prod);
-                        // Store directly into head-major contiguous [total_heads, M, D] FP32
-                        // so Stages 3 & 4 read Q/K/V at 100% contiguous LPDDR5X burst bandwidth!
-                        const uint32_t head_base = ch / D;
-                        const uint32_t n_heads_tile = tw / D;
-                        for (uint32_t hl = 0; hl < n_heads_tile; ++hl) {
-                            const uint32_t h_idx = head_base + hl;
-                            DmaTensorDesc d;
-                            d.stride_enable = 1;
-                            d.src_data_format = DmaFormat::Fp32;
-                            d.src_nsize = 1;
-                            d.src_csize = static_cast<uint16_t>(tm);
-                            d.src_hsize = 1;
-                            d.src_wsize = static_cast<uint16_t>(D);
-                            d.src_nstride = div_up(tm, kNpuNum) * tw;
-                            d.src_cstride = tw;
-                            d.src_hstride = tw;
-                            d.src_wstride = 1;
-                            d.dst_nsize = 1;
-                            d.dst_csize = static_cast<uint16_t>(tm);
-                            d.dst_hsize = 1;
-                            d.dst_wsize = static_cast<uint16_t>(D);
-                            d.dst_nstride = tm * D;
-                            d.dst_cstride = D;
-                            d.dst_hstride = D;
-                            d.dst_wstride = 1;
-                            d.src_addr = make_lmem_dma_addr(acc + hl * D * 4u);
-                            uint64_t hm_off = cfg.offset_qkv_act +
-                                              (static_cast<uint64_t>(h_idx) * cfg.M + m_off) * D * 4ULL;
-                            d.dst_addr = make_tagged_addr(cfg.tag_act, hm_off);
-                            st.emit_dma_tensor(d);
+                        if (ch < 2u * key_dim) {
+                            // Each contiguous D-element piece is one whole
+                            // head, even in a partial last lane group. Inactive
+                            // lanes are reduced independently and never stored.
+                            const uint32_t rows = div_up(tm, kNpuNum) * kNpuNum * (tw / D);
+                            emit_reduce_w(st, ReduceEuType::PowerSum, TiuPrec::Fp32, rows, D, t0, acc);
+                            emit_ar_const(st, ArEuType::Add, TiuPrec::Fp32, rows, 1, t0, t0, f32_bits(1e-6f));
+                            emit_rsqrt_fp32(st, rows, 1, t0, t0);
+                            if (ch < key_dim)
+                                emit_ar_const(st, ArEuType::Mul, TiuPrec::Fp32, rows, 1, t0, t0, f32_bits(q_scale));
+                            emit_ar_bcast_w(st, ArEuType::Mul, TiuPrec::Fp32, rows, D, acc, acc, t0);
                         }
+                        st.parallel_end();
                     }
+                    store((cfg.M - 1) / tm_cap * tm_cap, slot ^ 1u);
                 }
             }
         }
@@ -3517,7 +3528,7 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
     }
 
     // ------------------------------------------------------------------------
-    // Stage 3: L2-Norm Q (with 1/sqrt(D) scale) & K in-place inside gdn_qkv_act
+    // Stage 3: decode L2-Norm Q (1/sqrt(D)) & K. Prefill normalized in Stage 1.
     // ------------------------------------------------------------------------
     if (is_decode && cfg.M <= kNpuNum) {
         // 3-slot ring buffer across all 2*k_per_core heads for full GDMA/TIU overlap!
@@ -3570,7 +3581,7 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
             }
             store_s3(n_items - 1u, (n_items - 1u) % 3u);
         }
-    } else {
+    } else if (is_decode) {
         const uint32_t tm_cap = std::min<uint32_t>(cfg.M, 512u);
         uint32_t cur = 0;
         auto alloc = [&](uint32_t sz) { uint32_t a = cur; cur += align64(sz); return a; };
@@ -3587,10 +3598,8 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
                     const uint32_t ch = h_idx * D;
                     for (uint32_t m_off = 0; m_off < cfg.M; m_off += tm_cap) {
                         uint32_t tm = std::min(tm_cap, cfg.M - m_off);
-                        uint32_t row_stride = is_decode ? conv_dim : D;
-                        uint64_t off = is_decode
-                                           ? (cfg.offset_qkv_act + (static_cast<uint64_t>(m_off) * conv_dim + ch) * 4ULL)
-                                           : (cfg.offset_qkv_act + (static_cast<uint64_t>(h_idx) * cfg.M + m_off) * D * 4ULL);
+                        uint32_t row_stride = conv_dim;
+                        uint64_t off = cfg.offset_qkv_act + (uint64_t(m_off) * conv_dim + ch) * 4ULL;
                         st.emit_dma_tensor(make_s2l_2d(tm, D, row_stride, DmaFormat::Fp32,
                                                        cfg.tag_act, off, x_f));
                         emit_reduce_w(st, ReduceEuType::PowerSum, TiuPrec::Fp32, tm, D, red, x_f);
@@ -3643,7 +3652,7 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
             // Batched [B, C, C]: qk_f, cc_l, cc_a, cc_edg, cc_t0, cc_t1, cc_t2 (7 FP32) + cc_bf0, cc_bf1 (2 BF16)
             total += B * (7u * cc_f_sz + 2u * cc_bf_sz);
             // Batched vectors
-            total += B * (8u * col_sz + row1_sz + rowbc_sz + sc1_sz + 4u * scbc_sz);
+            total += B * (3u * col_sz + row1_sz + rowbc_sz + sc1_sz + scbc_sz);
             return total;
         };
         uint32_t B_cap = std::min(num_chunks, 8u);
@@ -3693,20 +3702,15 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
         const uint32_t cc_bf0 = alloc(B_cap * cc_bf_sz);
         const uint32_t cc_bf1 = alloc(B_cap * cc_bf_sz);
 
-        const uint32_t G_col = alloc(B_cap * col_sz);
+        // Adjacent [B,C,1], [B,C,1] and [B,16,1] vectors have
+        // identical 1-EU strides. Run the same FP32 exp on all three.
+        const uint32_t G_col = alloc(B_cap * (2u * col_sz + scbc_sz));
         const uint32_t bt_col = alloc(B_cap * col_sz);
-        const uint32_t exp_G_col = alloc(B_cap * col_sz);
-        const uint32_t exp_rel_g_col = alloc(B_cap * col_sz);
-        const uint32_t col_t0 = alloc(B_cap * col_sz);
-        const uint32_t col_t1 = alloc(B_cap * col_sz);
-        const uint32_t col_t2 = alloc(B_cap * col_sz);
         const uint32_t row1_f = alloc(B_cap * row1_sz);
         const uint32_t rowbc_f = alloc(B_cap * rowbc_sz);
         const uint32_t sc1_f = alloc(B_cap * sc1_sz);
-        const uint32_t scbc_f = alloc(B_cap * scbc_sz);
-        const uint32_t sc_t0 = alloc(B_cap * scbc_sz);
-        const uint32_t sc_t1 = alloc(B_cap * scbc_sz);
-        const uint32_t sc_t2 = alloc(B_cap * scbc_sz);
+        const uint32_t scbc_f = G_col + 2u * B_cap * col_sz;
+        const uint32_t sc_t0 = cc_t0, sc_t1 = cc_t1, sc_t2 = cc_t2;
         peak_lmem = std::max(peak_lmem, cur);
 
         const uint64_t head_state_bytes = static_cast<uint64_t>(D) * D * (cfg.rec_state_bf16 ? 2ULL : 4ULL);
@@ -3797,6 +3801,9 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
                     const uint32_t batch_tok_off = cb0 * C;
                     const uint32_t batch_tok_len = std::min(B * C, cfg.M - batch_tok_off);
                     const bool has_partial = (batch_tok_len < B * C);
+                    const uint32_t exp_G_col = G_col;
+                    const uint32_t exp_rel_g_col = G_col + B * col_sz;
+                    const uint32_t exp_last = exp_rel_g_col + B * col_sz;
 
                     // 1. Load Q & K for all B chunks in 1 contiguous LPDDR5X burst (head-major [H, M, D])!
                     if (has_partial) {
@@ -3853,14 +3860,14 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
                         emit_lmem_fp32_exp_n(st, B, C, C, cc_t0, cc_edg, cc_t0, cc_t1, cc_t2);
                         emit_ar_bcast_n(st, ArEuType::Mul, TiuPrec::Fp32, B, C, C, cc_edg, cc_edg, m_tril);
 
-                        emit_lmem_fp32_exp_n(st, B, C, 1u, G_col, exp_G_col, col_t0, col_t1, col_t2);
-
                         emit_ar_bcast_n(st, ArEuType::Mul, TiuPrec::Fp32, B, 1u, C, row1_f, row1_f, m_last);
                         emit_reduce_w(st, ReduceEuType::Sum, TiuPrec::Fp32, 1u, C, sc1_f, row1_f, B);
-                        emit_lane_bcast(st, TiuPrec::Fp32, 1u, scbc_f, sc1_f, B);
-                        emit_ar_rev_bcast_cw_sub(st, TiuPrec::Fp32, C, 1u, col_t0, scbc_f, G_col, B);
-                        emit_lmem_fp32_exp_n(st, B, C, 1u, col_t0, exp_rel_g_col, col_t0, col_t1, col_t2);
-                        emit_lmem_fp32_exp_n(st, B, kNpuNum, 1u, scbc_f, scbc_f, sc_t0, sc_t1, sc_t2);
+                        emit_lane_bcast(st, TiuPrec::Fp32, 1u, exp_last, sc1_f, B);
+                        emit_ar_rev_bcast_cw_sub(st, TiuPrec::Fp32, C, 1u, exp_rel_g_col, exp_last, G_col, B);
+                        // cc_t* are dead after exp_dG. The total vector length
+                        // is a multiple of the lane count, including the tail.
+                        emit_lmem_fp32_exp_n(st, 1u, B * (2u * C + kNpuNum), 1u,
+                                             G_col, G_col, cc_t0, cc_t1, cc_t2);
 
                         // 4. Batched K_beta, V_beta (in-place in v_f) & L = ((K_beta @ K^T) * exp_dG) * stril
                         emit_ar_bcast_w(st, ArEuType::Mul, TiuPrec::Fp32, C, D, kb_f, k_f, bt_col, B);
@@ -3940,7 +3947,8 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
                                                  cc_bf0 + b * cc_bf_sz, cd_bf0 + b * cd_bf_sz,
                                                  w_f + b * cd_f_sz, TiuPrec::Fp32));
                             emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, C, D, o_f, o_f, w_f + b * cd_f_sz);
-                            // Store O[vh, coff..+clen] contiguously (head-major [num_v_heads, M, D]!)
+                            // O is final. Overlap its write with the state update.
+                            st.parallel_begin();
                             st.emit_dma_tensor(make_l2s_2d(clen, D, D, DmaFormat::Fp32, o_f, cfg.tag_act, o_off));
 
                             // S_T = exp(G_last[b]) * S_T + U_eff_bf^T @ K_w_bf[b]
@@ -3950,8 +3958,9 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
                             st.emit_mm2(make_mm2(Mm2EuType::NN, D, D, C, D,
                                                  dc_bf, cd_bf1 + b * cd_bf_sz, ds_f, TiuPrec::Fp32));
                             emit_ar_bcast_cw(st, ArEuType::Mul, TiuPrec::Fp32, D, D,
-                                             s_mat[r], s_mat[r], scbc_f + b * kEuBytes);
+                                             s_mat[r], s_mat[r], exp_last + b * kEuBytes);
                             emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, D, D, s_mat[r], s_mat[r], ds_f);
+                            st.parallel_end();
                         }
                     }
                 }

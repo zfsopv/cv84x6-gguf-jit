@@ -156,7 +156,7 @@ struct NeuronLayout {
     uint64_t gdn_z = 0;        // [M, val_dim] BF16
     uint64_t gdn_alpha = 0;    // [M, num_v_heads] BF16
     uint64_t gdn_beta = 0;     // [M, num_v_heads] BF16
-    uint64_t gdn_conv_buf = 0; // [3 + M, conv_dim] FP32
+    uint64_t gdn_conv_buf = 0; // [3 + M, conv_dim] BF16, row 3 aliases gdn_qkv
     uint64_t gdn_qkv_act = 0;  // [M, conv_dim] FP32
     uint64_t gdn_gb_buf = 0;   // [2 * M, num_v_heads] FP32
     uint64_t gdn_o_buf = 0;    // [M, val_dim] FP32
