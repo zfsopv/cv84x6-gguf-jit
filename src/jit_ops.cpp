@@ -2217,7 +2217,11 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
     // complete KV range and reduction order. Exactly one writer per group.
     // Decode already computes all Q heads for a KV head in a single MM2.
     const bool share_kv = (cfg.skip_kv_write || cfg.kv_ready_msg_id) && cfg.can_shard_queries(num_cores);
-    const uint32_t q_shards = share_kv ? num_cores / cfg.n_kv_heads : 1u;
+    // A single decode query already uses all GQA rows in one MM2.
+    // Instead distribute complete (KV head, stream) pairs when some
+    // cores would otherwise idle. Never split a softmax reduction.
+    const bool stream_split = cfg.kv_ready_msg_id && cfg.can_shard_streams(num_cores);
+    const uint32_t q_shards = (share_kv || stream_split) ? num_cores / cfg.n_kv_heads : 1u;
     uint32_t kv_start[kCoreNum] = {0, 0, 0, 0};
     uint32_t kv_len[kCoreNum] = {0, 0, 0, 0};
     {
@@ -2225,7 +2229,7 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
         uint32_t rem = cfg.n_kv_heads % num_cores;
         uint32_t pos = 0;
         for (uint32_t c = 0; c < num_cores; ++c) {
-            if (share_kv) {
+            if (q_shards > 1u) {
                 kv_start[c] = c / q_shards;
                 kv_len[c] = 1u;
                 continue;
@@ -2581,6 +2585,7 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
         if (is_decode) {
             // Preload & lane-broadcast RoPE cos/sin ONCE per core for all n_streams (eliminates 2*kv_len*n_streams reloads!)
             for (uint32_t s = 0; s < cfg.n_streams; ++s) {
+                if (stream_split && s % q_shards != c % q_shards) continue;
                 uint64_t cs_off = static_cast<uint64_t>(s) * half_R * 4ULL;
                 st.emit_dma_tensor(
                     make_s2l_2d(1, half_R, half_R, DmaFormat::Fp32,
@@ -2601,7 +2606,7 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
             for (uint32_t kh = 0; kh < kv_len[c]; ++kh) {
                 const uint32_t h_kv = kv_start[c] + kh;
                 for (uint32_t s = 0; s < cfg.n_streams; ++s) {
-                    fa_items.push_back({h_kv, s});
+                    if (!stream_split || s % q_shards == c % q_shards) fa_items.push_back({h_kv, s});
                 }
             }
 
@@ -2660,6 +2665,12 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                     st.parallel_end();
                 }
                 store_k_a(fa_items.size() - 1u, static_cast<uint32_t>((fa_items.size() - 1u) & 1u));
+            }
+
+            // Unified caches allow peers to read cells written by this
+            // stream (notably during speculative verification).
+            if (stream_split && !cfg.skip_kv_write) {
+                st.emit_msg_sync(cmd_buf.map_msg_id(cfg.kv_ready_msg_id), cmd_buf.total_engines());
             }
 
             // Step B: Fully overlapped multi-stream Q-Norm + RoPE + FlashAttention (+ Gate) across ALL (kh, s, blk)!

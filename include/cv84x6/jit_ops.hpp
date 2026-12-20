@@ -285,6 +285,13 @@ struct GqaAttentionConfig {
     // Nonzero reserves a separate fence between a single writer for each KV
     // head and all of its query readers. Read-only attention needs no fence.
     uint16_t kv_ready_msg_id = 0;
+
+    bool can_shard_streams(uint32_t cores) const {
+        return (skip_kv_write || per_token_kv_write) && !kv_write_only &&
+               M == n_streams && n_streams > 1 && kv_write_runs.empty() &&
+               n_kv_heads && n_kv_heads < cores && cores % n_kv_heads == 0 &&
+               n_streams >= cores / n_kv_heads;
+    }
     // Verified on every invocation: row r sees [0, kv_bucket - M + r].
     bool causal_suffix = false;
     // For an aligned causal suffix, every partially visible tile lies

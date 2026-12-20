@@ -200,6 +200,40 @@ TEST_CASE(test_read_only_gqa_splits_query_heads) {
     }
 }
 
+TEST_CASE(test_gqa_decode_shares_work_by_stream) {
+    for (uint32_t cores : {2u, 4u}) {
+        for (uint32_t count : {2u, 3u, 4u, 8u}) {
+            GqaAttentionConfig a;
+            a.M = a.n_streams = count;
+            a.kv_bucket = a.max_seq = 576;
+            a.n_heads = 8;
+            a.n_kv_heads = cores / 2;
+            a.has_qk_norm = false;
+            a.emit_end_barrier = false;
+            ASSERT_TRUE(!a.can_shard_streams(cores));
+            a.per_token_kv_write = true;
+            for (uint32_t i = 0; i < count; ++i) a.kv_write_tags[i] = 11 + i;
+            ASSERT_TRUE(a.can_shard_streams(cores));
+            MultiCoreCmdBuffer reference(cores, 4 - cores), split(cores, 4 - cores);
+            emit_gqa_attention_4core(reference, a);
+            a.kv_ready_msg_id = 0x19;
+            emit_gqa_attention_4core(split, a);
+            for (uint32_t k = 0; k < a.n_kv_heads; ++k) {
+                const auto& even = split.core(2 * k);
+                const auto& odd = split.core(2 * k + 1);
+                ASSERT_TRUE(even.gdma_cmd_count() > 2 && odd.gdma_cmd_count() > 2);
+                // Disjoint streams including RoPE. Both cores add one fence.
+                ASSERT_EQ(even.gdma_cmd_count() + odd.gdma_cmd_count(),
+                          reference.core(k).gdma_cmd_count() + 4);
+                ASSERT_EQ(even.bdc_cmd_count() + odd.bdc_cmd_count(),
+                          reference.core(k).bdc_cmd_count() + 4);
+            }
+            a.kv_write_runs = {{0, count, 0}};
+            ASSERT_TRUE(!a.can_shard_streams(cores));
+        }
+    }
+}
+
 TEST_CASE(test_gqa_one_writer_per_sharded_head) {
     for (uint32_t cores : {2u, 4u}) {
         for (uint32_t kv : {1u, 2u}) {
