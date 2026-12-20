@@ -529,8 +529,15 @@ void calc_repacked_layout(const ggml_tensor* t,
             out_bits = 4u;
             out_w_bytes = N * (K / 2u);
             break;
-        case GGML_TYPE_Q5_K:
         case GGML_TYPE_IQ4_NL:
+            // The split-plane packer falls back to W8 for partial 256-element tiles.
+            if (K % 256u != 0) {
+                out_bits = 8u;
+                out_w_bytes = N * K;
+                break;
+            }
+            [[fallthrough]];
+        case GGML_TYPE_Q5_K:
         case GGML_TYPE_IQ4_XS:
             out_bits = 5u;
             out_w_bytes = N * (K / 2u) + N * (K / 8u);
@@ -558,7 +565,7 @@ void calc_repacked_layout(const ggml_tensor* t,
         if (plan_moe_sliced_weight_layout(static_cast<uint32_t>(N), static_cast<uint32_t>(K),
                                           static_cast<uint32_t>(E), out_bits, out_group_size,
                                           sym_zp, sl)) {
-            out_total_bytes = static_cast<size_t>(sl.total_bytes);
+            out_total_bytes = std::max(out_total_bytes, static_cast<size_t>(sl.total_bytes));
         }
     }
 }
@@ -663,6 +670,7 @@ struct RepackedTensorInfo {
     uint32_t weight_bits = 4;
     uint32_t group_size = 32;
     uint16_t sym_zp_bf16 = 0;   // 0 = 4B scale_zp; 0x4100/0x4300 = 2B symmetric scale_bf16
+    bool exact_g128 = false;
     ggml_type orig_type = GGML_TYPE_Q4_K;
     MoeSlicedWeightLayout moe_sliced; // Populated when E > 1 uses Expert-Major N-Sliced GDMA_gather layout
     // Only kept on host mock mode (non-bmlib) for exact CPU simulation tests
@@ -762,6 +770,14 @@ struct Cv84x6BufferContext {
 
 #ifdef CV84X6_ENABLE_BMLIB
     IonBuffer ion;
+    // GGML registers the tensor set before uploading weights. A fused layer
+    // currently has one group_size, so commit the scale change as a unit.
+    struct ScaleGroup {
+        std::vector<uint64_t> offsets;
+        size_t eligible = 0;
+    };
+    std::unordered_map<std::string, ScaleGroup> scale_groups;
+    bool needs_expert_stride = false;
 #else
     std::vector<uint8_t> host_mem;
     size_t host_align_pad = 0;
@@ -771,7 +787,11 @@ struct Cv84x6BufferContext {
     // Keyed by byte offset inside this buffer
     std::unordered_map<uint64_t, RepackedTensorInfo> repacked_map;
     // Partial staging for chunked set_tensor on repacked weights (if ever used)
-    std::unordered_map<uint64_t, std::vector<uint8_t>> partial_staging;
+    struct Staging {
+        std::vector<uint8_t> bytes;
+        std::vector<std::pair<size_t, size_t>> ranges;
+    };
+    std::unordered_map<uint64_t, Staging> partial_staging;
     // Host shadow for small compute inputs/outputs (zero D2S/S2D bounce!)
     std::unordered_map<uint64_t, HostShadowEntry> host_shadows;
     // Registered KV cache head-major layouts for transparent llama-server prompt-cache state save/restore
@@ -971,9 +991,34 @@ void* cv84x6_buffer_get_base(ggml_backend_buffer_t buffer) {
     return reinterpret_cast<void*>(static_cast<uintptr_t>(ctx->base_addr));
 }
 
+#ifdef CV84X6_ENABLE_BMLIB
+// Use GGUF block boundaries, independent of architecture. Unnamed / custom
+// tensors retain g32. A tied output weight is also a standalone projection.
+std::string scale_group_key(const ggml_tensor* t) {
+    const std::string name(t->name);
+    if (name == "output.weight" || name == "token_embd.weight") return name;
+    if (name.compare(0, 4, "blk.") != 0) return {};
+    const auto end = name.find('.', 4);
+    return end == std::string::npos ? std::string{} : name.substr(0, end);
+}
+#endif
+
 enum ggml_status cv84x6_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tensor) {
+#ifdef CV84X6_ENABLE_BMLIB
+    if (!tensor->view_src && is_repackable_weight(tensor)) {
+        auto* ctx = static_cast<Cv84x6BufferContext*>(buffer->context);
+        std::lock_guard<std::mutex> lock(ctx->mu);
+        // HC decode patches the expert base address, requiring contiguous
+        // per-expert layout. Do not mix sliced and strided addressing.
+        if (std::strstr(tensor->name, ".hc_attn_") ||
+            std::strstr(tensor->name, ".ffn_gate_up_exps.")) ctx->needs_expert_stride = true;
+        const auto key = scale_group_key(tensor);
+        if (!key.empty()) ctx->scale_groups[key].offsets.push_back(ctx->offset_of(tensor));
+    }
+#else
     (void)buffer;
     (void)tensor;
+#endif
     return GGML_STATUS_SUCCESS;
 }
 
@@ -1043,6 +1088,121 @@ void cv84x6_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tens
     ctx->clear_epoch.fetch_add(1);
 }
 
+#ifdef CV84X6_ENABLE_BMLIB
+// Called under the buffer lock while loading. Keep the g32 allocation and
+// plane starts. Only the scale row and expert pitch shrink, never the weights.
+// Before promotion each offset must have been seen once and passed the raw
+// FP16 check. No multi-K reduction changes are allowed for large projections.
+void finish_scale_group(Cv84x6BufferContext& ctx, const ggml_tensor* tensor) {
+    const auto it = ctx.scale_groups.find(scale_group_key(tensor));
+    if (it == ctx.scale_groups.end()) return;
+    auto& group = it->second;
+    if (++group.eligible != group.offsets.size()) return;
+    for (const auto off : group.offsets) {
+        const auto mi = ctx.repacked_map.find(off);
+        if (mi == ctx.repacked_map.end() || !mi->second.exact_g128 ||
+            mi->second.group_size != 32u) return;
+    }
+    auto* data = static_cast<uint8_t*>(ctx.ion.map());
+    for (const auto off : group.offsets) {
+        auto& m = ctx.repacked_map.at(off);
+        auto& sl = m.moe_sliced;
+        const size_t count = sl.enabled() ? sl.n_slices : m.E;
+        const size_t stride = sl.enabled() ? sl.q_slice_stride : m.expert_stride;
+        const size_t base = sl.enabled() ? sl.q_base : m.q_offset;
+        const size_t ng = static_cast<size_t>(m.N) * m.E * (m.K / 32u) / count;
+        for (size_t i = 0; i < count; ++i) {
+            const size_t q = base + i * stride;
+            compact_g128_scales(reinterpret_cast<uint16_t*>(data + q), ng);
+            ctx.ion.flush(q, ng / 4u * sizeof(uint16_t));
+        }
+        if (sl.enabled()) {
+            sl.ng /= 4;
+            sl.q_exp_stride /= 4;
+        }
+        m.group_size = 128;
+    }
+    if (env_flag("CV84X6_GGML_DEBUG")) {
+        std::fprintf(stderr, "[cv84x6-ggml] lossless g128 %s (%zu tensors)\n",
+                     it->first.c_str(), group.offsets.size());
+    }
+    ctx.scale_groups.erase(it);
+}
+
+// Write disjoint row ranges straight into the final planes. A single flush publishes
+// the tensor after the workers have joined. Keep the allocation layout independent
+// of mmap availability so an unmappable heap can still use staged uploads.
+bool pack_mapped_weight(IonBuffer& ion, const uint8_t* src, GgmlType type,
+                        const RepackOptions& options, RepackedTensorInfo& meta,
+                        size_t total, bool sliced) {
+    const uint32_t K = meta.K, N = meta.N, E = meta.E;
+    const size_t base = meta.w_offset;
+    if (base > ion.size() || total > ion.size() - base) {
+        throw std::out_of_range("repacked tensor exceeds weight buffer");
+    }
+    auto* dst = static_cast<uint8_t*>(ion.map());
+    if (!dst) return false;
+
+    size_t bs = 0, ts = 0;
+    ggml_type_block_info(type, bs, ts);
+    const size_t row_bytes = (K / bs) * ts;
+    auto& sl = meta.moe_sliced;
+    if (sliced) {
+        sl.w0_base += base;
+        if (sl.p1_kb) sl.w1_base += base;
+        sl.q_base += base;
+    }
+
+    // Bound temporary decoded weights even for vocabulary-sized projections.
+    const uint32_t rows = std::max(1u, (512u * 1024u) / K);
+    const uint32_t slice_rows = sliced ? sl.slice_n : N;
+    const uint32_t tiles = div_up(slice_rows, rows);
+    const size_t jobs = static_cast<size_t>(E) * (N / slice_rows) * tiles;
+    std::exception_ptr failure;
+    std::mutex error_mu;
+    g_thread_pool().parallel_for(jobs, 1u, [&](size_t begin, size_t end) {
+        try {
+            GgufTensorInfo info;
+            info.ndim = 2;
+            info.type = type;
+            for (size_t job = begin; job < end; ++job) {
+                const size_t e = job / tiles % E, slice = job / tiles / E;
+                const uint32_t r = (job % tiles) * rows;
+                const uint32_t nr = std::min(rows, slice_rows - r);
+                info.shape = {nr, K};
+                info.gguf_dims = {K, nr};
+                info.nbytes = nr * row_bytes;
+                info.data = src + ((e * N + slice * slice_rows) + r) * row_bytes;
+                const auto part = repack_tensor_to_dq2(info, options);
+                if (part.weight_bits != meta.weight_bits || part.sym_zp_bf16 != meta.sym_zp_bf16) {
+                    throw std::logic_error("repacked weight layout mismatch");
+                }
+                const size_t p0 = part.plane0_k_bytes(), p1 = part.plane1_k_bytes();
+                const size_t qb = part.num_groups() * part.scale_elem_bytes();
+                const size_t off = e * meta.expert_stride;
+                const size_t w0 = sliced ? sl.w0_base + slice * sl.w0_slice_stride + e * sl.w0_exp_stride
+                                         : base + off;
+                const size_t w1 = sliced ? sl.w1_base + slice * sl.w1_slice_stride + e * sl.w1_exp_stride
+                                         : w0 + N * p0;
+                const size_t q = sliced ? sl.q_base + slice * sl.q_slice_stride + e * sl.q_exp_stride
+                                        : meta.q_offset + off;
+                std::memcpy(dst + w0 + r * p0, part.weights.data(), nr * p0);
+                if (p1) std::memcpy(dst + w1 + r * p1, part.weights.data() + nr * p0, nr * p1);
+                const void* scales = part.has_sym_scale_2b() ? static_cast<const void*>(part.scale_bf16.data())
+                                                            : static_cast<const void*>(part.scale_zp.data());
+                std::memcpy(dst + q + r * qb, scales, nr * qb);
+            }
+        } catch (...) {
+            std::lock_guard<std::mutex> guard(error_mu);
+            if (!failure) failure = std::current_exception();
+        }
+    });
+    if (failure) std::rethrow_exception(failure);
+    ion.flush(base, total);
+    return true;
+}
+#endif
+
 void repack_and_upload_tensor(Cv84x6BufferContext* ctx, ggml_tensor* tensor, const uint8_t* raw_data) {
     GgmlType gt{};
     map_ggml_quant_type(tensor->type, gt);
@@ -1075,6 +1235,22 @@ void repack_and_upload_tensor(Cv84x6BufferContext* ctx, ggml_tensor* tensor, con
     meta.sym_zp_bf16 = sym_zp;
     meta.orig_type = tensor->type;
 
+#ifdef CV84X6_ENABLE_BMLIB
+    if (ggml_is_contiguous(tensor) && !env_flag("CV84X6_NO_DIRECT_PACK") &&
+        !env_flag("CV84X6_NO_MMAP_ION")) {
+        const bool sliced = E > 1u && !ctx->needs_expert_stride && !env_flag("CV84X6_MOE_HOST_ROUTE") &&
+            plan_moe_sliced_weight_layout(N, K, E, exp_bits, exp_gs, sym_zp, meta.moe_sliced);
+        if (pack_mapped_weight(ctx->ion, raw_data, gt, ropts, meta, exp_tot, sliced)) {
+            const bool fold = sym_zp && K <= 4096u && !env_flag("CV84X6_NO_G128") &&
+                has_exact_g128_scales(gt, raw_data, ggml_nbytes(tensor), K);
+            meta.exact_g128 = fold;
+            std::lock_guard<std::mutex> lk(ctx->mu);
+            ctx->repacked_map[base_off] = std::move(meta);
+            if (fold) finish_scale_group(*ctx, tensor);
+            return;
+        }
+    }
+#endif
     if (E == 1u) {
         GgufTensorInfo info;
         info.name = tensor->name;
@@ -1105,6 +1281,9 @@ void repack_and_upload_tensor(Cv84x6BufferContext* ctx, ggml_tensor* tensor, con
         const uint32_t chunk_e = std::min<uint32_t>(E, 16u);
         MoeSlicedWeightLayout sl;
         const bool use_sliced =
+#ifdef CV84X6_ENABLE_BMLIB
+            !ctx->needs_expert_stride &&
+#endif
             !env_flag("CV84X6_MOE_HOST_ROUTE") &&
             plan_moe_sliced_weight_layout(N, K, E, exp_bits, exp_gs, sym_zp, sl);
 #ifndef CV84X6_ENABLE_BMLIB
@@ -1247,7 +1426,14 @@ void cv84x6_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tensor,
     // Zero-requantization parallel repack for 2D & 3D quantized weights!
     if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && is_repackable_weight(tensor)) {
         const size_t full_bytes = ggml_nbytes(tensor);
+        if (offset > full_bytes || size > full_bytes - offset) {
+            throw std::out_of_range("weight upload exceeds source tensor");
+        }
         if (offset == 0 && size == full_bytes) {
+            {
+                std::lock_guard<std::mutex> lk(ctx->mu);
+                ctx->partial_staging.erase(base_off);
+            }
             repack_and_upload_tensor(ctx, tensor, static_cast<const uint8_t*>(data));
             return;
         }
@@ -1256,11 +1442,23 @@ void cv84x6_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tensor,
         {
             std::lock_guard<std::mutex> lk(ctx->mu);
             auto& stg = ctx->partial_staging[base_off];
-            if (stg.size() < full_bytes) stg.resize(full_bytes, 0);
-            std::memcpy(stg.data() + offset, data, size);
-            if (offset + size >= full_bytes) {
-                completed = std::move(stg);
+            stg.bytes.resize(full_bytes);
+            std::memcpy(stg.bytes.data() + offset, data, size);
+            // The tail can arrive first. Coalesce overlapping / repeated writes
+            // before committing a complete tensor to the scale eligibility check.
+            size_t lo = offset, hi = offset + size;
+            auto it = stg.ranges.begin();
+            while (it != stg.ranges.end() && it->second < lo) ++it;
+            while (it != stg.ranges.end() && it->first <= hi) {
+                lo = std::min(lo, it->first);
+                hi = std::max(hi, it->second);
+                it = stg.ranges.erase(it);
+            }
+            if (lo == 0 && hi == full_bytes) {
+                completed = std::move(stg.bytes);
                 ctx->partial_staging.erase(base_off);
+            } else {
+                stg.ranges.emplace(it, lo, hi);
             }
         }
         if (!completed.empty()) {
@@ -2039,6 +2237,7 @@ struct CachedMoePrefillAttnPlan {
     bool fa_per_token_kv_write = false;
     bool has_head = false;
     std::vector<UploadedCmdBuffer> attn_router_cmds;
+    std::vector<MultiCoreCmdBuffer> cb_tails;
     std::vector<UploadedCmdBuffer> shexp_cmds; // Static per-layer SharedExp (launched async before routing!)
     UploadedCmdBuffer head_cmd;                // Optional M=B batched OutputNorm + lm_head (for CB B=2..8)
     UploadedCmdBuffer q4_hc_init_cmd;          // Optional Qwen4 HcInit
@@ -2062,6 +2261,8 @@ struct Cv84x6BackendContext {
     bool debug = false;
     bool print_stats = false;
     bool profile = false;
+    bool probed_onchip = false;
+    bool probed_host = false;
     FusionStats stats;
     ProfileAccum prof;
 
@@ -4625,6 +4826,9 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
         if (l.moe.top_k > 8u || moe_w[i].stride_gate != moe_w[i].stride_up) {
             all_fast_tag_shift = false;
         }
+        if (moe_w[i].gate_sliced.enabled() || moe_w[i].up_sliced.enabled() || moe_w[i].down_sliced.enabled()) {
+            all_fast_tag_shift = false; // A strided tag cannot address even one sliced projection.
+        }
         if (!moe_w[i].gate_sliced.enabled() || !moe_w[i].up_sliced.enabled() || !moe_w[i].down_sliced.enabled()) {
             all_moe_sliced = false;
         }
@@ -5149,7 +5353,8 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                                          double& out_up_ms,
                                          size_t& out_bdc_b,
                                          size_t& out_gdma_b,
-                                         bool do_prof) {
+                                         bool do_prof,
+                                         const MultiCoreCmdBuffer* tail = nullptr) {
         auto now_ms = []() {
             return std::chrono::duration<double, std::milli>(
                        std::chrono::steady_clock::now().time_since_epoch())
@@ -5170,15 +5375,29 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             std::array<size_t, kCoreNum> bdc_cap{}, gdma_cap{};
             estimate_moe_ffn_prefill_bytes(pc, route, bdc_cap, gdma_cap, nc);
             for (uint32_t c = 0; c < nc; ++c) {
-                ensure_ion(bdc_pool[c], std::max<size_t>(bdc_cap[c], 65536u));
-                ensure_ion(gdma_pool[c], std::max<size_t>(gdma_cap[c], 65536u));
+                ensure_ion(bdc_pool[c], std::max<size_t>(bdc_cap[c], 65536u) + (tail ? tail->core(c).bdc_size() : 0));
+                ensure_ion(gdma_pool[c], std::max<size_t>(gdma_cap[c], 65536u) + (tail ? tail->core(c).gdma_size() : 0));
                 uint8_t* bp = static_cast<uint8_t*>(bdc_pool[c].map());
                 uint8_t* gp = static_cast<uint8_t*>(gdma_pool[c].map());
-                cmd_tmp.core(c).bind_external_buffers(bp, bdc_pool[c].size(), gp, gdma_pool[c].size());
+                cmd_tmp.core(c).bind_external_buffers(
+                    bp, bdc_pool[c].size() - (tail ? tail->core(c).bdc_size() : 0),
+                    gp, gdma_pool[c].size() - (tail ? tail->core(c).gdma_size() : 0));
             }
             emit_moe_ffn_prefill_4core(
                 cmd_tmp, pc, route, /*finalize_in_workers=*/true,
                 [&](uint32_t c, size_t b_sz, size_t g_sz) {
+                    // The CB attention stage uses the same activation/weight tags.
+                    // Append it as an independent command group before flushing,
+                    // preserving all intra-group dependencies and end barriers.
+                    if (tail) {
+                        const auto& next = tail->core(c);
+                        std::memcpy(static_cast<uint8_t*>(bdc_pool[c].map()) + b_sz,
+                                    next.bdc_data(), next.bdc_size());
+                        std::memcpy(static_cast<uint8_t*>(gdma_pool[c].map()) + g_sz,
+                                    next.gdma_data(), next.gdma_size());
+                        b_sz += next.bdc_size();
+                        g_sz += next.gdma_size();
+                    }
                     bdc_pool[c].flush(0, b_sz);
                     gdma_pool[c].flush(0, g_sz);
                 });
@@ -5195,6 +5414,14 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                     static_cast<uint32_t>(b_sz),
                     static_cast<uint32_t>(g_sz),
                 });
+                if (tail) {
+                    const auto& next = tail->core(c);
+                    out_req.cmd_groups[c].push_back(CmdGroupDesc{
+                        static_cast<int32_t>(next.bdc_cmd_count()), static_cast<int32_t>(next.gdma_cmd_count()),
+                        static_cast<uint32_t>(next.bdc_size()), static_cast<uint32_t>(next.gdma_size())});
+                    out_bdc_b += next.bdc_size();
+                    out_gdma_b += next.gdma_size();
+                }
                 cmd_tmp.core(c).unbind_external_buffers();
             }
             if (do_prof) out_jit_ms += now_ms() - t0;
@@ -5599,9 +5826,8 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
         }
 
         // One-shot isolated microsecond silicon waterfall probe when CV84X6_MOE_WATERFALL=2
-        static bool g_wf_onchip_done = false;
-        if (env_int("CV84X6_MOE_WATERFALL", 0) >= 2 && !g_wf_onchip_done && local_c0 >= 8u) {
-            g_wf_onchip_done = true;
+        if (env_int("CV84X6_MOE_WATERFALL", 0) >= 2 && !ctx.probed_onchip && local_c0 >= 8u) {
+            ctx.probed_onchip = true;
             auto bench_cmd = [&](const MultiCoreCmdBuffer& cbuf, const MultiFullnetRequest& base_req, int reps) -> double {
                 UploadedCmdBuffer up = rt->upload_cmd_buffer(cbuf, 1);
                 MultiFullnetRequest rq = base_req;
@@ -5625,7 +5851,10 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                 brq.inputs.push_back({gdn_conv4_run_base, make_tagged_addr(kTagGdnConvState, 0), 0});
                 brq.inputs.push_back({gdn_rec_run_base, make_tagged_addr(kTagGdnRecState, 0), 0});
             }
-            brq.outputs.push_back({ctx.logits_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
+            // A probe reruns lm_head with synthetic activations. Keep the
+            // pending graph result intact until GGML materializes its logits.
+            auto probe_logits = rt->alloc_ion(ctx.logits_ion.size());
+            brq.outputs.push_back({probe_logits.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
 
             const uint64_t moe_base = plan->neuron_layout.total_bytes;
             double launch_ovh_us = 0.0, rtk_us = 0.0, moe_full_us = 0.0, moe_routed_us = 0.0, head_us = 0.0;
@@ -6306,9 +6535,8 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
         // One-shot isolated microsecond silicon waterfall probe when CV84X6_MOE_WATERFALL=2
         // (times isolated GDN, FA, Router, MoE-Routed-P1, MoE-Routed-P2, SharedExp, LM-Head safely
         //  on dummy scratch outputs without disturbing real KV/GDN state!)
-        static bool g_wf_isolated_done = false;
-        if (env_int("CV84X6_MOE_WATERFALL", 0) >= 2 && !g_wf_isolated_done && local_c0 >= 8u) {
-            g_wf_isolated_done = true;
+        if (env_int("CV84X6_MOE_WATERFALL", 0) >= 2 && !ctx.probed_host && local_c0 >= 8u) {
+            ctx.probed_host = true;
             auto bench_cmd = [&](const MultiCoreCmdBuffer& cbuf, const MultiFullnetRequest& base_req, int reps) -> double {
                 UploadedCmdBuffer up = rt->upload_cmd_buffer(cbuf, 1);
                 MultiFullnetRequest rq = base_req;
@@ -6333,7 +6561,10 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                 base_rq.inputs.push_back({gdn_rec_run_base, make_tagged_addr(kTagGdnRecState, 0), 0});
             }
             base_rq.outputs.push_back({ctx.router_ion.device_addr(), make_tagged_addr(11u, 0), 0});
-            base_rq.outputs.push_back({ctx.logits_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
+            // A probe reruns lm_head with synthetic activations. Keep the
+            // pending graph result intact until GGML materializes its logits.
+            auto probe_logits = rt->alloc_ion(ctx.logits_ion.size());
+            base_rq.outputs.push_back({probe_logits.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
 
             // 1. Router only
             double router_us = 0.0;
@@ -6512,6 +6743,10 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
         // In CB decode (B<=8), static pre-uploaded SharedExp launched async right after Router
         // overlaps NPU SharedExp execution with ARM route + Wave-0 JIT (measured -4.5ms/step on Qwen3.6 B=8)!
         const bool static_shexp = !env_flag("CV84X6_MOE_CB_NO_STATIC_SHEXP");
+        // At larger B the extra command-copy traffic can cost more than the
+        // submission it replaces. Preserve FIFO overlap for those batches.
+        const bool pair_cb = g.M <= 4u && ctx.opt_mmap_ion && !env_flag("CV84X6_MOE_NO_MMAP_CMD") &&
+                             !env_flag("CV84X6_MOE_NO_CB_PAIR");
 
         uint64_t plan_key = g.structural_hash ^
                             (static_cast<uint64_t>(kv_bucket) * 0x9e3779b97f4a7c15ULL) ^
@@ -6519,6 +6754,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                             (static_cast<uint64_t>(per_stream_read ? 1u : 0u) << 48) ^
                             (static_cast<uint64_t>(gdn_fp32 ? 1u : 0u) << 50) ^
                             (static_cast<uint64_t>(static_shexp ? 1u : 0u) << 51) ^
+                            (static_cast<uint64_t>(pair_cb) << 52) ^
                             0x4D4F4543ULL;
 
         CachedMoePrefillAttnPlan* plan = nullptr;
@@ -6580,7 +6816,11 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                 if (g.layers[i].is_gdn) {
                     cmd.patch_addresses(PatchRole::Weight, 13u, aux.layers[i].gdn_conv_w_off, kSlotGdnConvW);
                 }
-                built.attn_router_cmds[i] = rt->upload_cmd_buffer(cmd, 1);
+                if (pair_cb && i > 0) {
+                    built.cb_tails.push_back(std::move(cmd));
+                } else {
+                    built.attn_router_cmds[i] = rt->upload_cmd_buffer(cmd, 1);
+                }
 
                 if (static_shexp && moe_w[i].has_shared) {
                     const auto& l = g.layers[i];
@@ -6737,7 +6977,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                 }
             }
             req.outputs.push_back({ctx.router_ion.device_addr(), make_tagged_addr(11u, 0), 0});
-            plan->attn_router_cmds[li].fill_request(req);
+            if (li == 0 || !pair_cb) plan->attn_router_cmds[li].fill_request(req);
             return req;
         };
 
@@ -6870,15 +7110,21 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             pc.emit_end_barrier = true;
             pc.base_msg_id = 0x18;
 
-            // C906 hardware FIFO async pipelining: static SharedExp_i already running on NPU overlaps
-            // ARM route+JIT; then queue MoE_i async + Attn_{i+1}/Head sync directly onto C906 FIFO ring.
-            // (Negative-control ablations confirmed both host memcpy-merge and small-B cb wave-split regress!)
+            // Static shared expert work can overlap host routing in either mode.
+            // Pair with the next attention group, leaving the large head resident.
+            const auto* tail = pair_cb && i + 1u < n_layers ? &plan->cb_tails[i] : nullptr;
             MultiFullnetRequest mreq;
             assemble_and_make_moe_req(static_cast<int>(i & 1u), pc, route, moe_cmd, mreq,
-                                      tp_jit, tp_up, tot_bdc_b, tot_gdma_b, do_prof);
+                                      tp_jit, tp_up, tot_bdc_b, tot_gdma_b, do_prof, tail);
 
             const double tn0 = do_prof ? now_ms() : 0.0;
-            if (i + 1u < n_layers) {
+            if (tail) {
+                auto bindings = make_cb_attn_req(i + 1u);
+                mreq.inputs = std::move(bindings.inputs);
+                mreq.outputs = std::move(bindings.outputs);
+                rt->launch_sync(mreq);
+                ctx.stats.multi_fullnet_launches++;
+            } else if (i + 1u < n_layers) {
                 rt->launch_async(mreq);
                 rt->launch_sync(make_cb_attn_req(i + 1u));
                 ctx.stats.multi_fullnet_launches += 2;

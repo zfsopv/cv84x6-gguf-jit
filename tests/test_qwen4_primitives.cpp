@@ -163,6 +163,7 @@ TEST_CASE(hc_primitives_emit_1_2_4_cores_and_ref_math) {
                 mc.down_bits = 8;
                 mc.up_bits = 8;
                 mc.inject_bits = 8;
+                if (skip_norm) mc.up_sym_zp = mc.down_sym_zp = mc.inject_sym_zp = kSymZpQ8_0;
                 uint32_t peak = emit_hc_mix_4core(cmd, mc);
                 verify_cmd_valid(cmd, peak);
             }
@@ -225,6 +226,10 @@ TEST_CASE(qsa_indexer_emit_and_topk_selection) {
             pc.idx_head_dim = 128;
             pc.rotary_dim = 64;
             pc.rope_interleaved = false;
+            if (M == 1) {
+                pc.weights_are_bf16 = false;
+                pc.q_sym_zp = pc.k_sym_zp = kSymZpQ8_0;
+            }
             uint32_t peak = emit_qsa_indexer_prep_4core(cmd, pc);
             verify_cmd_valid(cmd, peak);
         }
@@ -355,7 +360,8 @@ TEST_CASE(ple_lookup_and_layer_emit_and_state_continuity) {
             pc.conv_kernel = 4;
             pc.conv_dilation = 3;
             pc.n_seqs = 1;
-            pc.kv_weights_are_bf16 = true;
+            pc.kv_weights_are_bf16 = M != 1;
+            if (!pc.kv_weights_are_bf16) pc.key_sym_zp = pc.val_sym_zp = kSymZpQ8_0;
             uint32_t peak = emit_ple_layer_4core(cmd, pc);
             verify_cmd_valid(cmd, peak);
         }

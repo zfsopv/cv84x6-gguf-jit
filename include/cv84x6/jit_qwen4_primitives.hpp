@@ -58,6 +58,7 @@ struct HcMixConfig {
     uint32_t up_bits = 8;
     uint32_t inject_bits = 8;
     uint32_t group_size = 32;
+    uint16_t up_sym_zp = 0, down_sym_zp = 0, inject_sym_zp = 0;
     bool has_inject = true;          // False for final head_mix
     bool skip_grouped_rmsnorm = false; // True when previous HcCombine fused next_rmsnorm into offset_xn
 
@@ -147,6 +148,7 @@ struct QsaIndexerPrepConfig {
     uint32_t q_bits = 8;
     uint32_t k_bits = 8;
     uint32_t group_size = 32;
+    uint16_t q_sym_zp = 0, k_sym_zp = 0;
 
     uint8_t tag_act = 4;
     uint64_t offset_input = 0;   // [M, hidden_size] BF16
@@ -291,6 +293,7 @@ struct PleLayerConfig {
     uint32_t key_bits = 8;
     uint32_t val_bits = 8;
     uint32_t group_size = 32;
+    uint16_t key_sym_zp = 0, val_sym_zp = 0;
 
     // Activations in tag_act (BF16 except conv_buf FP32)
     uint8_t tag_act = 4;

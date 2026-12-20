@@ -541,6 +541,34 @@ TEST_CASE(test_sym_scale_2b_q4_0_q8_0_bit_exact) {
     ASSERT_TRUE(par80.weights == ref80_p.weights);
 }
 
+TEST_CASE(test_g128_exact_source_bits_and_simulation) {
+    for (auto type : {GgmlType::Q4_0, GgmlType::Q8_0}) {
+        const size_t stride = type == GgmlType::Q4_0 ? 18u : 34u;
+        std::vector<uint8_t> bytes(16 * stride);
+        for (size_t b = 0; b < 16; ++b) {
+            const uint16_t scale = 0x3c00u + (b / 4) * 16u;
+            std::memcpy(bytes.data() + b * stride, &scale, 2);
+            for (size_t i = 2; i < stride; ++i) bytes[b * stride + i] = uint8_t(i + b);
+        }
+        ASSERT_TRUE(has_exact_g128_scales(type, bytes.data(), bytes.size(), 256));
+        auto packed = type == GgmlType::Q4_0
+            ? repack_q4_0_to_dq2_w4_g32(bytes.data(), 2, 256, true)
+            : repack_q8_0_to_dq2_w8_g32(bytes.data(), 2, 256, true);
+        auto reference = simulate_dq2_to_f32(packed);
+        compact_g128_scales(packed.scale_bf16.data(), packed.scale_bf16.size());
+        packed.scale_bf16.resize(4);
+        packed.group_size = 128;
+        auto folded = simulate_dq2_to_f32(packed);
+        ASSERT_TRUE(std::memcmp(reference.data(), folded.data(), reference.size() * sizeof(float)) == 0);
+        // Even a difference that rounds away in BF16 must reject the whole tensor.
+        bytes[15 * stride] ^= 1;
+        ASSERT_TRUE(!has_exact_g128_scales(type, bytes.data(), bytes.size(), 256));
+        ASSERT_TRUE(!has_exact_g128_scales(type, bytes.data(), bytes.size() - 1, 256));
+        ASSERT_TRUE(!has_exact_g128_scales(type, bytes.data(), bytes.size(), 64));
+        ASSERT_TRUE(!has_exact_g128_scales(GgmlType::Q4_K, bytes.data(), bytes.size(), 256));
+    }
+}
+
 int main() {
     return test_fw::run_all("test_gguf");
 }

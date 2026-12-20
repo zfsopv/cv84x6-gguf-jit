@@ -666,6 +666,7 @@ uint32_t emit_hc_mix_4core(MultiCoreCmdBuffer& cmd_buf, const HcMixConfig& cfg) 
         p_down.N = cfg.hc_low_rank;
         p_down.group_size = cfg.group_size;
         p_down.weight_bits = cfg.down_bits;
+        p_down.sym_zp_bf16 = cfg.down_sym_zp;
         p_down.tag_output = cfg.tag_act;
         p_down.offset_output = cfg.offset_lo;
         p_down.tag_weight = cfg.tag_weights;
@@ -680,6 +681,7 @@ uint32_t emit_hc_mix_4core(MultiCoreCmdBuffer& cmd_buf, const HcMixConfig& cfg) 
             p_inj.N = hc;
             p_inj.group_size = cfg.group_size;
             p_inj.weight_bits = cfg.inject_bits;
+            p_inj.sym_zp_bf16 = cfg.inject_sym_zp;
             p_inj.tag_output = cfg.tag_act;
             p_inj.offset_output = cfg.offset_inject;
             p_inj.tag_weight = cfg.tag_weights;
@@ -746,6 +748,7 @@ uint32_t emit_hc_mix_4core(MultiCoreCmdBuffer& cmd_buf, const HcMixConfig& cfg) 
         up_cfg.N = hc_dim;
         up_cfg.group_size = cfg.group_size;
         up_cfg.weight_bits = cfg.up_bits;
+        up_cfg.sym_zp_bf16 = cfg.up_sym_zp;
         up_cfg.tag_input = cfg.tag_act;
         up_cfg.offset_input = cfg.offset_lo;
         up_cfg.tag_output = cfg.tag_act;
@@ -1065,6 +1068,7 @@ uint32_t emit_qsa_indexer_prep_4core(MultiCoreCmdBuffer& cmd_buf, const QsaIndex
         pq.N = q_dim;
         pq.group_size = cfg.group_size;
         pq.weight_bits = cfg.q_bits;
+        pq.sym_zp_bf16 = cfg.q_sym_zp;
         pq.tag_output = cfg.tag_act;
         pq.offset_output = cfg.offset_q_idx;
         pq.tag_weight = cfg.tag_weights;
@@ -1077,6 +1081,7 @@ uint32_t emit_qsa_indexer_prep_4core(MultiCoreCmdBuffer& cmd_buf, const QsaIndex
         pk.N = D;
         pk.group_size = cfg.group_size;
         pk.weight_bits = cfg.k_bits;
+        pk.sym_zp_bf16 = cfg.k_sym_zp;
         pk.tag_output = cfg.tag_act;
         pk.offset_output = cfg.offset_k_raw;
         pk.tag_weight = cfg.tag_weights;
@@ -1518,6 +1523,7 @@ uint32_t emit_ple_layer_4core(MultiCoreCmdBuffer& cmd_buf, const PleLayerConfig&
         pk.N = hc_dim;
         pk.group_size = cfg.group_size;
         pk.weight_bits = cfg.key_bits;
+        pk.sym_zp_bf16 = cfg.key_sym_zp;
         pk.tag_output = cfg.tag_act;
         pk.offset_output = cfg.offset_key;
         pk.tag_weight = cfg.tag_weights;
@@ -1530,6 +1536,7 @@ uint32_t emit_ple_layer_4core(MultiCoreCmdBuffer& cmd_buf, const PleLayerConfig&
         pv.N = H;
         pv.group_size = cfg.group_size;
         pv.weight_bits = cfg.val_bits;
+        pv.sym_zp_bf16 = cfg.val_sym_zp;
         pv.tag_output = cfg.tag_act;
         pv.offset_output = cfg.offset_value;
         pv.tag_weight = cfg.tag_weights;

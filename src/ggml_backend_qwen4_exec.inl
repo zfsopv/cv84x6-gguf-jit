@@ -71,6 +71,7 @@ void bind_hc_mix_weights(const MatchedHcMix& hm,
         throw std::runtime_error("cv84x6-qwen4: missing hc_up repacked meta");
     }
     cfg.up_bits = mi.weight_bits;
+    cfg.up_sym_zp = mi.sym_zp_bf16;
     cfg.group_size = mi.group_size;
     cfg.offset_w_up = mi.w_offset;
     cfg.offset_q_up = mi.q_offset;
@@ -83,9 +84,11 @@ void bind_hc_mix_weights(const MatchedHcMix& hm,
         const uint64_t row_w_bytes = (mi.weight_bits == 8u) ? K : (K / 2u);
         const uint64_t row_w_hi = (mi.weight_bits == 5u) ? (K / 8u) : ((mi.weight_bits == 6u) ? (K / 4u) : 0ULL);
         const uint64_t plane1_base = row_w_hi ? (mi.w_offset + static_cast<uint64_t>(mi.N) * row_w_bytes) : 0ULL;
-        const uint64_t row_q_bytes = (K / mi.group_size) * sizeof(uint32_t);
+        const uint64_t row_q_bytes = (K / mi.group_size) * (mi.sym_zp_bf16 ? 2u : 4u);
         cfg.down_bits = mi.weight_bits;
+        cfg.down_sym_zp = mi.sym_zp_bf16;
         cfg.inject_bits = mi.weight_bits;
+        cfg.inject_sym_zp = mi.sym_zp_bf16;
         cfg.offset_w_down = mi.w_offset;
         cfg.offset_w_down_hi = plane1_base;
         cfg.offset_q_down = mi.q_offset;
@@ -97,6 +100,7 @@ void bind_hc_mix_weights(const MatchedHcMix& hm,
             throw std::runtime_error("cv84x6-qwen4: missing hc_down repacked meta");
         }
         cfg.down_bits = mi.weight_bits;
+        cfg.down_sym_zp = mi.sym_zp_bf16;
         cfg.offset_w_down = mi.w_offset;
         cfg.offset_w_down_hi = 0ULL;
         cfg.offset_q_down = mi.q_offset;
@@ -105,6 +109,7 @@ void bind_hc_mix_weights(const MatchedHcMix& hm,
                 throw std::runtime_error("cv84x6-qwen4: missing hc_inject repacked meta");
             }
             cfg.inject_bits = mi.weight_bits;
+            cfg.inject_sym_zp = mi.sym_zp_bf16;
             cfg.offset_w_inject = mi.w_offset;
             cfg.offset_w_inject_hi = 0ULL;
             cfg.offset_q_inject = mi.q_offset;
@@ -157,11 +162,12 @@ void emit_qwen4_gdn_attn_4core(MultiCoreCmdBuffer& cmd,
             const uint64_t row_w = (mi.weight_bits == 8u) ? mi.K : (mi.K / 2u);
             const uint64_t row_w_hi = (mi.weight_bits == 5u) ? (mi.K / 8u) : ((mi.weight_bits == 6u) ? (mi.K / 4u) : 0ULL);
             const uint64_t plane1_base = row_w_hi ? (mi.w_offset + static_cast<uint64_t>(mi.N) * row_w) : 0ULL;
-            const uint64_t row_q = (mi.K / mi.group_size) * sizeof(uint32_t);
+            const uint64_t row_q = (mi.K / mi.group_size) * (mi.sym_zp_bf16 ? 2u : 4u);
             Dq2MultiProjSpec pqkv;
             pqkv.N = conv_dim;
             pqkv.group_size = mi.group_size;
             pqkv.weight_bits = mi.weight_bits;
+            pqkv.sym_zp_bf16 = mi.sym_zp_bf16;
             pqkv.tag_output = kTagActNeuron;
             pqkv.offset_output = nlayout.gdn_qkv;
             pqkv.tag_weight = kTagLayerWeights;
@@ -186,6 +192,7 @@ void emit_qwen4_gdn_attn_4core(MultiCoreCmdBuffer& cmd,
             pqkv.N = conv_dim;
             pqkv.group_size = mi.group_size;
             pqkv.weight_bits = mi.weight_bits;
+            pqkv.sym_zp_bf16 = mi.sym_zp_bf16;
             pqkv.tag_output = kTagActNeuron;
             pqkv.offset_output = nlayout.gdn_qkv;
             pqkv.tag_weight = kTagLayerWeights;
@@ -201,6 +208,7 @@ void emit_qwen4_gdn_attn_4core(MultiCoreCmdBuffer& cmd,
             pz.N = val_dim;
             pz.group_size = mi.group_size;
             pz.weight_bits = mi.weight_bits;
+            pz.sym_zp_bf16 = mi.sym_zp_bf16;
             pz.tag_output = kTagActNeuron;
             pz.offset_output = nlayout.gdn_z;
             pz.tag_weight = kTagLayerWeights;
@@ -217,11 +225,12 @@ void emit_qwen4_gdn_attn_4core(MultiCoreCmdBuffer& cmd,
             const uint64_t row_w = (mi.weight_bits == 8u) ? mi.K : (mi.K / 2u);
             const uint64_t row_w_hi = (mi.weight_bits == 5u) ? (mi.K / 8u) : ((mi.weight_bits == 6u) ? (mi.K / 4u) : 0ULL);
             const uint64_t plane1_base = row_w_hi ? (mi.w_offset + static_cast<uint64_t>(mi.N) * row_w) : 0ULL;
-            const uint64_t row_q = (mi.K / mi.group_size) * sizeof(uint32_t);
+            const uint64_t row_q = (mi.K / mi.group_size) * (mi.sym_zp_bf16 ? 2u : 4u);
             Dq2MultiProjSpec pb;
             pb.N = l.gdn_num_v_heads;
             pb.group_size = mi.group_size;
             pb.weight_bits = mi.weight_bits;
+            pb.sym_zp_bf16 = mi.sym_zp_bf16;
             pb.tag_output = kTagActNeuron;
             pb.offset_output = nlayout.gdn_beta;
             pb.tag_weight = kTagLayerWeights;
@@ -244,6 +253,7 @@ void emit_qwen4_gdn_attn_4core(MultiCoreCmdBuffer& cmd,
                 pb.N = l.gdn_num_v_heads;
                 pb.group_size = mi.group_size;
                 pb.weight_bits = mi.weight_bits;
+                pb.sym_zp_bf16 = mi.sym_zp_bf16;
                 pb.tag_output = kTagActNeuron;
                 pb.offset_output = nlayout.gdn_beta;
                 pb.tag_weight = kTagLayerWeights;
@@ -258,6 +268,7 @@ void emit_qwen4_gdn_attn_4core(MultiCoreCmdBuffer& cmd,
                 pa.N = l.gdn_num_v_heads;
                 pa.group_size = mi.group_size;
                 pa.weight_bits = mi.weight_bits;
+                pa.sym_zp_bf16 = mi.sym_zp_bf16;
                 pa.tag_output = kTagActNeuron;
                 pa.offset_output = nlayout.gdn_alpha;
                 pa.tag_weight = kTagLayerWeights;
@@ -342,6 +353,7 @@ void emit_qwen4_gdn_attn_4core(MultiCoreCmdBuffer& cmd,
         mo.N = hidden_size;
         mo.group_size = mi.group_size;
         mo.weight_bits = mi.weight_bits;
+        mo.sym_zp_bf16 = mi.sym_zp_bf16;
         mo.tag_input = kTagActNeuron;
         mo.offset_input = nlayout.attn_out;
         mo.tag_output = kTagActNeuron;
@@ -382,6 +394,7 @@ void emit_qwen4_fa_qkv_proj_4core(MultiCoreCmdBuffer& cmd,
         p.N = m.N;
         p.group_size = m.group_size;
         p.weight_bits = m.weight_bits;
+        p.sym_zp_bf16 = m.sym_zp_bf16;
         p.tag_output = kTagActNeuron;
         p.offset_output = out_off;
         p.tag_weight = kTagLayerWeights;
@@ -429,6 +442,7 @@ void emit_qwen4_post_attn_to_router_4core(MultiCoreCmdBuffer& cmd,
         oc.N = g.hidden_size;
         oc.group_size = mo.group_size;
         oc.weight_bits = mo.weight_bits;
+        oc.sym_zp_bf16 = mo.sym_zp_bf16;
         oc.tag_input = kTagActNeuron;
         oc.offset_input = nlayout.attn_out;
         oc.tag_output = kTagActNeuron;
@@ -1432,7 +1446,9 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                                     throw std::runtime_error("cv84x6-qwen4: missing indexer q/k proj meta");
                                 }
                                 qc.q_bits = mq.weight_bits;
+                                qc.q_sym_zp = mq.sym_zp_bf16;
                                 qc.k_bits = mk.weight_bits;
+                                qc.k_sym_zp = mk.sym_zp_bf16;
                                 qc.group_size = mq.group_size;
                                 qc.offset_q_proj_w = mq.w_offset;
                                 qc.offset_q_proj_q = mq.q_offset;
@@ -1472,6 +1488,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                             mk.N = l.qsa.idx_head_dim;
                             mk.group_size = mk_m.group_size;
                             mk.weight_bits = mk_m.weight_bits;
+                            mk.sym_zp_bf16 = mk_m.sym_zp_bf16;
                             mk.tag_input = kTagActNeuron;
                             mk.offset_input = nlayout.norm;
                             mk.tag_output = kTagActNeuron;
@@ -1571,8 +1588,11 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                 mc.ffn_exp_size = pl.moe.ffn_exp_size;
                 mc.group_size = mw.group_size;
                 mc.gate_bits = mw.gate_bits;
+                mc.gate_sym_zp = mw.gate_sym_zp;
                 mc.up_bits = mw.up_bits;
+                mc.up_sym_zp = mw.up_sym_zp;
                 mc.down_bits = mw.down_bits;
+                mc.down_sym_zp = mw.down_sym_zp;
                 mc.slots.resize(pl.moe.top_k);
                 for (uint32_t s = 0; s < pl.moe.top_k; ++s) {
                     auto& sl = mc.slots[s];
@@ -1590,8 +1610,11 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                 mc.has_shared_gate = mw.has_shared_gate;
                 mc.ffn_shexp_size = pl.moe.ffn_shexp_size;
                 mc.shexp_gate_bits = mw.sh_gate_bits;
+                mc.shexp_gate_sym_zp = mw.sh_gate_sym_zp;
                 mc.shexp_up_bits = mw.sh_up_bits;
+                mc.shexp_up_sym_zp = mw.sh_up_sym_zp;
                 mc.shexp_down_bits = mw.sh_down_bits;
+                mc.shexp_down_sym_zp = mw.sh_down_sym_zp;
                 mc.tag_shexp_weights = kTagLayerWeights;
                 mc.offset_shexp_gate_w = mw.sh_gate_w; mc.offset_shexp_gate_q = mw.sh_gate_q;
                 mc.offset_shexp_up_w   = mw.sh_up_w;   mc.offset_shexp_up_q   = mw.sh_up_q;
@@ -1671,7 +1694,9 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                                 throw std::runtime_error("cv84x6-qwen4: missing ple_key/ple_value meta");
                             }
                             pc.key_bits = mk.weight_bits;
+                            pc.key_sym_zp = mk.sym_zp_bf16;
                             pc.val_bits = mv.weight_bits;
+                            pc.val_sym_zp = mv.sym_zp_bf16;
                             pc.group_size = mk.group_size;
                             pc.offset_w_key = mk.w_offset;
                             pc.offset_q_key = mk.q_offset;
@@ -1767,6 +1792,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                     lm.N = g.vocab_size;
                     lm.group_size = hmeta.group_size;
                     lm.weight_bits = hmeta.weight_bits;
+                    lm.sym_zp_bf16 = hmeta.sym_zp_bf16;
                     lm.tag_input = kTagActNeuron;
                     lm.offset_input = nlayout.norm;
                     lm.tag_output = kTagLogitsOut;
@@ -2376,7 +2402,9 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                         throw std::runtime_error("cv84x6-qwen4: missing ple_key/ple_value meta");
                     }
                     pc.key_bits = mk.weight_bits;
+                    pc.key_sym_zp = mk.sym_zp_bf16;
                     pc.val_bits = mv.weight_bits;
+                    pc.val_sym_zp = mv.sym_zp_bf16;
                     pc.group_size = mk.group_size;
                     pc.offset_w_key = mk.w_offset;
                     pc.offset_q_key = mk.q_offset;
@@ -2481,6 +2509,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                                     Dq2MatMulConfig mk;
                                     mk.M = M; mk.K = g.hidden_size; mk.N = l.qsa.idx_head_dim;
                                     mk.group_size = mk_m.group_size; mk.weight_bits = mk_m.weight_bits;
+                                    mk.sym_zp_bf16 = mk_m.sym_zp_bf16;
                                     mk.tag_input = kTagActNeuron; mk.offset_input = nlayout.norm;
                                     mk.tag_output = kTagActNeuron; mk.offset_output = q4_base + q4.qsa_kraw;
                                     mk.tag_weight = kTagLayerWeights; mk.tag_scale_zp = kTagLayerWeights;
@@ -2539,8 +2568,11 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                             sc.has_shared_gate = mw.has_shared_gate;
                             sc.ffn_shexp_size = l.moe.ffn_shexp_size;
                             sc.shexp_gate_bits = mw.sh_gate_bits;
+                            sc.shexp_gate_sym_zp = mw.sh_gate_sym_zp;
                             sc.shexp_up_bits = mw.sh_up_bits;
+                            sc.shexp_up_sym_zp = mw.sh_up_sym_zp;
                             sc.shexp_down_bits = mw.sh_down_bits;
+                            sc.shexp_down_sym_zp = mw.sh_down_sym_zp;
                             sc.offset_shexp_gate_w = mw.sh_gate_w; sc.offset_shexp_gate_q = mw.sh_gate_q;
                             sc.offset_shexp_up_w   = mw.sh_up_w;   sc.offset_shexp_up_q   = mw.sh_up_q;
                             sc.offset_shexp_down_w = mw.sh_down_w; sc.offset_shexp_down_q = mw.sh_down_q;
@@ -2689,8 +2721,11 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
             pc.ffn_exp_size = l.moe.ffn_exp_size;
             pc.group_size = mw.group_size;
             pc.gate_bits = mw.gate_bits;
+            pc.gate_sym_zp = mw.gate_sym_zp;
             pc.up_bits = mw.up_bits;
+            pc.up_sym_zp = mw.up_sym_zp;
             pc.down_bits = mw.down_bits;
+            pc.down_sym_zp = mw.down_sym_zp;
             pc.tag_weights = kTagLayerWeights;
             pc.base_gate_w = mw.gate_w; pc.base_gate_q = mw.gate_q; pc.stride_gate = mw.stride_gate;
             pc.base_up_w   = mw.up_w;   pc.base_up_q   = mw.up_q;   pc.stride_up   = mw.stride_up;
@@ -2699,8 +2734,11 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
             pc.has_shared_gate = mw.has_shared_gate;
             pc.ffn_shexp_size = l.moe.ffn_shexp_size;
             pc.shexp_gate_bits = mw.sh_gate_bits;
+            pc.shexp_gate_sym_zp = mw.sh_gate_sym_zp;
             pc.shexp_up_bits = mw.sh_up_bits;
+            pc.shexp_up_sym_zp = mw.sh_up_sym_zp;
             pc.shexp_down_bits = mw.sh_down_bits;
+            pc.shexp_down_sym_zp = mw.sh_down_sym_zp;
             pc.offset_shexp_gate_w = mw.sh_gate_w; pc.offset_shexp_gate_q = mw.sh_gate_q;
             pc.offset_shexp_up_w   = mw.sh_up_w;   pc.offset_shexp_up_q   = mw.sh_up_q;
             pc.offset_shexp_down_w = mw.sh_down_w; pc.offset_shexp_down_q = mw.sh_down_q;
@@ -2849,7 +2887,9 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                     throw std::runtime_error("cv84x6-qwen4: missing ple_key/ple_value meta");
                 }
                 pc.key_bits = mk.weight_bits;
+                pc.key_sym_zp = mk.sym_zp_bf16;
                 pc.val_bits = mv.weight_bits;
+                pc.val_sym_zp = mv.sym_zp_bf16;
                 pc.group_size = mk.group_size;
                 pc.offset_w_key = mk.w_offset;
                 pc.offset_q_key = mk.q_offset;
@@ -3018,7 +3058,9 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                                 throw std::runtime_error("cv84x6-qwen4: missing indexer q/k proj meta");
                             }
                             qc.q_bits = mq.weight_bits;
+                            qc.q_sym_zp = mq.sym_zp_bf16;
                             qc.k_bits = mk.weight_bits;
+                            qc.k_sym_zp = mk.sym_zp_bf16;
                             qc.group_size = mq.group_size;
                             qc.offset_q_proj_w = mq.w_offset;
                             qc.offset_q_proj_q = mq.q_offset;
@@ -3058,6 +3100,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                         mk.N = l.qsa.idx_head_dim;
                         mk.group_size = mk_m.group_size;
                         mk.weight_bits = mk_m.weight_bits;
+                        mk.sym_zp_bf16 = mk_m.sym_zp_bf16;
                         mk.tag_input = kTagActNeuron;
                         mk.offset_input = nlayout.norm;
                         mk.tag_output = kTagActNeuron;
@@ -3478,8 +3521,11 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
             pc.ffn_exp_size = l.moe.ffn_exp_size;
             pc.group_size = mw.group_size;
             pc.gate_bits = mw.gate_bits;
+            pc.gate_sym_zp = mw.gate_sym_zp;
             pc.up_bits = mw.up_bits;
+            pc.up_sym_zp = mw.up_sym_zp;
             pc.down_bits = mw.down_bits;
+            pc.down_sym_zp = mw.down_sym_zp;
             pc.tag_weights = kTagLayerWeights;
             pc.base_gate_w = mw.gate_w; pc.base_gate_q = mw.gate_q; pc.stride_gate = mw.stride_gate;
             pc.base_up_w   = mw.up_w;   pc.base_up_q   = mw.up_q;   pc.stride_up   = mw.stride_up;
@@ -3488,8 +3534,11 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
             pc.has_shared_gate = mw.has_shared_gate;
             pc.ffn_shexp_size = l.moe.ffn_shexp_size;
             pc.shexp_gate_bits = mw.sh_gate_bits;
+            pc.shexp_gate_sym_zp = mw.sh_gate_sym_zp;
             pc.shexp_up_bits = mw.sh_up_bits;
+            pc.shexp_up_sym_zp = mw.sh_up_sym_zp;
             pc.shexp_down_bits = mw.sh_down_bits;
+            pc.shexp_down_sym_zp = mw.sh_down_sym_zp;
             pc.offset_shexp_gate_w = mw.sh_gate_w; pc.offset_shexp_gate_q = mw.sh_gate_q;
             pc.offset_shexp_up_w   = mw.sh_up_w;   pc.offset_shexp_up_q   = mw.sh_up_q;
             pc.offset_shexp_down_w = mw.sh_down_w; pc.offset_shexp_down_q = mw.sh_down_q;
@@ -3627,6 +3676,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
         lm.N = g.vocab_size;
         lm.group_size = hmeta.group_size;
         lm.weight_bits = hmeta.weight_bits;
+        lm.sym_zp_bf16 = hmeta.sym_zp_bf16;
         lm.tag_input = kTagActNeuron;
         lm.offset_input = nlayout.norm;
         lm.tag_output = kTagLogitsOut;

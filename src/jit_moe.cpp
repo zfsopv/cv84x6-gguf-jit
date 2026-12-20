@@ -867,7 +867,7 @@ uint32_t emit_moe_router_4core(MultiCoreCmdBuffer& cmd_buf, const MoeRouterConfi
     if (cfg.M == 0 || cfg.hidden_size == 0 || cfg.n_experts == 0 || (cfg.hidden_size % 16u) != 0) {
         throw std::invalid_argument("MoeRouterConfig: M>0, n_experts>0, hidden_size multiple of 16 required");
     }
-    if (cfg.weight_is_quantized && (cfg.hidden_size % cfg.group_size) != 0) {
+    if (cfg.weight_is_quantized && (!cfg.group_size || (cfg.hidden_size % cfg.group_size) != 0)) {
         throw std::invalid_argument("MoeRouterConfig: quantized router requires hidden_size % group_size == 0");
     }
 
@@ -1289,7 +1289,11 @@ bool plan_moe_sliced_weight_layout(uint32_t N, uint32_t K, uint32_t E,
                                    uint16_t sym_zp_bf16,
                                    MoeSlicedWeightLayout& out) {
     out = MoeSlicedWeightLayout{};
-    if (E <= 1u || N == 0 || K == 0 || group_size == 0 || (K % group_size) != 0) {
+    if (E <= 1u || E > 65535u || N == 0 || K == 0 ||
+        (weight_bits != 4 && weight_bits != 5 && weight_bits != 6 && weight_bits != 8) ||
+        (group_size != 32 && group_size != 64 && group_size != 128 && group_size != 256) ||
+        ((weight_bits == 5 || weight_bits == 6) && (K % 256u || sym_zp_bf16)) ||
+        (K % group_size) != 0) {
         return false;
     }
     if ((N % (kCoreNum * kNpuNum)) != 0) {
@@ -1354,7 +1358,7 @@ uint32_t emit_moe_router_topk_4core(MultiCoreCmdBuffer& cmd_buf,
                                     const MoeRouterTopKConfig& cfg,
                                     uint16_t& msg) {
     if (cfg.hidden_size == 0 || (cfg.hidden_size % 16u) != 0 ||
-        cfg.n_experts == 0 || cfg.top_k == 0 || cfg.top_k > cfg.n_experts) {
+        cfg.n_experts == 0 || cfg.n_experts > 65535u || cfg.top_k == 0 || cfg.top_k > cfg.n_experts) {
         throw std::invalid_argument("MoeRouterTopKConfig: invalid dimensions");
     }
 
@@ -3097,7 +3101,8 @@ uint32_t emit_moe_ffn_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,
                                           uint16_t& msg) {
     const uint32_t num_cores = cmd_buf.num_cores();
     const uint32_t dim_align = num_cores * kNpuNum;
-    if (cfg.top_k == 0 || cfg.n_experts <= 1u ||
+    if (cfg.top_k == 0 || cfg.top_k > cfg.n_experts || cfg.n_experts <= 1u ||
+        cfg.group_size == 0 || cfg.hidden_size == 0 || cfg.ffn_exp_size == 0 ||
         (cfg.hidden_size % dim_align) != 0 || (cfg.ffn_exp_size % dim_align) != 0) {
         throw std::invalid_argument("MoeFfnOnChipDecodeConfig: invalid dimensions");
     }

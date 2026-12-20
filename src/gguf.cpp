@@ -1605,6 +1605,25 @@ Dq2PackedWeight repack_q6k_to_dq2_w8_g32(const uint8_t* raw, uint32_t N, uint32_
     return out;
 }
 
+bool has_exact_g128_scales(GgmlType type, const uint8_t* raw, size_t bytes, uint32_t K) {
+    if (!raw || !K || K % 128u || !bytes ||
+        (type != GgmlType::Q4_0 && type != GgmlType::Q8_0)) return false;
+    const size_t stride = type == GgmlType::Q4_0 ? 18u : 34u;
+    if (bytes % ((K / 32u) * stride)) return false;
+    for (size_t off = 0; off < bytes; off += 4 * stride) {
+        const uint8_t* p = raw + off;
+        const auto d = read_u16_le(p);
+        if (read_u16_le(p + stride) != d || read_u16_le(p + 2 * stride) != d ||
+            read_u16_le(p + 3 * stride) != d) return false;
+    }
+    return true;
+}
+
+void compact_g128_scales(uint16_t* scales, size_t groups) {
+    if (!scales || groups % 4u) throw std::invalid_argument("invalid g128 scale plane");
+    for (size_t i = 0; i < groups / 4; ++i) scales[i] = scales[4 * i];
+}
+
 Dq2PackedWeight repack_q4_0_to_dq2_w4_g32(const uint8_t* raw, uint32_t N, uint32_t K,
                                           bool compact_sym_scale) {
     if (K == 0 || (K % 32) != 0) {

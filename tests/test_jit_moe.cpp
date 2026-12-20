@@ -908,6 +908,12 @@ TEST_CASE(emit_moe_prefill_wave_split_shexp_and_cb_bucketing) {
 }
 
 TEST_CASE(test_moe_sliced_layout_router_topk_and_onchip_decode_ncores) {
+    MoeSlicedWeightLayout invalid;
+    ASSERT_TRUE(!plan_moe_sliced_weight_layout(512, 2048, 65536, 4, 32, 0, invalid));
+    ASSERT_TRUE(!plan_moe_sliced_weight_layout(512, 2048, 256, 3, 32, 0, invalid));
+    ASSERT_TRUE(!plan_moe_sliced_weight_layout(512, 2048, 256, 4, 0, 0, invalid));
+    ASSERT_TRUE(!plan_moe_sliced_weight_layout(512, 2048, 256, 6, 32, kSymZpQ4_0, invalid));
+    ASSERT_TRUE(!invalid.enabled());
     // 1. plan_moe_sliced_weight_layout across Qwen3.6 (W4/W5/W6/W8, 4B & 2B scale) & OLMoE
     struct Shape { uint32_t E, N, K, bits; uint16_t zp; };
     const Shape shapes[] = {

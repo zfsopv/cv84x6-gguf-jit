@@ -443,6 +443,9 @@ TEST_CASE(dynamic_load_plugin_via_ggml_backend_path) {
     std::vector<uint8_t> ctx_mem(4 * 1024 * 1024, 0);
     ggml_init_params p{ctx_mem.size(), ctx_mem.data(), true};
     ggml_context* ctx = ggml_init(p);
+    // IQ4_NL with a non-256 K is packed as W8, plus 4 bytes per group.
+    auto* narrow = ggml_new_tensor_2d(ctx, GGML_TYPE_IQ4_NL, 128, 1024);
+    ASSERT_TRUE(ggml_backend_buft_get_alloc_size(buft, narrow) >= 1024u * (128u + 16u));
     ggml_tensor* w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, 256, 64);
     ggml_tensor* x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 2);
     ggml_tensor* y = ggml_mul_mat(ctx, w, x);
@@ -544,7 +547,13 @@ TEST_CASE(dynamic_load_plugin_via_ggml_backend_path) {
                 }
             }
         }
-        ggml_backend_tensor_set(exps, raw_q8.data(), 0, raw_q8.size());
+        // Deliver the tail first, twice, then overlap it from the head. The
+        // verified expert values below require the whole upload to be present.
+        const size_t half = raw_q8.size() / 2;
+        for (int repeat = 0; repeat < 2; ++repeat) {
+            ggml_backend_tensor_set(exps, raw_q8.data() + half, half, half);
+        }
+        ggml_backend_tensor_set(exps, raw_q8.data(), 0, half + blk_sz);
 
         size_t csz = ggml_backend_buft_get_alloc_size(buft, x2) +
                      ggml_backend_buft_get_alloc_size(buft, ids) +
