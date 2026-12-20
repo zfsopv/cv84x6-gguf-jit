@@ -6,6 +6,7 @@
 #include "layer_bindings.hpp"
 #include "moe_program.hpp"
 #include "expert_gather.hpp"
+#include "recurrent_move.hpp"
 #include "cv84x6/ggml_backend.hpp"
 #include "cv84x6/ggml_graph_plan.hpp"
 #include "cv84x6/gguf.hpp"
@@ -2288,8 +2289,6 @@ struct Cv84x6BackendContext {
     std::array<std::array<IonBuffer, kCoreNum>, 2> moe_prefill_bdc;
     std::array<std::array<IonBuffer, kCoreNum>, 2> moe_prefill_gdma;
     IonBuffer gdn_wy_const_ion;
-    IonBuffer gdn_sync_rec_scratch;
-    IonBuffer gdn_sync_conv_scratch;
     bool gdn_wy_uploaded = false;
     uint64_t gdn_wy_ion_addr = 0;
     uint64_t gdn_wy_offset = 0;
@@ -4981,6 +4980,68 @@ void emit_moe_layer_router_step(MultiCoreCmdBuffer& cmd,
     emit_moe_router_4core(cmd, rc);
 }
 
+// Apply the same recurrent permutation to S, convolution history, optional
+// replay tensors and the embedding convolution. The normal decode path with
+// rows already in place allocates nothing and submits nothing.
+static bool sync_recurrent_states(Cv84x6BackendContext& ctx, BareRuntime& rt, Cv84x6BufferContext& buf,
+                                  const MatchedLlmGraph& g, const MatchedLlmLayer& first,
+                                  uint32_t rows, uint64_t conv_pitch, bool replay,
+                                  uint64_t ple_pitch = 0) {
+    uint32_t count = 0;
+    if (!first.gdn_rs_in_place && first.gdn_s_copy) {
+        if (first.gdn_s_copy->ne[0] < 0 || first.gdn_s_copy->ne[0] > rows) return false;
+        count = static_cast<uint32_t>(first.gdn_s_copy->ne[0]);
+        ctx.host_scopy_buf.resize(count);
+        if (count && !read_tensor_to_host(first.gdn_s_copy, ctx.host_scopy_buf.data(),
+                                          size_t(count) * sizeof(int32_t))) return false;
+    }
+    if (!count && first.gdn_rs_zero < 0) {
+        // Synthetic graphs without build_rs may start from cell zero.
+        // A physical cell number never licenses clearing other live slots.
+        if (!replay && !first.gdn_s_copy && rows == 1 && ctx.host_kidxs_buf[0] == 0) {
+            buf.gdn_conv4_shadow.zero();
+            if (ple_pitch) buf.ple_conv_shadow.zero();
+        }
+        return true;
+    }
+    const detail::RecurrentMove move(rows, first.gdn_rs_zero, first.gdn_rs_head,
+                                    ctx.host_scopy_buf.data(), count);
+    if (move.writes.empty()) return true;
+    MultiCoreCmdBuffer cmd(rt.topology());
+    cmd.emit_all_cores_barrier(0x18);
+    const bool packed = !env_flag("CV84X6_GDN_FP32_STATE");
+    auto tensor = [&](const ggml_tensor* t, bool half = false) {
+        const uint64_t pitch = t->nb[1];
+        move.emit(cmd, 4, buf.offset_of(t), buf.ion.size(), pitch, half ? pitch / 2 : pitch);
+    };
+    uint64_t conv_offset = 0;
+    for (const auto& layer : g.layers) {
+        if (!layer.is_gdn) continue;
+        tensor(layer.gdn_ssm_states_all, packed);
+        if (replay) {
+            tensor(layer.gdn_conv_states_all);
+            tensor(layer.gdn_spk);
+            tensor(layer.gdn_spv);
+            tensor(layer.gdn_spgb);
+        } else {
+            move.emit(cmd, 5, conv_offset, buf.gdn_conv4_shadow.size(), conv_pitch, conv_pitch);
+            conv_offset += rows * conv_pitch;
+        }
+    }
+    if (ple_pitch) move.emit(cmd, 6, 0, buf.ple_conv_shadow.size(), ple_pitch, ple_pitch);
+    cmd.emit_all_cores_barrier(0x19);
+    cmd.finalize();
+    const auto program = detail::StaticProgram::upload(rt, cmd, ctx.opt_mmap_ion);
+    MultiFullnetRequest req;
+    req.inputs.push_back({buf.ion.device_addr(), make_tagged_addr(4, 0), 0});
+    if (!replay) req.inputs.push_back({buf.gdn_conv4_shadow.device_addr(), make_tagged_addr(5, 0), 0});
+    if (ple_pitch) req.inputs.push_back({buf.ple_conv_shadow.device_addr(), make_tagged_addr(6, 0), 0});
+    program.fill_request(req);
+    rt.launch_sync(req);
+    ctx.stats.multi_fullnet_launches++;
+    return true;
+}
+
 enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                                                const MatchedLlmGraph& g) {
     BareRuntime* rt = ctx.dev_ctx->ensure_runtime();
@@ -5290,84 +5351,8 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             }
         }
 
-        // Exact llama_memory_recurrent slot sync (rs_zero + s_copy -> rs_head) before GDN!
-        const int32_t rs_zero = first_gdn->gdn_rs_zero;
-        const bool need_zero = (rs_zero >= 0 && static_cast<uint32_t>(rs_zero) < gdn_n_rows);
-        bool need_copy = false;
-        uint32_t n_rs = 0;
-        if (!first_gdn->gdn_rs_in_place && first_gdn->gdn_s_copy != nullptr) {
-            n_rs = static_cast<uint32_t>(first_gdn->gdn_s_copy->ne[0]);
-            if (n_rs > 0 && gdn_rs_head + n_rs <= gdn_n_rows) {
-                ctx.host_scopy_buf.resize(n_rs);
-                if (!read_tensor_to_host(first_gdn->gdn_s_copy, ctx.host_scopy_buf.data(),
-                                         n_rs * sizeof(int32_t))) {
-                    return GGML_STATUS_FAILED;
-                }
-                for (uint32_t k = 0; k < n_rs; ++k) {
-                    if (ctx.host_scopy_buf[k] != static_cast<int32_t>(gdn_rs_head + k)) {
-                        need_copy = true;
-                        break;
-                    }
-                }
-            }
-        }
-        if (need_zero || need_copy) {
-            if (need_copy) {
-                ensure_ion(ctx.gdn_sync_rec_scratch, static_cast<size_t>(n_rs) * gdn_rec_slot_bytes);
-                ensure_ion(ctx.gdn_sync_conv_scratch, static_cast<size_t>(n_rs) * gdn_conv4_slot_bytes);
-            }
-            for (size_t i = 0; i < g.layers.size(); ++i) {
-                const auto& l = g.layers[i];
-                if (!l.is_gdn) continue;
-                const uint64_t rec_layer_off = rec_buf->offset_of(l.gdn_ssm_states_all);
-                const uint64_t conv_layer_off = gdn_conv4_layer_offs[i];
-                if (need_zero) {
-                    rec_buf->ion.zero_range(rec_layer_off + static_cast<size_t>(rs_zero) * gdn_rec_slot_bytes,
-                                            static_cast<size_t>(gdn_rec_slot_bytes));
-                    rec_buf->gdn_conv4_shadow.zero_range(
-                        conv_layer_off + static_cast<size_t>(rs_zero) * gdn_conv4_slot_bytes,
-                        static_cast<size_t>(gdn_conv4_slot_bytes));
-                }
-                if (need_copy) {
-                    for (uint32_t k = 0; k < n_rs; ++k) {
-                        int32_t src_slot = ctx.host_scopy_buf[k];
-                        uint32_t dst_slot = gdn_rs_head + k;
-                        if (src_slot >= 0 && static_cast<uint32_t>(src_slot) < gdn_n_rows &&
-                            static_cast<uint32_t>(src_slot) != dst_slot) {
-                            ctx.gdn_sync_rec_scratch.copy_from(
-                                rec_buf->ion, static_cast<size_t>(k) * gdn_rec_slot_bytes,
-                                rec_layer_off + static_cast<size_t>(src_slot) * gdn_rec_slot_bytes,
-                                static_cast<size_t>(gdn_rec_slot_bytes));
-                            ctx.gdn_sync_conv_scratch.copy_from(
-                                rec_buf->gdn_conv4_shadow, static_cast<size_t>(k) * gdn_conv4_slot_bytes,
-                                conv_layer_off + static_cast<size_t>(src_slot) * gdn_conv4_slot_bytes,
-                                static_cast<size_t>(gdn_conv4_slot_bytes));
-                        }
-                    }
-                    for (uint32_t k = 0; k < n_rs; ++k) {
-                        int32_t src_slot = ctx.host_scopy_buf[k];
-                        uint32_t dst_slot = gdn_rs_head + k;
-                        if (src_slot >= 0 && static_cast<uint32_t>(src_slot) < gdn_n_rows &&
-                            static_cast<uint32_t>(src_slot) != dst_slot) {
-                            rec_buf->ion.copy_from(
-                                ctx.gdn_sync_rec_scratch,
-                                rec_layer_off + static_cast<size_t>(dst_slot) * gdn_rec_slot_bytes,
-                                static_cast<size_t>(k) * gdn_rec_slot_bytes,
-                                static_cast<size_t>(gdn_rec_slot_bytes));
-                            rec_buf->gdn_conv4_shadow.copy_from(
-                                ctx.gdn_sync_conv_scratch,
-                                conv_layer_off + static_cast<size_t>(dst_slot) * gdn_conv4_slot_bytes,
-                                static_cast<size_t>(k) * gdn_conv4_slot_bytes,
-                                static_cast<size_t>(gdn_conv4_slot_bytes));
-                        }
-                    }
-                }
-            }
-            rt->sync_all();
-        } else if (g.M >= 1u && n_kv_streams == 1u && ctx.host_kidxs_buf[0] == 0 && gdn_n_seqs == 1u &&
-                   first_gdn->gdn_s_copy == nullptr) {
-            rec_buf->gdn_conv4_shadow.zero();
-        }
+        if (!sync_recurrent_states(ctx, *rt, *rec_buf, g, *first_gdn, gdn_n_rows,
+                                   gdn_conv4_slot_bytes, false)) return GGML_STATUS_FAILED;
     }
 
     const uint64_t gdn_conv4_run_base = gdn_conv4_base + static_cast<uint64_t>(gdn_rs_head) * gdn_conv4_slot_bytes;
@@ -8596,89 +8581,8 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
             }
         }
 
-        // Execute exact llama_memory_recurrent slot sync (rs_zero + s_copy -> rs_head) before GDN!
-        // In steady-state decode (rs_in_place == true && rs_zero < 0), this is a 0.000 ms no-op!
-        const int32_t rs_zero = first_gdn->gdn_rs_zero;
-        const bool need_zero = (rs_zero >= 0 && static_cast<uint32_t>(rs_zero) < gdn_n_rows);
-        bool need_copy = false;
-        uint32_t n_rs = 0;
-        if (!first_gdn->gdn_rs_in_place && first_gdn->gdn_s_copy != nullptr) {
-            n_rs = static_cast<uint32_t>(first_gdn->gdn_s_copy->ne[0]);
-            if (n_rs > 0 && gdn_rs_head + n_rs <= gdn_n_rows) {
-                ctx.host_scopy_buf.resize(n_rs);
-                if (!read_tensor_to_host(first_gdn->gdn_s_copy, ctx.host_scopy_buf.data(),
-                                         n_rs * sizeof(int32_t))) {
-                    return GGML_STATUS_FAILED;
-                }
-                for (uint32_t k = 0; k < n_rs; ++k) {
-                    if (ctx.host_scopy_buf[k] != static_cast<int32_t>(gdn_rs_head + k)) {
-                        need_copy = true;
-                        break;
-                    }
-                }
-            }
-        }
-        if (need_zero || need_copy) {
-            const uint64_t max_aux_slot =
-                gdn_is_replay ? std::max({gdn_conv4_slot_bytes, gdn_spk_slot_bytes,
-                                          gdn_spv_slot_bytes, gdn_spgb_slot_bytes})
-                              : gdn_conv4_slot_bytes;
-            if (need_copy) {
-                ensure_ion(ctx.gdn_sync_rec_scratch, static_cast<size_t>(n_rs) * gdn_rec_slot_bytes);
-                ensure_ion(ctx.gdn_sync_conv_scratch, static_cast<size_t>(n_rs) * max_aux_slot);
-            }
-            auto sync_ion_slots = [&](IonBuffer& buf, IonBuffer& scratch, uint64_t layer_off, uint64_t slot_b) {
-                if (need_zero) {
-                    buf.zero_range(layer_off + static_cast<size_t>(rs_zero) * slot_b, static_cast<size_t>(slot_b));
-                }
-                if (need_copy) {
-                    for (uint32_t k = 0; k < n_rs; ++k) {
-                        int32_t src_slot = ctx.host_scopy_buf[k];
-                        uint32_t dst_slot = gdn_rs_head + k;
-                        if (src_slot >= 0 && static_cast<uint32_t>(src_slot) < gdn_n_rows &&
-                            static_cast<uint32_t>(src_slot) != dst_slot) {
-                            scratch.copy_from(buf, static_cast<size_t>(k) * slot_b,
-                                              layer_off + static_cast<size_t>(src_slot) * slot_b,
-                                              static_cast<size_t>(slot_b));
-                        }
-                    }
-                    for (uint32_t k = 0; k < n_rs; ++k) {
-                        int32_t src_slot = ctx.host_scopy_buf[k];
-                        uint32_t dst_slot = gdn_rs_head + k;
-                        if (src_slot >= 0 && static_cast<uint32_t>(src_slot) < gdn_n_rows &&
-                            static_cast<uint32_t>(src_slot) != dst_slot) {
-                            buf.copy_from(scratch, layer_off + static_cast<size_t>(dst_slot) * slot_b,
-                                          static_cast<size_t>(k) * slot_b, static_cast<size_t>(slot_b));
-                        }
-                    }
-                }
-            };
-            size_t gi = 0;
-            for (const auto& l : g.layers) {
-                if (!l.is_gdn) continue;
-                sync_ion_slots(rec_buf->ion, ctx.gdn_sync_rec_scratch,
-                               rec_buf->offset_of(l.gdn_ssm_states_all), gdn_rec_slot_bytes);
-                if (gdn_is_replay) {
-                    sync_ion_slots(rec_buf->ion, ctx.gdn_sync_conv_scratch,
-                                   rec_buf->offset_of(l.gdn_conv_states_all), gdn_conv4_slot_bytes);
-                    sync_ion_slots(rec_buf->ion, ctx.gdn_sync_conv_scratch,
-                                   rec_buf->offset_of(l.gdn_spk), gdn_spk_slot_bytes);
-                    sync_ion_slots(rec_buf->ion, ctx.gdn_sync_conv_scratch,
-                                   rec_buf->offset_of(l.gdn_spv), gdn_spv_slot_bytes);
-                    sync_ion_slots(rec_buf->ion, ctx.gdn_sync_conv_scratch,
-                                   rec_buf->offset_of(l.gdn_spgb), gdn_spgb_slot_bytes);
-                } else {
-                    sync_ion_slots(rec_buf->gdn_conv4_shadow, ctx.gdn_sync_conv_scratch,
-                                   gdn_conv4_layer_offs[gi], gdn_conv4_slot_bytes);
-                }
-                ++gi;
-            }
-            rt->sync_all();
-        } else if (!gdn_is_replay && g.M >= 1u && n_kv_streams == 1u && ctx.host_kidxs_buf[0] == 0 &&
-                   gdn_n_seqs == 1u && first_gdn->gdn_s_copy == nullptr) {
-            // Fallback for synthetic tests without build_rs metadata
-            rec_buf->gdn_conv4_shadow.zero();
-        }
+        if (!sync_recurrent_states(ctx, *rt, *rec_buf, g, *first_gdn, gdn_n_rows,
+                                   gdn_conv4_slot_bytes, gdn_is_replay)) return GGML_STATUS_FAILED;
 
         // Pack all GDN transposed conv_w [4, conv_dim] into one contiguous ION buffer (Tag 16)
         const uint64_t pack_key = 0xCAFEBABE00000000ULL ^ g.structural_hash;

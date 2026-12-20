@@ -5,6 +5,7 @@
 #include "cv84x6/runtime.hpp"
 #include "../src/layer_bindings.hpp"
 #include "../src/attention_plan.hpp"
+#include "../src/recurrent_move.hpp"
 #include "test_framework.hpp"
 
 #include <cmath>
@@ -814,6 +815,34 @@ TEST_CASE(test_qwen35_gdn_and_gated_fa_32layer_patch_and_single_launch) {
     auto payload = build_multi_fullnet_payload(req);
     ASSERT_TRUE(payload.size() > 3000u);
     ASSERT_TRUE(payload.size() <= kMaxMultiFullnetPayloadBytes);
+}
+
+TEST_CASE(test_recurrent_moves_snapshot_cycles_before_updating_zero_and_tail) {
+    const int32_t src[] = {0, 1, 5, 2, 3, 4};
+    const detail::RecurrentMove ring(8, -1, 0, src, 6);
+    ASSERT_EQ(ring.sources.size(), 4u);
+    ASSERT_EQ(ring.sources.front(), 5u);
+    ASSERT_EQ(ring.writes.front().row, 2u);
+    ASSERT_EQ(ring.writes.back().row, 5u);
+    const int32_t dup[] = {1, 3, 1, 3};
+    const detail::RecurrentMove copy(8, 3, 4, dup, 4);
+    ASSERT_EQ(copy.sources.size(), 1u);
+    ASSERT_EQ(copy.writes.size(), 5u);
+    ASSERT_EQ(copy.writes[0].scratch, 0);
+    ASSERT_EQ(copy.writes[1].scratch, -1);
+    ASSERT_EQ(copy.writes[2].scratch, 0);
+    ASSERT_EQ(copy.writes[4].row, 3u);
+    const detail::RecurrentMove idle(8, -1, 0, src, 2);
+    ASSERT_TRUE(idle.writes.empty());
+    for (uint32_t nc : {1u, 2u, 4u}) {
+        MultiCoreCmdBuffer cmd(nc);
+        ring.emit(cmd, 4, 0, 16u << 20, 2u << 20, 1u << 20);
+        for (uint32_t c = 0; c < nc; ++c) ASSERT_EQ(cmd.core(c).gdma_cmd_count(), 8u);
+    }
+    bool invalid = false;
+    try { detail::RecurrentMove bad(4, -1, 0, src + 2, 1); }
+    catch (const std::invalid_argument&) { invalid = true; }
+    ASSERT_TRUE(invalid);
 }
 
 TEST_CASE(test_short_gdn_matches_decode_state_round_trips_only_within_bound) {
