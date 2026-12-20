@@ -102,6 +102,80 @@ TEST_CASE(test_noncontiguous_kv_write_ranges) {
     }
 }
 
+TEST_CASE(test_decode_rows_require_disjoint_writes_and_literal_masks) {
+    constexpr uint16_t off = 0xfc00u;
+    int64_t dst[] = {4, 3};
+    uint16_t mask[] = {0, off, 0, off, 0, off, 0, 0, off, 0, off, off};
+    const auto make = [&] { return detail::DecodeRows::make(2, 8, dst, mask, 6); };
+    auto plan = make();
+    ASSERT_EQ(plan.rows, 2u);
+    ASSERT_EQ(plan.longest, 3u);
+    uint32_t ids[64]{};
+    float out[64]{};
+    plan.fill(out, 32, ids);
+    uint32_t expected[] = {0, 2, 4, 0, 1, 3};
+    for (size_t i = 0; i < 64; ++i) {
+        const size_t row = i / 32, col = i % 32;
+        ASSERT_EQ(ids[row * 32 + (col % 16) * 2 + col / 16],
+                  expected[row * 3 + (col < 3 ? col : 0)]);
+        ASSERT_TRUE(out[i] == (col < 3 ? 0.0f : -1e9f));
+    }
+    int32_t rows[] = {0, -1, 2, -1, 4, -1, 0, 1, -1, 3, -1, -1};
+    auto mapped = [&] { return detail::DecodeRows::make(2, 8, dst, mask, 6, rows, 2); };
+    ASSERT_TRUE(mapped().cells == plan.cells);
+    rows[4] = 2;
+    ASSERT_EQ(mapped().rows, 0u);
+    rows[4] = 8;
+    ASSERT_EQ(mapped().rows, 0u);
+    mask[3] = 0;
+    ASSERT_EQ(make().rows, 0u); // one row can see the other's write
+    mask[3] = off;
+    mask[5] = 0x8001u;
+    ASSERT_EQ(make().rows, 0u); // preserve even subnormal bias
+    mask[5] = off;
+    dst[0] = 6;
+    ASSERT_EQ(make().rows, 0u);
+    dst[0] = -1;
+    ASSERT_EQ(make().rows, 0u);
+    dst[0] = 4;
+    ASSERT_EQ(detail::DecodeRows::make(2, 4, dst, mask, 6).rows, 0u);
+    ASSERT_EQ(detail::DecodeRows::make(2, 8, dst, nullptr, 6).rows, 0u);
+}
+
+TEST_CASE(test_unified_kv_chunk_keeps_stream_columns_and_masks) {
+    constexpr uint16_t z = 0xfc00u;
+    int32_t map[] = {3, 4, 10, -1, 2, 6, 9, 15};
+    uint16_t mask[] = {0, z, z, z, 0, 0, z, z, 0, 0, 0, z,
+                       0, 0, z, z, 0, 0, 0, z, 0, 0, 0, 0};
+    std::vector<uint32_t> toks{0, 1, 3, 4};
+    auto make = [&] { return detail::PrefillRows::make(2, 6, 16, toks, map, mask, 4); };
+    const auto rows = make();
+    ASSERT_EQ(rows.view.rows, 2u);
+    ASSERT_EQ(rows.view.longest, 3u);
+    ASSERT_TRUE(rows.view.cells == std::vector<uint32_t>({3, 4, 2, 6, 9}));
+    float weights[256]{};
+    uint32_t indices[128]{};
+    rows.fill(toks, mask, weights, 64, indices);
+    ASSERT_EQ(indices[0], 3u);
+    ASSERT_EQ(indices[4], 4u);
+    ASSERT_EQ(indices[64], 2u);
+    ASSERT_EQ(indices[72], 9u);
+    for (size_t r = 0; r < 4; ++r) {
+        for (size_t c = 0; c < 64; ++c) {
+            const auto active = c < 4 && !mask[toks[r] * 4 + c];
+            ASSERT_TRUE(weights[r * 64 + c] == (active ? 0.f : -1e9f));
+        }
+    }
+    map[7] = 16;
+    ASSERT_EQ(make().view.rows, 0u);
+    map[7] = 15;
+    mask[0] = 0x3c00u;
+    ASSERT_EQ(make().view.rows, 0u);
+    mask[0] = 0;
+    toks[1] = 3;
+    ASSERT_EQ(make().view.rows, 0u);
+}
+
 TEST_CASE(test_causal_suffix_requires_an_exact_mask) {
     std::vector<uint16_t> mask(6 * 10, 0xfc00);
     for (uint32_t r = 0; r < 6; ++r) {

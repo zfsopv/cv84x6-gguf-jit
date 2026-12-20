@@ -65,7 +65,7 @@ NeuronLayout plan_neuron_layout(uint32_t max_M, uint32_t hidden_size, uint32_t f
 }
 
 RopeMaskLayout plan_rope_mask_layout(uint32_t M, uint32_t head_dim, uint32_t kv_bucket,
-                                     bool causal_suffix) {
+                                     bool causal_suffix, uint32_t index_streams) {
     RopeMaskLayout l;
     uint64_t cur = 0;
     auto alloc = [&](uint64_t f32_elems) {
@@ -78,6 +78,7 @@ RopeMaskLayout plan_rope_mask_layout(uint32_t M, uint32_t head_dim, uint32_t kv_
     l.diagonal_mask = causal_suffix && GqaAttentionConfig::can_tile_mask(M, kv_bucket);
     constexpr auto tile = GqaAttentionConfig::kMaskTile;
     l.mask_off = alloc(l.diagonal_mask ? tile * tile : static_cast<uint64_t>(M) * kv_bucket);
+    if (index_streams) l.kv_rows_off = alloc(static_cast<uint64_t>(index_streams) * kv_bucket);
     l.total_bytes = align_up_sz(static_cast<size_t>(cur), 4096u);
     return l;
 }
@@ -518,6 +519,7 @@ void emit_transformer_attn_and_resnorm_4core(MultiCoreCmdBuffer& cmd,
             attn.offset_rope_cos = cfg.rope_mask.cos_off;
             attn.offset_rope_sin = cfg.rope_mask.sin_off;
             attn.offset_attn_mask = cfg.rope_mask.mask_off;
+            attn.offset_kv_rows = cfg.rope_mask.kv_rows_off;
 
             attn.emit_end_barrier = true;
             if (attn.can_shard_queries(cmd.num_cores()) || attn.can_shard_streams(cmd.num_cores()))

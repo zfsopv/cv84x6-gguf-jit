@@ -2330,6 +2330,8 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
         !GqaAttentionConfig::can_tile_mask(cfg.M, cfg.kv_bucket) || tile % B_q || tile % B_kv)) {
         throw std::invalid_argument("GqaAttentionConfig: unaligned diagonal mask");
     }
+    if (cfg.offset_kv_rows && (cfg.diagonal_mask || cfg.causal_suffix || D > UINT16_MAX || B_kv % kNpuNum || cfg.kv_bucket % kNpuNum))
+        throw std::invalid_argument("GqaAttentionConfig: invalid gathered KV block");
     const bool share = shared_scratch(B_q, B_kv);
 
     // Unified LMEM layout (verify <= 256 KiB/lane)
@@ -2431,6 +2433,46 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
         return std::min(B_kv, cfg.kv_bucket - blk * B_kv);
     };
 
+    auto load_kv = [&](CoreCmdStream& st, uint32_t stream, uint64_t kv_head_off,
+                       uint32_t kv_off, uint32_t width, uint32_t kv_slot,
+                       uint8_t r_tag_k, uint8_t r_tag_v) {
+        const uint64_t kv_blk_byte_off = kv_head_off + static_cast<uint64_t>(kv_off) * D * 2ULL;
+        if (cfg.offset_kv_rows) {
+            // One channel per lane. A single gather per block reads
+            // consecutive indices within each channel.
+            auto gather = [&](uint8_t tag, uint64_t offset, uint32_t dst,
+                              PatchRole role, uint32_t slot) {
+                DmaGatherDesc d;
+                d.src_data_format = DmaFormat::Bf16;
+                d.src_csize = d.dst_csize = d.index_csize = kNpuNum;
+                d.dst_hsize = d.index_hsize = width / kNpuNum;
+                d.src_hsize = cfg.max_seq;
+                d.src_hstride = d.src_wsize = d.dst_wsize = D;
+                d.dst_hstride = align_up(D, eu_elems(DmaFormat::Bf16));
+                d.dst_cstride = d.dst_hstride * d.dst_hsize;
+                d.index_cstride = cfg.kv_bucket / kNpuNum;
+                d.src_addr = make_tagged_addr(tag, offset + kv_head_off);
+                d.dst_addr = make_lmem_dma_addr(dst);
+                d.index_addr = make_tagged_addr(cfg.tag_rope_mask, cfg.offset_kv_rows +
+                    (uint64_t(stream) * cfg.kv_bucket + kv_off / kNpuNum) * 4);
+                st.emit_dma_gather(d, role, PatchRole::None, slot);
+            };
+            gather(r_tag_k, cfg.offset_kv_k_read, k_blk_bf_addr[kv_slot],
+                   PatchRole::KvCacheK, cfg.slot_kv_k_read);
+            gather(r_tag_v, cfg.offset_kv_v_read, v_blk_bf_addr[kv_slot],
+                   PatchRole::KvCacheV, cfg.slot_kv_v_read);
+        } else {
+            st.emit_dma_tensor(
+                make_s2l_2d(width, D, D, DmaFormat::Bf16,
+                            r_tag_k, cfg.offset_kv_k_read + kv_blk_byte_off, k_blk_bf_addr[kv_slot]),
+                PatchRole::KvCacheK, PatchRole::None, cfg.slot_kv_k_read);
+            st.emit_dma_tensor(
+                make_s2l_2d(width, D, D, DmaFormat::Bf16,
+                            r_tag_v, cfg.offset_kv_v_read + kv_blk_byte_off, v_blk_bf_addr[kv_slot]),
+                PatchRole::KvCacheV, PatchRole::None, cfg.slot_kv_v_read);
+        }
+    };
+
     auto emit_online_flash_blocks = [&](CoreCmdStream& st, uint32_t h_kv,
                                         uint32_t cur_bq, uint32_t q_row_off,
                                         uint8_t r_tag_k, uint8_t r_tag_v) {
@@ -2448,16 +2490,7 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
             const uint32_t slot = blk & 1u;
             const uint32_t kv_off = blk * B_kv;
             const uint32_t width = block_width(blk);
-            const uint64_t kv_blk_byte_off = kv_head_off + static_cast<uint64_t>(kv_off) * D * 2ULL;
-
-            st.emit_dma_tensor(
-                make_s2l_2d(width, D, D, DmaFormat::Bf16,
-                            r_tag_k, cfg.offset_kv_k_read + kv_blk_byte_off, k_blk_bf_addr[slot]),
-                PatchRole::KvCacheK, PatchRole::None, cfg.slot_kv_k_read);
-            st.emit_dma_tensor(
-                make_s2l_2d(width, D, D, DmaFormat::Bf16,
-                            r_tag_v, cfg.offset_kv_v_read + kv_blk_byte_off, v_blk_bf_addr[slot]),
-                PatchRole::KvCacheV, PatchRole::None, cfg.slot_kv_v_read);
+            load_kv(st, q_row_off / n_tps, kv_head_off, kv_off, width, slot, r_tag_k, r_tag_v);
 
             if (blk < visible_blocks) return;
             if (is_decode) {
@@ -2701,17 +2734,8 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                     const uint64_t kv_head_off = static_cast<uint64_t>(it.h_kv) * kv_head_stride_bytes;
                     const uint32_t kv_off = blk * B_kv;
                     const uint32_t width = block_width(blk);
-                    const uint64_t kv_blk_byte_off = kv_head_off + static_cast<uint64_t>(kv_off) * D * 2ULL;
-
-                    st.emit_dma_tensor(
-                        make_s2l_2d(width, D, D, DmaFormat::Bf16,
-                                    r_tag_k, cfg.offset_kv_k_read + kv_blk_byte_off, k_blk_bf_addr[kv_slot]),
-                        PatchRole::KvCacheK, PatchRole::None, cfg.slot_kv_k_read);
-                    st.emit_dma_tensor(
-                        make_s2l_2d(width, D, D, DmaFormat::Bf16,
-                                    r_tag_v, cfg.offset_kv_v_read + kv_blk_byte_off, v_blk_bf_addr[kv_slot]),
-                        PatchRole::KvCacheV, PatchRole::None, cfg.slot_kv_v_read);
                     uint64_t m_off_b = (static_cast<uint64_t>(it.s) * cfg.kv_bucket + kv_off) * 4ULL;
+                    load_kv(st, it.s, kv_head_off, kv_off, width, kv_slot, r_tag_k, r_tag_v);
                     st.emit_dma_tensor(
                         make_s2l_2d(1, width, cfg.kv_bucket, DmaFormat::Fp32,
                                     cfg.tag_rope_mask, cfg.offset_attn_mask + m_off_b, mask0_addr[kv_slot]));

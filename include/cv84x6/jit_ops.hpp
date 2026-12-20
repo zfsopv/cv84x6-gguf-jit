@@ -348,6 +348,7 @@ struct GqaAttentionConfig {
     uint64_t offset_rope_cos = 0;  // [M, head_dim / 2] F32
     uint64_t offset_rope_sin = 0;  // [M, head_dim / 2] F32
     uint64_t offset_attn_mask = 0; // [M, kv_bucket] F32
+    uint64_t offset_kv_rows = 0;   // Optional U32 [streams, lanes, kv_bucket/lanes]
 
     bool emit_end_barrier = true;
     uint16_t barrier_msg_id = 0x18;

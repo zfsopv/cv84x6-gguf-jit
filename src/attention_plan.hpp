@@ -21,6 +21,130 @@ std::vector<KvWriteRun> kv_write_runs(uint32_t rows, CellAt cell_at) {
     return runs;
 }
 
+// A shared physical cache interleaves unrelated streams. Build a per-stream
+// view once per batch and use it at all attention layers. Keep the original
+// path for additive masks, shared writes (verify) or an invalid mapping.
+struct DecodeRows {
+    std::vector<uint32_t> cells;
+    uint32_t offsets[GqaAttentionConfig::kMaxTagStreams + 1]{};
+    uint32_t rows = 0;
+    uint32_t longest = 0;
+
+    static DecodeRows make(uint32_t batch, uint32_t max_seq, const int64_t* writes,
+                           const uint16_t* mask, uint32_t stride,
+                           const int32_t* map = nullptr, uint32_t slices = 1) {
+        if (batch < 2 || batch > GqaAttentionConfig::kMaxTagStreams ||
+            !writes || !mask || !stride || stride > max_seq || !slices || batch % slices ||
+            stride > UINT32_MAX / batch) return {};
+        DecodeRows plan;
+        for (uint32_t r = 0; r < batch; ++r, mask += stride) {
+            const int32_t* slice = map ? map + size_t(r / (batch / slices)) * stride : nullptr;
+            for (uint32_t j = 0; j < stride; ++j) {
+                if (slice && slice[j] == -1) continue;
+                if (mask[j] == 0xfc00u) continue;
+                if (mask[j] != 0) return {};
+                const uint32_t cell = slice ? static_cast<uint32_t>(slice[j]) : j;
+                if (cell >= max_seq ||
+                    (plan.cells.size() > plan.offsets[r] && cell <= plan.cells.back())) return {};
+                plan.cells.push_back(cell);
+            }
+            for (uint32_t s = 0; s < batch; ++s) {
+                if (writes[s] < 0 || uint64_t(writes[s]) >= max_seq ||
+                    std::binary_search(plan.cells.begin() + plan.offsets[r], plan.cells.end(),
+                                       uint32_t(writes[s])) != (s == r)) return {};
+            }
+            plan.offsets[r + 1] = uint32_t(plan.cells.size());
+            plan.longest = std::max(plan.longest, plan.offsets[r + 1] - plan.offsets[r]);
+        }
+        plan.rows = batch;
+        return plan;
+    }
+
+    void fill_indices(uint32_t i, uint32_t bucket, uint32_t* indices) const {
+        const auto n = offsets[i + 1] - offsets[i];
+        // Local rows are striped across the lanes. Transpose the
+        // indices once per step rather than splitting every layer's DMA.
+        const uint32_t* src = cells.data() + offsets[i];
+        for (uint32_t lane = 0; lane < kNpuNum; ++lane) {
+            auto* dst = indices + lane * (bucket / kNpuNum);
+            for (uint32_t j = lane; j < bucket; j += kNpuNum) {
+                *dst++ = src[j < n ? j : 0]; // no reads from poisoned padding
+            }
+        }
+    }
+
+    void fill(float* mask, uint32_t bucket, uint32_t* indices) const {
+        for (uint32_t i = 0; i < rows; ++i, mask += bucket, indices += bucket) {
+            fill_indices(i, bucket, indices);
+            const auto n = offsets[i + 1] - offsets[i];
+            std::fill_n(mask, n, 0.f);
+            std::fill(mask + n, mask + bucket, -1e9f);
+        }
+    }
+};
+
+// Preserve each logical slice's column order. Ignore only padding or
+// columns invisible to every query of the current chunk.
+struct PrefillRows {
+    DecodeRows view;
+    std::vector<uint32_t> columns;
+    uint32_t stride = 0;
+
+    static PrefillRows make(uint32_t streams, uint32_t full_rows, uint32_t max_seq,
+                            const std::vector<uint32_t>& tokens, const int32_t* map,
+                            const uint16_t* mask, uint32_t stride) {
+        if (streams < 2 || streams > GqaAttentionConfig::kMaxTagStreams ||
+            !stride || stride > max_seq || stride > UINT32_MAX / streams ||
+            !map || !mask || !full_rows || full_rows % streams ||
+            tokens.empty() || tokens.size() % streams) return {};
+        PrefillRows p;
+        const size_t n = tokens.size() / streams;
+        const uint32_t tps = full_rows / streams;
+        for (uint32_t s = 0; s < streams; ++s, map += stride) {
+            for (size_t i = s * n; i < (s + 1) * n; ++i)
+                if (tokens[i] / tps != s) return {};
+            int32_t previous = -1;
+            for (uint32_t j = 0; j < stride; ++j) {
+                if (map[j] == -1) continue;
+                if (uint32_t(map[j]) >= max_seq || map[j] <= previous) return {};
+                previous = map[j];
+                bool visible = false;
+                for (size_t i = s * n; i < (s + 1) * n; ++i) {
+                    const auto v = mask[size_t(tokens[i]) * stride + j];
+                    if (!v) visible = true;
+                    else if (v != 0xfc00u) return {};
+                }
+                if (visible) {
+                    p.columns.push_back(j);
+                    p.view.cells.push_back(uint32_t(map[j]));
+                }
+            }
+            const uint32_t count = uint32_t(p.columns.size()) - p.view.offsets[s];
+            if (!count) return {};
+            p.view.offsets[s + 1] = uint32_t(p.columns.size());
+            p.view.longest = std::max(count, p.view.longest);
+        }
+        p.stride = stride;
+        p.view.rows = streams;
+        return p;
+    }
+
+    void fill(const std::vector<uint32_t>& tokens, const uint16_t* mask, float* out,
+              uint32_t bucket, uint32_t* indices) const {
+        const size_t n = tokens.size() / view.rows;
+        for (uint32_t s = 0; s < view.rows; ++s, indices += bucket) {
+            view.fill_indices(s, bucket, indices);
+            for (size_t i = s * n; i < (s + 1) * n; ++i, out += bucket) {
+                const auto* row = mask + size_t(tokens[i]) * stride;
+                const auto first = view.offsets[s], last = view.offsets[s + 1];
+                for (uint32_t j = first; j < last; ++j)
+                    out[j - first] = row[columns[j]] ? -1e9f : 0.f;
+                std::fill(out + last - first, out + bucket, -1e9f);
+            }
+        }
+    }
+};
+
 // This specialization is for an exact, contiguous causal suffix ending
 // at the bucket boundary. Prefix sharing, image spans and nonzero attention
 // biases must keep their supplied masks. nullptr denotes the implicit mask.

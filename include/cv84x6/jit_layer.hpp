@@ -171,6 +171,7 @@ struct RopeMaskLayout {
     uint64_t mask_off = 0;    // [M, kv_bucket] F32 or one lower triangle
     uint64_t total_bytes = 0;
     bool diagonal_mask = false;
+    uint64_t kv_rows_off = 0; // Nonzero for compacted unified cache
 };
 
 struct TransformerLayerConfig {
@@ -292,7 +293,7 @@ NeuronLayout plan_neuron_layout(uint32_t max_M, uint32_t hidden_size, uint32_t f
                                 bool allocate_gate_up = true);
 
 RopeMaskLayout plan_rope_mask_layout(uint32_t M, uint32_t head_dim, uint32_t kv_bucket,
-                                     bool causal_suffix = false);
+                                     bool causal_suffix = false, uint32_t index_streams = 0);
 
 // Generate a complete finalized single-layer 1/2/4-core command buffer (1 cmd_group)
 // Dispatches automatically between Full Attention and GDN based on cfg.is_gdn!
