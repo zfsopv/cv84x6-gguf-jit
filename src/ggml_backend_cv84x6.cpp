@@ -2029,6 +2029,7 @@ struct CachedCgraphMtpEntry {
 struct DenseLayerTemplate {
     TransformerLayerConfig cfg;
     MultiCoreCmdBuffer code;
+    detail::LayerBindings::Usage used{};
 
     // Widths, tag selection, scratch layout and replay are common to one
     // build. Recurrent templates retained across builds also check the owner.
@@ -2043,6 +2044,9 @@ struct DenseLayerTemplate {
                a.gdn_num_k_heads == b.gdn_num_k_heads && a.gdn_num_v_heads == b.gdn_num_v_heads &&
                a.gdn_head_dim == b.gdn_head_dim && a.gdn_conv_kernel == b.gdn_conv_kernel &&
                a.gdn_rec_state_bf16 == b.gdn_rec_state_bf16 &&
+               a.gdn_serial_short == b.gdn_serial_short &&
+               a.use_multi_proj == b.use_multi_proj && a.use_fused_swiglu == b.use_fused_swiglu &&
+               a.use_fused_res_norm == b.use_fused_res_norm && a.use_k_outer_resident_y == b.use_k_outer_resident_y &&
                a.skip_start_barrier == b.skip_start_barrier &&
                a.fuse_input_res_norm == b.fuse_input_res_norm && a.skip_end_residual == b.skip_end_residual;
     }
@@ -2059,7 +2063,7 @@ struct RecurrentRun {
 };
 
 struct RecurrentTemplates {
-    using Key = std::array<uint64_t, 8>;
+    using Key = std::array<uint64_t, 14 + GqaAttentionConfig::kMaxTagStreams>;
     Key owner{};
     std::vector<std::shared_ptr<const DenseLayerTemplate>> layers;
     std::vector<RecurrentRun> runs; // pointers owned by layers
@@ -2068,8 +2072,9 @@ struct RecurrentTemplates {
 struct CachedLlmPlan {
     detail::StaticProgram cmd;
     std::vector<ProgramPtr> runs;
+    std::vector<detail::LayerBindings::Bases> layer_bases;
 
-    // Keep one launch for decode, verification and non-hybrid models.
+    // Keep one launch for decode and verification.
     // Submit prefill spans to the same ordered queue, bounding outstanding
     // requests. On submission failure drain earlier work before returning.
     size_t launch_prefill(BareRuntime& rt, MultiFullnetRequest& req) const {
@@ -2079,9 +2084,15 @@ struct CachedLlmPlan {
             return 1;
         }
         size_t pending = 0;
+        const auto inputs = req.inputs;
         try {
-            for (const auto& run : runs) {
-                run->fill_request(req);
+            for (size_t i = 0; i < runs.size(); ++i) {
+                if (!layer_bases.empty()) {
+                    const auto& base = layer_bases.at(i);
+                    for (size_t j = 0; j < inputs.size(); ++j)
+                        req.inputs[j].user_addr = inputs[j].user_addr + base[extract_tag(inputs[j].compiled_addr)];
+                }
+                runs[i]->fill_request(req);
                 rt.launch_async(req);
                 if (++pending == 8) {
                     pending = 0;
@@ -3760,10 +3771,16 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
     // Compile each distinct shape once. A later pass binds tensor addresses
     // while copying the per-core streams straight into their final allocation.
     auto& cache = M == pcfg.gdn_n_seqs ? ctx.recurrent_decode : ctx.recurrent_prefill;
-    const RecurrentTemplates::Key owner{g.structural_hash, M, pcfg.gdn_n_seqs,
+    const bool long_chunk = pcfg.share_recurrent_runs && M >= 256 && !fuse_head && pcfg.gdn_n_seqs == 1 &&
+                            !pcfg.fa_per_token_kv_write && !pcfg.fa_per_stream_kv_read &&
+                            pcfg.fa_n_streams == 1 && pcfg.fa_kv_write_runs.empty();
+    const bool per_layer = long_chunk && !env_flag("CV84X6_NO_DENSE_LAYER_REBASE");
+    RecurrentTemplates::Key owner{g.structural_hash, M, pcfg.gdn_n_seqs,
         pcfg.gdn_conv_slot_stride, pcfg.gdn_rec_slot_stride, nlayout.total_bytes,
-        nlayout.attn_out, nlayout.gdn_qkv};
-    const bool use_cache = gdn_nk && !pcfg.gdn_is_replay;
+        nlayout.attn_out, nlayout.gdn_qkv, pcfg.gdn_is_replay, pcfg.gdn_replay_keep, pcfg.gdn_replay_n_pend,
+        pcfg.gdn_spk_slot_stride, pcfg.gdn_spv_slot_stride, pcfg.gdn_spgb_slot_stride};
+    std::copy_n(pcfg.gdn_replay_n_rep, GqaAttentionConfig::kMaxTagStreams, owner.begin() + 14);
+    const bool use_cache = gdn_nk && (!pcfg.gdn_is_replay || (long_chunk && !env_flag("CV84X6_NO_REPLAY_CACHE")));
     std::vector<std::shared_ptr<DenseLayerTemplate>> pending;
     std::vector<std::shared_ptr<const DenseLayerTemplate>> recurrent;
     auto get_template = [&](const TransformerLayerConfig& cfg) -> const MultiCoreCmdBuffer* {
@@ -3950,6 +3967,7 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
         for (size_t i = begin; i < end; ++i) {
             auto& t = *pending[i];
             t.code = jit_transformer_layer_4core(t.cfg, rt.num_cores(), rt.core_start());
+            if (per_layer || t.cfg.is_gdn) t.used = detail::LayerBindings::usage(t.code);
         }
     });
 
@@ -3998,7 +4016,50 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
             });
     };
     std::vector<RecurrentRun> next;
-    if (use_cache && pcfg.share_recurrent_runs && !fuse_head && M >= 256 &&
+    if (per_layer) {
+        // Reuse a single immutable image only when every live displacement
+        // agrees, including norms, scale planes, KV and pending replay state.
+        std::vector<RecurrentRun> attention;
+        size_t unique = 0, bytes = 0;
+        for (size_t i = 0; i < g.layers.size(); ++i) {
+            const auto* code = cmd_ptrs[i];
+            auto bind_relative = [&](const auto& layers) {
+                for (const auto& t : layers) {
+                    if (&t->code != code) continue;
+                    plan.layer_bases.push_back(bindings[i].rebase(t->used));
+                    return true;
+                }
+                return false;
+            };
+            if (!bind_relative(pending) && !bind_relative(recurrent))
+                throw std::logic_error("unbound prefill template");
+            const auto match = [&](const auto& r) {
+                return r.code.size() == 1 && r.code[0] == code && r.bindings[0] == bindings[i];
+            };
+            auto& current = g.layers[i].is_gdn ? next : attention;
+            const auto hit = std::find_if(current.begin(), current.end(), match);
+            if (hit != current.end()) {
+                plan.runs.push_back(hit->image);
+                continue;
+            }
+            RecurrentRun run{{code}, {bindings[i]}, nullptr};
+            if (g.layers[i].is_gdn && owner == cache.owner) {
+                const auto prev = std::find_if(cache.runs.begin(), cache.runs.end(), match);
+                if (prev != cache.runs.end()) run.image = prev->image;
+            }
+            if (!run.image) {
+                run.image = std::make_shared<detail::StaticProgram>(upload(run.code, i));
+                ++unique;
+                bytes += run.image->storage.size();
+            }
+            plan.runs.push_back(run.image);
+            current.push_back(std::move(run));
+        }
+        if (ctx.profile) {
+            std::fprintf(stderr, "[cv84x6-dense-plan] M=%u kv=%u new=%zu reused=%zu bytes=%zu\n",
+                         M, kv_bucket, unique, g.layers.size() - unique, bytes);
+        }
+    } else if (use_cache && pcfg.share_recurrent_runs && !fuse_head && M >= 256 &&
         pcfg.gdn_n_seqs == 1 && !env_flag("CV84X6_NO_GDN_RUN_CACHE")) {
         // Previous templates live until comparison and upload have succeeded.
         for (size_t first = 0, end; first < g.layers.size(); first = end) {
@@ -9916,7 +9977,8 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
         const bool use_256_prefill_bucket = single_contiguous && !has_kv_rows && gdn_n_seqs == 1u;
         const uint32_t kv_bucket = choose_kv_bucket(max_active_col + 1u, max_seq, use_256_prefill_bucket);
 
-        const bool causal = use_256_prefill_bucket && !gdn_is_replay &&
+        const bool causal = use_256_prefill_bucket &&
+                            (!gdn_is_replay || (has_kq_mask && cur_M >= 256 && !env_flag("CV84X6_NO_REPLAY_CACHE"))) &&
                             detail::causal_suffix(cur_M, runs.front().cell_offset, kv_bucket,
                                 has_kq_mask ? ctx.host_mask_f16.data() + static_cast<size_t>(c0) * mask_cols : nullptr,
                                 mask_cols);

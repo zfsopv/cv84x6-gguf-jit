@@ -3,6 +3,7 @@
 #include "cv84x6/jit_layer.hpp"
 #include "dma_binding.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <stdexcept>
@@ -20,6 +21,48 @@ struct LayerBindings {
     }
 
     bool operator==(const LayerBindings& other) const { return entries == other.entries; }
+
+    // Used only by the contiguous single-stream plan. Its K/V tags are
+    // distinct, unlike the multiplexed stream tags in continuous batching.
+    using Usage = std::array<uint16_t, kSlotGdnSpgb + 1>;
+    using Bases = std::array<uint64_t, 32>;
+    static Usage usage(const MultiCoreCmdBuffer& cmd) {
+        Usage used{};
+        for (uint32_t c = 0; c < cmd.num_cores(); ++c)
+            for (const auto& s : cmd.core(c).patch_slots())
+                if (s.slot_id < used.size()) used[s.slot_id] |= 1u << unsigned(s.role);
+        return used;
+    }
+
+    // Remove unused entries first: e.g. an absent bias with offset zero
+    // must not prevent reuse, while an actual tensor at zero is significant.
+    Bases rebase(const Usage& used) {
+        Bases bases;
+        bases.fill(UINT64_MAX);
+        for (size_t i = 0; i < entries.size(); ++i) {
+            auto& e = entries[i];
+            const auto slot = i / 2;
+            if (e.role == PatchRole::None) continue;
+            if (!(used[slot] & (1u << unsigned(e.role)))) {
+                e = {};
+                continue;
+            }
+            if (e.tag == kKeepExistingTag) {
+                switch (slot) {
+                    case kSlotKvKRead: e.tag = kTagKvKRead; break;
+                    case kSlotKvVRead: e.tag = kTagKvVRead; break;
+                    case kSlotKvKWrite: e.tag = kTagKvKWrite; break;
+                    case kSlotKvVWrite: e.tag = kTagKvVWrite; break;
+                    default: throw std::logic_error("unsupported KV binding");
+                }
+            }
+            bases.at(e.tag) = std::min(bases.at(e.tag), e.offset & ~uint64_t(63));
+        }
+        for (auto& e : entries)
+            if (e.role != PatchRole::None) e.offset -= bases[e.tag];
+        for (auto& base : bases) if (base == UINT64_MAX) base = 0;
+        return bases;
+    }
 
     // Read relative offsets from the immutable template, never from a previously
     // patched image. The caller has copied this core's bytes to dst.

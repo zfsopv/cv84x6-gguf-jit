@@ -71,6 +71,61 @@ TEST_CASE(recurrent_image_keys_include_state_weights_scales_and_tags) {
     ASSERT_TRUE(!(a == b));
 }
 
+TEST_CASE(rebased_dense_images_preserve_active_offsets_and_ignore_unused_bias) {
+    using Bindings = detail::LayerBindings;
+    MultiCoreCmdBuffer program(2, 2);
+    DmaTensorDesc desc;
+    desc.src_addr = make_tagged_addr(kTagLayerWeights, 0x303u);
+    desc.dst_addr = make_tagged_addr(kTagKvVWrite, 0x204u);
+    program.core(0).emit_dma_tensor(desc, PatchRole::Weight, PatchRole::None, kSlotQProj);
+    program.core(0).emit_dma_tensor(desc, PatchRole::ScaleZp, PatchRole::None, kSlotQProj);
+    program.core(1).emit_dma_tensor(desc, PatchRole::None, PatchRole::KvCacheV, kSlotKvVWrite);
+    desc.src_addr = make_tagged_addr(kTagKvKRead, 0x401u);
+    program.core(1).emit_dma_tensor(desc, PatchRole::KvCacheK, PatchRole::None, kSlotKvKRead);
+    desc.src_addr = make_tagged_addr(kTagGdnSpgb, 0x80u);
+    program.core(1).emit_dma_tensor(desc, PatchRole::Custom, PatchRole::None, kSlotGdnSpgb);
+    program.finalize();
+    const auto used = Bindings::usage(program);
+    auto make = [](uint64_t origin) {
+        LayerWeightOffsets w;
+        w.q_w = origin + 33;
+        w.q_q = origin + 0x100000104ULL;
+        auto b = Bindings::attention(w, origin + 0x704u, origin + 0x829u);
+        b.set(PatchRole::Custom, kTagGdnSpgb, origin + 0x223u, kSlotGdnSpgb);
+        return b;
+    };
+    auto canonical = make(0);
+    canonical.rebase(used);
+    for (const uint64_t origin : {0ULL, 0xffffffc0ULL, 0x200000000ULL}) {
+        auto b = make(origin);
+        const auto bases = b.rebase(used);
+        ASSERT_TRUE(b == canonical);
+        ASSERT_EQ(bases[kTagLayerWeights], origin);
+        ASSERT_EQ(bases[kTagKvKRead], origin + 0x700);
+        ASSERT_EQ(bases[kTagKvVWrite], origin + 0x800);
+        ASSERT_EQ(bases[kTagGdnSpgb], origin + 0x200);
+        ASSERT_EQ(bases[kTagKvKWrite], 0u);
+        auto full = program, relative = program;
+        ASSERT_EQ(make(origin).apply(full), 5u);
+        ASSERT_EQ(b.apply(relative), 5u);
+        for (uint32_t c = 0; c < program.num_cores(); ++c) {
+            for (const auto& s : program.core(c).patch_slots()) {
+                auto read = [&](const MultiCoreCmdBuffer& buf) {
+                    const auto bit = s.is_dst ? DmaTensorDesc::kDstAddrBitOffset : DmaTensorDesc::kSrcAddrBitOffset;
+                    uint64_t data;
+                    std::memcpy(&data, buf.core(c).gdma_data() + s.gdma_byte_offset + bit / 8, sizeof(data));
+                    return data & kAddrMask45;
+                };
+                ASSERT_EQ(read(full), read(relative) + bases[extract_tag(read(relative))]);
+            }
+        }
+        b = make(origin);
+        b.set(PatchRole::ScaleZp, kTagLayerWeights, origin + 0x100000108ULL, kSlotQProj);
+        b.rebase(used);
+        ASSERT_TRUE(!(b == canonical));
+    }
+}
+
 TEST_CASE(test_noncontiguous_kv_write_ranges) {
     const int64_t cells[] = {0, 1, 2, 509, 510, 8, 511};
     auto runs = detail::kv_write_runs(7, [&](uint32_t i) { return cells[i]; });
