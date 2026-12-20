@@ -1263,13 +1263,15 @@ std::vector<QsaGroupSelection> qsa_select_top_k_groups(
     const uint32_t n_groups = (M + n_group - 1u) / n_group;
 
     std::vector<QsaGroupSelection> result(n_groups);
-    std::vector<uint32_t> order(n_pool);
+    std::vector<uint64_t> order(n_pool);
     std::vector<std::vector<uint32_t>> tok_cells(n_group);
-    // One bit per token. A linear walk emits the sorted union and the
-    // exact membership mask together, including repeated pool/tail cells.
-    // Bound memory and walk cost for sparse selections in very large caches.
-    const bool compact = n_group <= 8u && n_kv_sentinel <= 262144u;
+    // Dense membership bytes are faster than sorting repeated physical
+    // rows. Track touched blocks separately so a long empty prefix or
+    // padded context does not require a full scan for each group.
+    const bool compact = n_group <= 8u && n_kv_sentinel <= (1u << 20);
     std::vector<uint8_t> members(compact ? n_kv_sentinel : 0u);
+    std::vector<uint64_t> occupied((members.size() + 63u) / 64u);
+    std::vector<uint8_t> flags;
 
     for (uint32_t g = 0; g < n_groups; ++g) {
         auto& gs = result[g];
@@ -1282,62 +1284,65 @@ std::vector<QsaGroupSelection> qsa_select_top_k_groups(
         for (uint32_t ti = 0; ti < gs.tok_count; ++ti) {
             const uint32_t m = gs.tok_begin + ti;
             auto& tc = tok_cells[ti];
-            tc.clear();
-            tc.reserve(top_k_pools * kpool + n_tail);
-
-            if (n_pool > 0 && top_k_pools > 0) {
-                const float* srow = scores_f32 + static_cast<size_t>(m) * n_pool;
-                // Negative infinity masks an invisible pool. NaN would violate
-                // the strict weak ordering required by nth_element.
+            if (!compact) {
+                tc.clear();
+                tc.reserve(top_k_pools * kpool + n_tail);
+            }
+            auto include = [&](int32_t id) {
+                if (id < 0 || uint32_t(id) >= n_kv_sentinel) return;
+                const uint32_t cell = uint32_t(id);
+                if (compact) {
+                    members[cell] |= uint8_t(1u << ti);
+                    occupied[cell >> 6] |= uint64_t(1) << (cell & 63u);
+                } else {
+                    tc.push_back(cell);
+                }
+            };
+            if (top_k_pools) {
+                const float* row = scores_f32 + size_t(m) * n_pool;
+                // Order by descending score then ascending pool ID. Normalize
+                // signed zero and omit masked rows before partitioning: they
+                // always rank below every valid score. Keep all mantissa bits.
+                uint32_t valid = 0;
                 for (uint32_t j = 0; j < n_pool; ++j) {
-                    if (std::isnan(srow[j]) || (std::isinf(srow[j]) && srow[j] > 0)) {
-                        throw std::domain_error("invalid QSA score");
-                    }
+                    const float score = row[j];
+                    if (score < -1e6f) continue;
+                    if (!std::isfinite(score)) throw std::domain_error("invalid QSA score");
+                    uint32_t bits = 0;
+                    if (score != 0.0f) std::memcpy(&bits, row + j, sizeof(bits));
+                    const uint32_t rank = bits & 0x80000000u ? bits : ~bits ^ 0x80000000u;
+                    order[valid++] = (uint64_t(rank) << 32) | j;
                 }
-                std::iota(order.begin(), order.end(), 0u);
-                auto cmp = [&](uint32_t a, uint32_t b) {
-                    float sa = srow[a];
-                    float sb = srow[b];
-                    if (sa != sb) return sa > sb;
-                    return a < b;
-                };
-                if (top_k_pools < n_pool) {
-                    std::nth_element(order.begin(), order.begin() + top_k_pools, order.end(), cmp);
-                }
-                for (uint32_t k = 0; k < top_k_pools; ++k) {
-                    const uint32_t p = order[k];
-                    // Dead/masked pools have -inf or <= -1e8f; visible ReLU scores are always >= 0.0f
-                    if (!std::isfinite(srow[p]) || srow[p] < -1e6f) continue;
-                    const int32_t* pmem = pool_idxs + static_cast<size_t>(p) * kpool;
-                    for (uint32_t j = 0; j < kpool; ++j) {
-                        int32_t cell = pmem[j];
-                        if (cell >= 0 && static_cast<uint32_t>(cell) < n_kv_sentinel) {
-                            tc.push_back(static_cast<uint32_t>(cell));
-                        }
-                    }
+                const uint32_t count = std::min(valid, top_k_pools);
+                if (count < valid)
+                    std::nth_element(order.begin(), order.begin() + count, order.begin() + valid);
+                for (uint32_t k = 0; k < count; ++k) {
+                    const auto* cells = pool_idxs + size_t(uint32_t(order[k])) * kpool;
+                    for (uint32_t j = 0; j < kpool; ++j) include(cells[j]);
                 }
             }
-            if (tail_idxs != nullptr) {
-                const int32_t* trow = tail_idxs + static_cast<size_t>(m) * n_tail;
-                for (uint32_t j = 0; j < n_tail; ++j) {
-                    int32_t cell = trow[j];
-                    if (cell >= 0 && static_cast<uint32_t>(cell) < n_kv_sentinel) {
-                        tc.push_back(static_cast<uint32_t>(cell));
-                    }
-                }
+            if (tail_idxs) {
+                const int32_t* trow = tail_idxs + size_t(m) * n_tail;
+                for (uint32_t j = 0; j < n_tail; ++j) include(trow[j]);
             }
-            if (compact) {
-                for (uint32_t cell : tc) members[cell] |= static_cast<uint8_t>(1u << ti);
-                continue;
-            }
+            if (compact) continue;
             std::sort(tc.begin(), tc.end());
             tc.erase(std::unique(tc.begin(), tc.end()), tc.end());
             union_cells.insert(union_cells.end(), tc.begin(), tc.end());
         }
 
         if (compact) {
-            for (uint32_t cell = 0; cell < n_kv_sentinel; ++cell) {
-                if (members[cell]) union_cells.push_back(cell);
+            flags.clear();
+            for (size_t word = 0; word < occupied.size(); ++word) {
+                uint64_t live = occupied[word];
+                while (live) {
+                    const uint32_t cell = uint32_t(word * 64 + __builtin_ctzll(live));
+                    union_cells.push_back(cell);
+                    flags.push_back(members[cell]);
+                    members[cell] = 0;
+                    live &= live - 1;
+                }
+                occupied[word] = 0;
             }
         } else {
             std::sort(union_cells.begin(), union_cells.end());
@@ -1366,12 +1371,10 @@ std::vector<QsaGroupSelection> qsa_select_top_k_groups(
         // Build exact local FP32 attention mask [tok_count, n_sel_aligned]
         gs.local_mask.assign(static_cast<size_t>(gs.tok_count) * gs.n_sel_aligned, -1e9f);
         if (compact) {
-            for (size_t j = 0; j < gs.cells.size(); ++j) {
-                auto& bits = members[gs.cells[j]];
-                for (uint32_t ti = 0; ti < gs.tok_count; ++ti) {
-                    if (bits & (1u << ti)) gs.local_mask[static_cast<size_t>(ti) * gs.n_sel_aligned + j] = 0.0f;
-                }
-                bits = 0;
+            for (uint32_t ti = 0; ti < gs.tok_count; ++ti) {
+                auto* dst = gs.local_mask.data() + size_t(ti) * gs.n_sel_aligned;
+                const uint8_t bit = uint8_t(1u << ti);
+                for (size_t j = 0; j < flags.size(); ++j) dst[j] = flags[j] & bit ? 0.0f : -1e9f;
             }
             continue;
         }

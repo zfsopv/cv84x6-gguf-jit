@@ -262,6 +262,26 @@ TEST_CASE(qsa_compact_membership_matches_sort) {
     }
 }
 
+TEST_CASE(qsa_orders_finite_scores_and_signed_zeros_by_original_index) {
+    constexpr uint32_t k = 2, pools = 11;
+    const float scores[pools] = {-1e9f, -1e6f, -0.0f, 0.f, -1.f, 1.f, -INFINITY,
+                                -0.f, 1.f, std::nextafter(1.f, 2.f), -2.f};
+    const int32_t cells[pools * k] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, -1, 0,
+                                      14, 15, 16, 17, 18, 19, 20, 21};
+    for (uint32_t capacity : {22u, 65536u, 1u << 20, 1u << 21}) {
+        auto selected = [&](uint32_t count) {
+            return qsa_select_top_k_groups(scores, cells, nullptr, 1, pools, k, k * count, capacity, 1)
+                    .at(0).cells;
+        };
+        ASSERT_TRUE(selected(1) == std::vector<uint32_t>({18, 19}));
+        ASSERT_TRUE(selected(2) == std::vector<uint32_t>({10, 11, 18, 19}));
+        ASSERT_TRUE(selected(4) == std::vector<uint32_t>({4, 5, 10, 11, 16, 17, 18, 19}));
+        ASSERT_TRUE(selected(5) == std::vector<uint32_t>({4, 5, 6, 7, 10, 11, 16, 17, 18, 19}));
+        ASSERT_TRUE(selected(8) == std::vector<uint32_t>({4, 5, 6, 7, 8, 9, 10, 11, 14, 15, 16, 17, 18, 19, 20, 21}));
+        ASSERT_EQ(selected(pools).size(), 18u);
+    }
+}
+
 TEST_CASE(qsa_indexer_emit_and_topk_selection) {
     for (const auto& topo : all_topologies()) {
         // Prep (M=1 and M=16, IMRoPE rotary_dim=64)
