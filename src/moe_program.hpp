@@ -15,7 +15,7 @@ namespace cv84x6::detail {
 // a common displacement per tag and invariant offsets in the command stream.
 // The displacement is never folded into a cached command or an input tensor.
 struct MoeProgramBases {
-    std::array<uint64_t, 16> shift{};
+    std::array<uint64_t, kTagGdnSpgb + 1> shift{};
 
     void bind(MultiFullnetRequest& req) const {
         for (auto& in : req.inputs) {
@@ -87,6 +87,11 @@ struct MoeProgramKey {
             else weights.insert(weights.end(), {&w.beta_w, &w.beta_q});
             bases.shift[kTagGdnConvState] = k.relative({&cfg.gdn_conv_layer_offset});
             bases.shift[kTagGdnRecState] = k.relative({&cfg.gdn_rec_layer_offset});
+            if (cfg.gdn_is_replay) {
+                bases.shift[kTagGdnSpk] = k.relative({&cfg.gdn_spk_layer_offset});
+                bases.shift[kTagGdnSpv] = k.relative({&cfg.gdn_spv_layer_offset});
+                bases.shift[kTagGdnSpgb] = k.relative({&cfg.gdn_spgb_layer_offset});
+            }
         } else {
             weights.insert(weights.end(), {&w.q_w, &w.q_q, &w.k_w, &w.k_q, &w.v_w, &w.v_q, &w.o_w, &w.o_q});
             if (cfg.has_qk_norm) weights.insert(weights.end(), {&w.q_norm_w, &w.k_norm_w});
@@ -109,7 +114,7 @@ struct MoeProgramKey {
 
     static MoeProgramKey shared(MoeFfnPrefillConfig& c, uint64_t& shift) {
         MoeProgramKey k;
-        k.fields = {c.ffn_exp_size, c.group_size, c.has_shared_gate, c.ffn_shexp_size,
+        k.fields = {c.ffn_exp_size, c.group_size, c.has_shared_gate, c.shared_gate_bf16, c.ffn_shexp_size,
                     c.shexp_gate_bits, c.shexp_up_bits, c.shexp_down_bits,
                     c.shexp_gate_sym_zp, c.shexp_up_sym_zp, c.shexp_down_sym_zp};
         std::vector<uint64_t*> w{&c.offset_shexp_gate_w, &c.offset_shexp_gate_q, &c.offset_shexp_up_w,

@@ -210,7 +210,7 @@ struct MoeSharedGateConfig {
     uint32_t hidden_size = 2048; // Multiple of 16
 
     uint8_t tag_input = 4;
-    uint8_t tag_weight = 9; // F32 [hidden_size]
+    uint8_t tag_weight = 9; // F32 or BF16 [hidden_size]
     uint8_t tag_output = 4; // F32 [M]
 
     uint64_t offset_input = 0;
@@ -220,6 +220,7 @@ struct MoeSharedGateConfig {
     uint32_t patch_slot_id = 0;
     bool emit_end_barrier = true;
     uint16_t barrier_msg_id = 0x18;
+    bool weight_bf16 = false;
 };
 
 uint32_t emit_moe_shared_gate_4core(MultiCoreCmdBuffer& cmd_buf, const MoeSharedGateConfig& cfg);
@@ -291,7 +292,7 @@ struct MoeFfnDecodeConfig {
     uint64_t offset_shexp_up_q = 0;
     uint64_t offset_shexp_down_w = 0;
     uint64_t offset_shexp_down_q = 0;
-    uint64_t offset_shexp_gate_inp = 0; // F32 [hidden_size] (if has_shared_gate)
+    uint64_t offset_shexp_gate_inp = 0; // F32 or BF16 [hidden_size] (if has_shared_gate)
 
     // Activation scratch buffers in tag_act
     uint8_t tag_act = 4;
@@ -309,6 +310,7 @@ struct MoeFfnDecodeConfig {
     bool emit_start_barrier = true;
     bool emit_end_barrier = true;
     uint16_t base_msg_id = 0x18;
+    bool shared_gate_bf16 = false;
 };
 
 // Emit 1/2/4-core Sparse MoE FFN Decode (M=1, host-routed) into an existing MultiCoreCmdBuffer
@@ -371,17 +373,23 @@ struct MoeFfnOnChipDecodeConfig {
 
     bool emit_start_barrier = false;
     bool emit_end_barrier = true;
+    bool shared_gate_bf16 = false;
 };
 
 uint32_t emit_moe_ffn_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,
                                           const MoeFfnOnChipDecodeConfig& cfg,
                                           uint16_t& msg);
 
+// Route up to eight rows together. Each row consumes its own EU-padded
+// expert ids and weights, reusing the intermediate FFN scratch after a fence.
+void emit_moe_routed_rows(MultiCoreCmdBuffer& cmd, const MoeRouterTopKConfig& router,
+                          const MoeFfnOnChipDecodeConfig& ffn, uint16_t& msg);
+
 // 4-Core Bucketed Sparse MoE FFN for Prefill & Continuous Batching (M >= 1):
 //   1. 4-core on-NPU 16-lane Gather: norm_x[M, hidden] -> packed_in[M * top_k, hidden]
 //   2. Optional Shared Expert (FusedSwiGLU + DownProj + optional Sigmoid scalar gate; can be pre-emitted statically!)
-//   3. All active expert buckets' barrier-free FusedSwiGLU (with cross-bucket zero-bubble for count<=16)
-//      -> 1 barrier -> barrier-free DownProj (with cross-bucket zero-bubble for count<=16)
+//   3. All active expert buckets' barrier-free FusedSwiGLU (with cross-bucket pipelining for small buckets)
+//      -> 1 barrier -> barrier-free DownProj (with cross-bucket pipelining for small buckets)
 //   4. 4-core 64-lane Vectorized Double-Buffered FP32 Weighted Scatter-Reduce + Shared Expert + ResidualAdd2
 struct MoeFfnPrefillConfig {
     uint32_t M = 64;
@@ -452,12 +460,13 @@ struct MoeFfnPrefillConfig {
     bool emit_shared_expert = true;    // Run Shared Expert SwiGLU+Gate+Down in this wave
     bool emit_stage4_scatter = true;   // Run Stage 4 Scatter-Reduce in this wave
     bool vectorize_scatter_64lane = true;  // 16-lane/core (64-lane total) double-buffered Scatter-Reduce
-    bool cross_bucket_zero_bubble = true;  // Cross-bucket zero-bubble ping-pong for count<=16 buckets
+    bool cross_bucket_zero_bubble = true;  // Pipeline small buckets across expert boundaries
 
     bool fuse_residual_add = true;
     bool emit_start_barrier = true;
     bool emit_end_barrier = true;
     uint16_t base_msg_id = 0x18;
+    bool shared_gate_bf16 = false;
 };
 
 // Emit static Shared Expert Prefill/CB command buffer (FusedSwiGLU + SharedGate + DownProj).

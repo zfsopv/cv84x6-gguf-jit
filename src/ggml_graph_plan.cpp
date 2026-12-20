@@ -363,7 +363,9 @@ bool match_shared_expert_branch(const ggml_tensor* node,
             if (!gate_lin) return false;
             const ggml_tensor *wg = nullptr, *bg = nullptr, *xg = nullptr;
             if (!match_linear(unwrap_single_view(gate_lin), wg, bg, xg)) return false;
-            if (bg != nullptr || wg->type != GGML_TYPE_F32 || wg->ne[1] != 1) return false;
+            if (bg || (wg->type != GGML_TYPE_F32 && wg->type != GGML_TYPE_BF16) ||
+                wg->ne[1] != 1 || wg->ne[2] != 1 || wg->ne[3] != 1 ||
+                wg->ne[0] != expected_inp->ne[0] || !ggml_is_contiguous(wg)) return false;
             if (unwrap_single_view(xg) != unwrap_single_view(expected_inp)) return false;
             if (!match_swiglu_ffn(unwrap_single_view(ffn_cand), expected_inp,
                                   out_w_up, out_w_gate, out_w_down, out_ffn_shexp)) {

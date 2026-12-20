@@ -1830,10 +1830,13 @@ uint32_t emit_moe_shared_gate_4core(MultiCoreCmdBuffer& cmd_buf, const MoeShared
             for (uint32_t k_off = 0; k_off < K; k_off += tk) {
                 const uint32_t cur_tk = std::min(tk, K - k_off);
                 st.emit_dma_tensor(
-                    make_s2l_2d(1u, cur_tk, K, DmaFormat::Fp32,
-                                cfg.tag_weight, cfg.offset_weight + static_cast<uint64_t>(k_off) * 4ULL,
-                                w0_lmem),
+                    make_s2l_2d(1u, cur_tk, K, cfg.weight_bf16 ? DmaFormat::Bf16 : DmaFormat::Fp32,
+                                cfg.tag_weight, cfg.offset_weight + uint64_t(k_off) * (cfg.weight_bf16 ? 2u : 4u),
+                                cfg.weight_bf16 ? xbf_lmem : w0_lmem),
                     PatchRole::Weight, PatchRole::None, cfg.patch_slot_id);
+                if (cfg.weight_bf16) {
+                    emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, 1u, cur_tk, w0_lmem, xbf_lmem);
+                }
                 emit_lane_bcast_f32(st, cur_tk, wbc_lmem, w0_lmem);
                 st.emit_dma_tensor(
                     make_s2l_2d(tm, cur_tk, K, DmaFormat::Bf16,
@@ -1877,11 +1880,20 @@ uint32_t emit_moe_shared_gate_4core(MultiCoreCmdBuffer& cmd_buf, const MoeShared
 
 namespace {
 
+// Load an exact scalar-gate weight tile. The FP32 input scratch
+// is free until the normalized activation is widened immediately after it.
+void load_shared_gate_weight(CoreCmdStream& st, uint32_t tk, uint32_t hidden, uint32_t k_off,
+                             uint8_t tag, uint64_t offset, bool bf16, uint32_t tmp, uint32_t dst) {
+    st.emit_dma_tensor(make_s2l_2d(1u, tk, hidden, bf16 ? DmaFormat::Bf16 : DmaFormat::Fp32,
+                                   tag, offset + uint64_t(k_off) * (bf16 ? 2u : 4u), bf16 ? tmp : dst));
+    if (bf16) emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, 1u, tk, dst, tmp);
+}
+
 // Helper: emit inline shared-expert scalar gate sigmoid(norm_x . w_gate_inp) -> dst_scalar_lmem (lane 0 F32)
 void emit_inline_shexp_gate_m1(CoreCmdStream& st,
                                uint32_t hidden_size,
                                uint8_t tag_act, uint64_t off_norm_x,
-                               uint8_t tag_w, uint64_t off_gate_inp,
+                               uint8_t tag_w, uint64_t off_gate_inp, bool bf16,
                                uint32_t sg_tk,
                                uint32_t sg_xbf, uint32_t sg_xf, uint32_t sg_wf,
                                uint32_t dst_scalar, uint32_t sg_part,
@@ -1892,10 +1904,7 @@ void emit_inline_shexp_gate_m1(CoreCmdStream& st,
             make_s2l_2d(1u, cur_tk, hidden_size, DmaFormat::Bf16,
                         tag_act, off_norm_x + static_cast<uint64_t>(k_off) * 2ULL,
                         sg_xbf));
-        st.emit_dma_tensor(
-            make_s2l_2d(1u, cur_tk, hidden_size, DmaFormat::Fp32,
-                        tag_w, off_gate_inp + static_cast<uint64_t>(k_off) * 4ULL,
-                        sg_wf));
+        load_shared_gate_weight(st, cur_tk, hidden_size, k_off, tag_w, off_gate_inp, bf16, sg_xf, sg_wf);
         emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, 1u, cur_tk, sg_xf, sg_xbf);
         emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, 1u, cur_tk, sg_xf, sg_xf, sg_wf);
         if (k_off == 0) {
@@ -2306,7 +2315,7 @@ uint32_t emit_moe_ffn_decode_zerobubble_4core(MultiCoreCmdBuffer& cmd_buf,
             }
             if (cfg.has_shared_expert && cfg.has_shared_gate) {
                 emit_inline_shexp_gate_m1(st, H, cfg.tag_act, cfg.offset_norm_x,
-                                          cfg.tag_shexp_weights, cfg.offset_shexp_gate_inp,
+                                          cfg.tag_shexp_weights, cfg.offset_shexp_gate_inp, cfg.shared_gate_bf16,
                                           sg_tk, sg_xbf, sg_xf, sg_wf,
                                           ws_eu_row + n_slots * kEuBytes,
                                           sg_part, sg_t0, sg_t1, sg_t2, sg_t3);
@@ -2888,7 +2897,7 @@ uint32_t emit_moe_ffn_decode_ep_4core(MultiCoreCmdBuffer& cmd_buf,
             if (cfg.has_shared_expert) {
                 if (cfg.has_shared_gate) {
                     emit_inline_shexp_gate_m1(st, H, cfg.tag_act, cfg.offset_norm_x,
-                                              cfg.tag_shexp_weights, cfg.offset_shexp_gate_inp,
+                                              cfg.tag_shexp_weights, cfg.offset_shexp_gate_inp, cfg.shared_gate_bf16,
                                               sg_tk, sg_xbf, sg_xf, sg_wf,
                                               sh_ws_row, sg_part, sg_t0, sg_t1, sg_t2, sg_t3);
                     emit_lane_bcast_f32(st, 1u, sh_ws_bc, sh_ws_row);
@@ -3250,11 +3259,8 @@ uint32_t emit_moe_ffn_decode_4core(MultiCoreCmdBuffer& cmd_buf, const MoeFfnDeco
                         make_s2l_2d(1u, cur_tk, cfg.hidden_size, DmaFormat::Bf16,
                                     cfg.tag_act, cfg.offset_norm_x + static_cast<uint64_t>(k_off) * 2ULL,
                                     sg_xbf));
-                    st.emit_dma_tensor(
-                        make_s2l_2d(1u, cur_tk, cfg.hidden_size, DmaFormat::Fp32,
-                                    cfg.tag_shexp_weights,
-                                    cfg.offset_shexp_gate_inp + static_cast<uint64_t>(k_off) * 4ULL,
-                                    sg_wf));
+                    load_shared_gate_weight(st, cur_tk, cfg.hidden_size, k_off, cfg.tag_shexp_weights,
+                                            cfg.offset_shexp_gate_inp, cfg.shared_gate_bf16, sg_xf, sg_wf);
                     emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, 1u, cur_tk, sg_xf, sg_xbf);
                     emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, 1u, cur_tk, sg_xf, sg_xf, sg_wf);
                     if (k_off == 0) {
@@ -3291,6 +3297,27 @@ uint32_t emit_moe_ffn_decode_4core(MultiCoreCmdBuffer& cmd_buf, const MoeFfnDeco
 //   Flattened Cross-Expert Zero-Bubble Ping-Pong using hardware DMA_gather (0x7)
 //   indexed directly by LMEM top_idx_eu[r * 32B] on Expert-Major N-Sliced DDR weights.
 // ============================================================================
+
+void emit_moe_routed_rows(MultiCoreCmdBuffer& cmd, const MoeRouterTopKConfig& router,
+                          const MoeFfnOnChipDecodeConfig& ffn, uint16_t& msg) {
+    if (ffn.hidden_size != router.hidden_size || ffn.top_k != router.top_k ||
+        ffn.tag_routing != router.tag_scratch ||
+        ffn.n_experts != router.n_experts || !router.emit_end_barrier || !ffn.emit_end_barrier) {
+        throw std::invalid_argument("incompatible routed FFN");
+    }
+    emit_moe_router_topk_4core(cmd, router, msg);
+    auto row_cfg = ffn;
+    for (uint32_t row = 0; row < router.M; ++row) {
+        const uint64_t act = uint64_t(row) * router.hidden_size * sizeof(uint16_t);
+        const uint64_t route = uint64_t(row) * router.top_k * kEuBytes;
+        row_cfg.offset_top_idx_eu = router.offset_top_idx_eu + route;
+        row_cfg.offset_top_w_eu = router.offset_top_w_eu + route;
+        row_cfg.offset_norm_x = ffn.offset_norm_x + act;
+        row_cfg.offset_hidden = ffn.offset_hidden + act;
+        if (ffn.offset_out != UINT64_MAX) row_cfg.offset_out = ffn.offset_out + act;
+        emit_moe_ffn_decode_onchip_4core(cmd, row_cfg, msg);
+    }
+}
 
 uint32_t emit_moe_ffn_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,
                                           const MoeFfnOnChipDecodeConfig& cfg,
@@ -3693,7 +3720,7 @@ uint32_t emit_moe_ffn_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,
                                            cfg.tag_routing, cfg.offset_top_w_eu, ws_eu_row));
             if (cfg.has_shared_expert && cfg.has_shared_gate) {
                 emit_inline_shexp_gate_m1(st, H, cfg.tag_act, cfg.offset_norm_x,
-                                          cfg.tag_shexp_weights, cfg.offset_shexp_gate_inp,
+                                          cfg.tag_shexp_weights, cfg.offset_shexp_gate_inp, cfg.shared_gate_bf16,
                                           sg_tk, sg_xbf, sg_xf, sg_wf,
                                           ws_eu_row + n_slots * kEuBytes,
                                           sg_part, sg_t0, sg_t1, sg_t2, sg_t3);
@@ -4148,6 +4175,7 @@ uint32_t emit_moe_shared_expert_prefill_4core(MultiCoreCmdBuffer& cmd_buf,
         sg.offset_input = cfg.offset_norm_x;
         sg.tag_weight = cfg.tag_weights;
         sg.offset_weight = cfg.offset_shexp_gate_inp;
+        sg.weight_bf16 = cfg.shared_gate_bf16;
         sg.tag_output = cfg.tag_act;
         sg.offset_output = cfg.offset_shexp_gate_f;
         sg.emit_end_barrier = false;

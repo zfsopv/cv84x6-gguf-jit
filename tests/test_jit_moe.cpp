@@ -261,12 +261,13 @@ TEST_CASE(emit_moe_router_and_shared_gate_4core) {
         }
     }
 
-    // 3. Shared Expert Scalar Gate (M=1 & M=32)
-    for (uint32_t M : {1u, 32u}) {
+    // 3. Shared gate with a scalar broadcast and a multi-tile reduction.
+    for (uint32_t M : {1u, 32u, 257u}) {
         MultiCoreCmdBuffer cmd;
         MoeSharedGateConfig cfg;
         cfg.M = M;
-        cfg.hidden_size = 2048;
+        cfg.hidden_size = M > 32 ? 5104 : 2048;
+        cfg.weight_bf16 = M != 32;
         uint32_t peak = emit_moe_shared_gate_4core(cmd, cfg);
         ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
         cmd.finalize();

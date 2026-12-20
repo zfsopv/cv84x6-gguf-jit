@@ -3,6 +3,7 @@
 #include "cv84x6/ggml_graph_plan.hpp"
 #include "cv84x6/isa.hpp"
 #include "cv84x6/jit_layer.hpp"
+#include "cv84x6/jit_moe.hpp"
 #include "cv84x6/jit_matmul.hpp"
 #include "cv84x6/jit_ops.hpp"
 #include "cv84x6/types.hpp"
@@ -179,6 +180,11 @@ struct MtpGraphConfig {
     uint64_t offset_lm_head_b = 0;
     uint8_t tag_logits = kTagLogitsOut;
     uint64_t offset_logits = 0;
+
+    // Sparse drafts share the on-device route and scratch layout with target decode.
+    bool is_moe = false;
+    MoeRouterTopKConfig router;
+    MoeFfnOnChipDecodeConfig experts;
 };
 
 // Generate finalized single-launch 1/2/4-core command buffer for graph_mtp!

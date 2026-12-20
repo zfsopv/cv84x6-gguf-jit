@@ -1732,6 +1732,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                     mc.offset_shexp_up_w   = mw.sh_up_w;   mc.offset_shexp_up_q   = mw.sh_up_q;
                     mc.offset_shexp_down_w = mw.sh_down_w; mc.offset_shexp_down_q = mw.sh_down_q;
                     mc.offset_shexp_gate_inp = mw.sh_gate_inp;
+                    mc.shared_gate_bf16 = mw.sh_gate_bf16;
                     mc.tag_act = kTagActNeuron;
                     mc.offset_norm_x = nlayout.norm;
                     mc.offset_hidden = nlayout.hidden;
@@ -2778,6 +2779,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
             pc.offset_shexp_up_w   = mw.sh_up_w;   pc.offset_shexp_up_q   = mw.sh_up_q;
             pc.offset_shexp_down_w = mw.sh_down_w; pc.offset_shexp_down_q = mw.sh_down_q;
             pc.offset_shexp_gate_inp = mw.sh_gate_inp;
+            pc.shared_gate_bf16 = mw.sh_gate_bf16;
             pc.tag_act = kTagActNeuron;
             pc.offset_norm_x = nlayout.norm;
             pc.offset_hidden = nlayout.hidden;
@@ -3483,6 +3485,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
             pc.offset_shexp_up_w   = mw.sh_up_w;   pc.offset_shexp_up_q   = mw.sh_up_q;
             pc.offset_shexp_down_w = mw.sh_down_w; pc.offset_shexp_down_q = mw.sh_down_q;
             pc.offset_shexp_gate_inp = mw.sh_gate_inp;
+            pc.shared_gate_bf16 = mw.sh_gate_bf16;
             pc.tag_act = kTagActNeuron;
             pc.offset_norm_x = nlayout.norm;
             pc.offset_hidden = nlayout.hidden;
