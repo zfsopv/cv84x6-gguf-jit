@@ -1,4 +1,5 @@
 #include "cv84x6/jit_qwen4_primitives.hpp"
+#include "qsa_pool.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -1385,33 +1386,8 @@ std::vector<QsaGroupSelection> qsa_select_top_k_groups(
                     tc.push_back(cell);
                 }
             };
-            if (top_k_pools) {
-                const float* row = scores_f32 + size_t(m) * n_pool;
-                // Order by descending score then ascending pool ID. Normalize
-                // signed zero and omit masked rows before partitioning: they
-                // always rank below every valid score. Keep all mantissa bits.
-                uint32_t valid = 0;
-                for (uint32_t j = 0; j < n_pool; ++j) {
-                    const float score = row[j];
-                    if (score < -1e6f) continue;
-                    if (!std::isfinite(score)) throw std::domain_error("invalid QSA score");
-                    uint32_t bits = 0;
-                    if (score != 0.0f) std::memcpy(&bits, row + j, sizeof(bits));
-                    const uint32_t rank = bits & 0x80000000u ? bits : ~bits ^ 0x80000000u;
-                    order[valid++] = (uint64_t(rank) << 32) | j;
-                }
-                const uint32_t count = std::min(valid, top_k_pools);
-                if (count < valid)
-                    std::nth_element(order.begin(), order.begin() + count, order.begin() + valid);
-                for (uint32_t k = 0; k < count; ++k) {
-                    const auto* cells = pool_idxs + size_t(uint32_t(order[k])) * kpool;
-                    for (uint32_t j = 0; j < kpool; ++j) include(cells[j]);
-                }
-            }
-            if (tail_idxs) {
-                const int32_t* trow = tail_idxs + size_t(m) * n_tail;
-                for (uint32_t j = 0; j < n_tail; ++j) include(trow[j]);
-            }
+            detail::select_qsa_row(scores_f32, pool_idxs, tail_idxs, m, n_pool, kpool,
+                                   top_k_pools, order, include);
             if (compact) continue;
             std::sort(tc.begin(), tc.end());
             tc.erase(std::unique(tc.begin(), tc.end()), tc.end());

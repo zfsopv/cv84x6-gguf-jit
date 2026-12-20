@@ -309,6 +309,37 @@ TEST_CASE(score_can_join_an_independent_projection_only) {
     ASSERT_TRUE(!detail::qsa_pool_settled(ids, std::vector<int64_t>(9, 0)));
 }
 
+TEST_CASE(dense_qsa_columns_match_compaction_and_clipped_runs) {
+    detail::WorkerPool workers;
+    constexpr uint32_t rows = 75, pools = 127, k = 4, cap = 405;
+    std::mt19937 gen(337);
+    std::vector<float> scores(rows * pools);
+    std::vector<int32_t> ids(pools * k), tail(rows * (k - 1));
+    for (auto& v : scores) v = gen() % 7 ? float(int(gen() % 5) - 2) : -INFINITY;
+    for (auto& v : ids) v = int(gen() % (cap + 24)) - 4;
+    for (auto& v : tail) v = int(gen() % (cap + 24)) - 4;
+    for (const uint32_t k_tokens : {0u, 69u, 512u}) {
+        const auto groups = qsa_select_top_k_groups(scores.data(), ids.data(), tail.data(),
+                                                     rows, pools, k, k_tokens, cap, 8);
+        for (const uint32_t w : {1u, 128u, cap, 512u}) {
+            std::vector<float> want(rows * w, -1e9f);
+            std::vector<float> scatter(want.size()), direct(want.size());
+            for (const auto& g : groups) {
+                detail::expand_qsa_mask(g, w, scatter.data() + g.tok_begin * w);
+                for (size_t t = 0; t < g.tok_count; ++t) {
+                    for (size_t j = 0; j < g.cells.size(); ++j)
+                        if (g.cells[j] < w)
+                            want[(g.tok_begin + t) * w + g.cells[j]] = g.local_mask[t * g.n_sel_aligned + j];
+                }
+            }
+            detail::qsa_dense_mask(workers, scores.data(), ids.data(), tail.data(),
+                                   rows, pools, k, k_tokens, cap, w, direct.data());
+            ASSERT_TRUE(scatter == want);
+            ASSERT_TRUE(direct == want);
+        }
+    }
+}
+
 TEST_CASE(qsa_compact_membership_matches_sort) {
     std::mt19937 rand(3645);
     constexpr uint32_t m = 17, pools = 39, k = 4, cap = 173;

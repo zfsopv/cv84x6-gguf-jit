@@ -1334,7 +1334,8 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
         in.push_back({ctx.qsa_mask_ion.device_addr(), make_tagged_addr(pool_mask_tag, 0), 0});
         in.push_back({ctx.qsa_scores_ion.device_addr(), make_tagged_addr(scores_tag, 0), 0});
     };
-    auto score_pool = [&](const IonBuffer& keys, bool joined = false) {
+    std::vector<float> score_copy;
+    auto score_pool = [&](const IonBuffer& keys, bool joined = false) -> const float* {
         if (!joined) {
             const Cv84x6BackendContext::ScoreKey key{
                 M, score_width, idx_n_heads, idx_head_dim, q4_base + q4.qsa_qidx};
@@ -1343,15 +1344,16 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
             bind_score(in, keys);
             run_sparse_plan(ctx.qsa_score_cmd_cache, key, in, emit_score);
         }
-        std::vector<float> scores(static_cast<size_t>(M) * n_pool);
-        const size_t bytes = scores.size() * sizeof(float);
+        // Scores are consumed before the next submission touches this buffer.
+        const size_t count = static_cast<size_t>(M) * n_pool;
+        const size_t bytes = count * sizeof(float);
         if (ctx.opt_mmap_ion && ctx.qsa_scores_ion.is_mapped()) {
             ctx.qsa_scores_ion.invalidate(0, bytes);
-            std::memcpy(scores.data(), ctx.qsa_scores_ion.map(), bytes);
-        } else {
-            ctx.qsa_scores_ion.download(scores.data(), bytes, 0);
+            return static_cast<const float*>(ctx.qsa_scores_ion.map());
         }
-        return scores;
+        score_copy.resize(count);
+        ctx.qsa_scores_ion.download(score_copy.data(), bytes, 0);
+        return score_copy.data();
     };
 
     // The command stream depends only on the shape. Refresh physical indices
@@ -2143,7 +2145,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                     if (!joined) prepare_pool(st);
                     auto scores_h = score_pool(st.kpool_packed_ion, joined);
                     auto groups = qsa_select_top_k_groups(
-                        scores_h.data(), host_pool_idxs.data(), host_tail_idxs.data(),
+                        scores_h, host_pool_idxs.data(), host_tail_idxs.data(),
                         1u, n_pool, qsa_kpool, qsa_top_k, max_seq, /*n_group=*/1u);
                     const auto& gs = groups[0];
                     const uint32_t fixed_kv_b = plan->qsa_sparse_kv_bucket;
@@ -3162,42 +3164,41 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                 }
                 auto scores_h = score_pool(ctx.qsa_kpool_ion);
                 const uint32_t n_group = (M <= 8u) ? 1u : 8u;
-                auto groups = detail::select_qsa_groups(g_thread_pool(),
-                    scores_h.data(), host_pool_idxs.data(), host_tail_idxs.data(),
-                    M, n_pool, qsa_kpool, qsa_top_k, max_seq, n_group);
-
-                // Execute FlashAttention over the exact top-K selected cells:
-                // When kv_bucket_full <= 4096 (or no group shrinks KV < 75%), fuse ALL groups into ONE
-                // single M-row FA + wo + HC + Router launch (eliminates 64x per-group launch overhead!).
-                bool any_do_gather = false;
-                if (kv_bucket_full > 4096u) {
-                    for (const auto& gs : groups) {
-                        if (gs.n_sel_aligned < (kv_bucket_full * 3u) / 4u) {
-                            any_do_gather = true;
-                            break;
-                        }
-                    }
+                // A small window always uses a single dense FA. Only build
+                // group unions if narrower physical gathers can be useful.
+                const bool dense = kv_bucket_full <= 4096u && !env_flag("CV84X6_NO_QSA_DENSE_MASK");
+                std::vector<QsaGroupSelection> groups;
+                if (!dense) {
+                    groups = detail::select_qsa_groups(g_thread_pool(),
+                        scores_h, host_pool_idxs.data(), host_tail_idxs.data(),
+                        M, n_pool, qsa_kpool, qsa_top_k, max_seq, n_group);
                 }
+                // Execute FlashAttention over the exact top-K selected cells.
+                const bool any_do_gather = kv_bucket_full > 4096u &&
+                    std::any_of(groups.begin(), groups.end(), [&](const auto& gs) {
+                        return gs.n_sel_aligned < (kv_bucket_full * 3u) / 4u;
+                    });
                 if (!any_do_gather) {
-                    const size_t full_mbytes = static_cast<size_t>(M) * kv_bucket_full * sizeof(float);
-                    ensure_ion(ctx.rope_mask_ion, static_cast<size_t>(rlayout.mask_off + full_mbytes));
-                    std::vector<float> dmask(static_cast<size_t>(M) * kv_bucket_full, -1e9f);
-                    for (const auto& gs : groups) {
-                        for (uint32_t ti = 0; ti < gs.tok_count; ++ti) {
-                            const float* lm = gs.local_mask.data() + static_cast<size_t>(ti) * gs.n_sel_aligned;
-                            float* dm = dmask.data() + static_cast<size_t>(gs.tok_begin + ti) * kv_bucket_full;
-                            for (size_t u = 0; u < gs.cells.size(); ++u) {
-                                if (lm[u] > -1e4f && gs.cells[u] < kv_bucket_full) dm[gs.cells[u]] = 0.0f;
-                            }
-                        }
-                    }
-                    if (ctx.opt_mmap_ion && ctx.rope_mask_ion.is_mapped()) {
-                        std::memcpy(static_cast<uint8_t*>(ctx.rope_mask_ion.map()) + rlayout.mask_off,
-                                    dmask.data(), full_mbytes);
-                        ctx.rope_mask_ion.flush(static_cast<size_t>(rlayout.mask_off), full_mbytes);
+                    const size_t count = static_cast<size_t>(M) * kv_bucket_full;
+                    const size_t bytes = count * sizeof(float);
+                    auto& buf = ctx.rope_mask_ion;
+                    if (rlayout.mask_off + bytes > routing_w_off) throw std::logic_error("QSA dense mask overflow");
+                    const bool mapped = ctx.opt_mmap_ion && buf.is_mapped();
+                    std::vector<float> copy(mapped ? 0u : count);
+                    auto* dst = mapped ? reinterpret_cast<float*>(
+                        static_cast<uint8_t*>(buf.map()) + rlayout.mask_off) : copy.data();
+                    if (dense) {
+                        detail::qsa_dense_mask(g_thread_pool(), scores_h, host_pool_idxs.data(),
+                            host_tail_idxs.data(), M, n_pool, qsa_kpool, qsa_top_k, max_seq, kv_bucket_full, dst);
                     } else {
-                        ctx.rope_mask_ion.upload(dmask.data(), full_mbytes, static_cast<size_t>(rlayout.mask_off));
+                        g_thread_pool().parallel_for(groups.size(), 4u, [&](size_t begin, size_t end) {
+                            for (size_t j = begin; j < end; ++j)
+                                detail::expand_qsa_mask(groups[j], kv_bucket_full,
+                                    dst + size_t(groups[j].tok_begin) * kv_bucket_full);
+                        });
                     }
+                    if (mapped) buf.flush(rlayout.mask_off, bytes);
+                    else buf.upload(dst, bytes, rlayout.mask_off);
 
                     run_sparse_plan(ctx.sparse_stage_plans, stage_key(Stage::Attention, kv_bucket_full),
                                     make_base_inputs(true, false, false, true, false), [&](MultiCoreCmdBuffer& cmd) {
@@ -3308,14 +3309,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                                                            eff_kv_b, max_seq, indices.data() + id_pos + j * eff_kv_b);
                                 }
                             } else {
-                                std::fill_n(mask, stride, -1e9f);
-                                for (uint32_t ti = 0; ti < part.tok_count; ++ti) {
-                                    const auto* lm = part.local_mask.data() + size_t(ti) * part.n_sel_aligned;
-                                    auto* dm = mask + size_t(ti) * eff_kv_b;
-                                    for (size_t u = 0; u < part.cells.size(); ++u) {
-                                        if (lm[u] > -1e4f && part.cells[u] < eff_kv_b) dm[part.cells[u]] = 0.0f;
-                                    }
-                                }
+                                detail::expand_qsa_mask(part, eff_kv_b, mask);
                             }
                         }
                         if (queue) mask_pos += stride * batch.count;

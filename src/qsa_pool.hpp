@@ -4,7 +4,10 @@
 #include "parallel.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
+#include <cstring>
+#include <stdexcept>
 #include <cstdint>
 #include <utility>
 #include <vector>
@@ -87,6 +90,76 @@ inline PoolUpdate qsa_pool_update(const std::vector<int32_t>& previous,
     }
     // Growth can expose old contents above the previous padded length.
     return {first, previous.size() == cells.size() ? last : padded_rows};
+}
+
+// Both dense and packed masks must choose exactly the same cells, including
+// the tie at the last visible pool. Each worker owns its rank scratch.
+template <class Include>
+inline void select_qsa_row(const float* scores_f32, const int32_t* pool_idxs, const int32_t* tail_idxs,
+                           size_t m, uint32_t n_pool, uint32_t kpool, uint32_t top_k_pools,
+                           std::vector<uint64_t>& order, Include include) {
+    const uint32_t n_tail = kpool - 1u;
+    if (top_k_pools) {
+        const float* row = scores_f32 + size_t(m) * n_pool;
+        // Order by descending score then ascending pool ID. Normalize
+        // signed zero and omit masked rows before partitioning: they
+        // always rank below every valid score. Keep all mantissa bits.
+        uint32_t valid = 0;
+        for (uint32_t j = 0; j < n_pool; ++j) {
+            const float score = row[j];
+            if (score < -1e6f) continue;
+            if (!std::isfinite(score)) throw std::domain_error("invalid QSA score");
+            uint32_t bits = 0;
+            if (score != 0.0f) std::memcpy(&bits, row + j, sizeof(bits));
+            const uint32_t rank = bits & 0x80000000u ? bits : ~bits ^ 0x80000000u;
+            order[valid++] = (uint64_t(rank) << 32) | j;
+        }
+        const uint32_t count = std::min(valid, top_k_pools);
+        if (count < valid)
+            std::nth_element(order.begin(), order.begin() + count, order.begin() + valid);
+        for (uint32_t k = 0; k < count; ++k) {
+            const auto* cells = pool_idxs + size_t(uint32_t(order[k])) * kpool;
+            for (uint32_t j = 0; j < kpool; ++j) include(cells[j]);
+        }
+    }
+    if (tail_idxs) {
+        const int32_t* trow = tail_idxs + size_t(m) * n_tail;
+        for (uint32_t j = 0; j < n_tail; ++j) include(trow[j]);
+    }
+}
+
+// A dense FA plan consumes physical columns. No union, run list or
+// intermediate compact mask is needed to write the selected columns.
+inline void qsa_dense_mask(WorkerPool& workers, const float* scores, const int32_t* pool,
+                           const int32_t* tail, uint32_t rows, uint32_t pools, uint32_t kpool,
+                           uint32_t top_k, uint32_t capacity, uint32_t width, float* mask) {
+    if (!mask || !width || kpool < 2u || (pools && (!scores || !pool)))
+        throw std::invalid_argument("invalid dense pool mask");
+    const uint32_t limit = std::min(capacity, width);
+    const uint32_t count = std::min(pools, top_k / kpool);
+    workers.parallel_for(rows, 8u, [&](size_t first, size_t end) {
+        std::vector<uint64_t> order(pools);
+        for (size_t m = first; m < end; ++m) {
+            float* row = mask + m * width;
+            std::fill_n(row, width, -1e9f);
+            select_qsa_row(scores, pool, tail, m, pools, kpool, count, order, [&](int32_t id) {
+                if (id >= 0 && uint32_t(id) < limit) row[id] = 0.0f;
+            });
+        }
+    });
+}
+
+inline void expand_qsa_mask(const QsaGroupSelection& group, uint32_t width, float* mask) {
+    for (uint32_t t = 0; t < group.tok_count; ++t) {
+        float* row = mask + size_t(t) * width;
+        const auto* src = group.local_mask.data() + size_t(t) * group.n_sel_aligned;
+        std::fill_n(row, width, -1e9f);
+        for (const auto& run : group.runs) {
+            if (run.cell_start >= width) break;
+            const uint32_t len = std::min(run.cell_len, width - run.cell_start);
+            std::copy_n(src + run.dst_offset, len, row + run.cell_start);
+        }
+    }
 }
 
 // Split only between groups. Keep the same top-K, ties, sorted cells and
