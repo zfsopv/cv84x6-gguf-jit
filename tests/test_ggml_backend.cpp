@@ -169,6 +169,28 @@ TEST_CASE(match_llama3_qwen25_qwen3_graphs) {
 
         ggml_tensor* out_norm = ggml_mul(ctx, ggml_rms_norm(ctx, inpL, 1e-6f),
                                          ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hidden));
+        ggml_build_forward_expand(gf, out_norm);
+        {
+            MatchedLlmGraph emb;
+            ASSERT_TRUE(match_transformer_llm_graph(gf, emb));
+            ASSERT_EQ(emb.layers.size(), static_cast<size_t>(n_layers));
+            ASSERT_EQ(emb.h_nextn_tensor, out_norm);
+            ASSERT_TRUE(emb.has_output_norm && !emb.has_lm_head);
+            const int end = ggml_graph_n_nodes(gf) - 1;
+            auto* pool = ggml_graph_dup(ctx, gf, false);
+            auto* rows = ggml_get_rows(ctx, out_norm, ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1));
+            ggml_build_forward_expand(pool, rows);
+            MatchedLlmGraph pooled;
+            ASSERT_TRUE(match_transformer_llm_graph(pool, pooled));
+            ASSERT_EQ(pooled.last_node_idx, end);
+            ASSERT_EQ(pooled.h_nextn_tensor, out_norm);
+            auto* cls = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, hidden, 2);
+            ggml_build_forward_expand(pool, ggml_soft_max(ctx, ggml_mul_mat(ctx, cls, rows)));
+            MatchedLlmGraph rank;
+            ASSERT_TRUE(match_transformer_llm_graph(pool, rank));
+            ASSERT_EQ(rank.last_node_idx, end);
+            ASSERT_TRUE(rank.has_output_norm && !rank.has_lm_head);
+        }
         ggml_tensor* logits = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, hidden, vocab), out_norm);
         ggml_build_forward_expand(gf, logits);
 

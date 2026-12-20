@@ -9264,6 +9264,9 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
                 ctx.pending_hidden_bf16 = std::move(gathered);
             }
         }
+        if (g.has_output_norm && !g.has_lm_head && !need_h_nextn_all) {
+            materialize_h_nextn_from_hidden_bf16(ctx.pending_hidden_bf16.data(), g.n_outputs);
+        }
         if (!(g.has_output_norm && g.has_lm_head)) return GGML_STATUS_SUCCESS;
         Cv84x6BufferContext* hb = nullptr;
         RepackedTensorInfo hmeta;

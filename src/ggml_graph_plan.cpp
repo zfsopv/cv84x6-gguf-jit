@@ -1900,6 +1900,35 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
         }
     }
 
+    // Embedding graphs end at the normalized hidden state or pool its rows.
+    // Match this before scanning for a projection: an inner FFN projection
+    // also consumes a normalized tensor, but is not the output head.
+    bool embedding = false;
+    if (!cur && n_nodes > 0) {
+        const auto* last = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), n_nodes - 1);
+        const ggml_tensor* final = last;
+        // A ranker may apply a small classification head and softmax *after*
+        // pooling. Leave those operations to the normal graph tail. The
+        // classifier need not have the alignment of an NPU vocabulary head.
+        if (final->op == GGML_OP_SOFT_MAX && final->src[0] && final->src[0]->op == GGML_OP_MUL_MAT &&
+            final->src[0]->src[1] && final->src[0]->src[1]->op == GGML_OP_GET_ROWS) {
+            final = final->src[0]->src[1];
+        }
+        if (final->op == GGML_OP_GET_ROWS && final->src[1] && final->src[1]->type == GGML_TYPE_I32)
+            final = final->src[0];
+        const ggml_tensor *x = nullptr, *w = nullptr;
+        float eps = 0.0f;
+        if (final && match_rmsnorm_mul(final, x, w, eps) && x && x->op == GGML_OP_ADD &&
+            final->type == GGML_TYPE_F32 && ggml_is_matrix(final) && ggml_is_contiguous(final)) {
+            auto it = node_idx.find(final);
+            if (it != node_idx.end()) {
+                cur = final;
+                out.last_node_idx = it->second;
+                embedding = true;
+            }
+        }
+    }
+
     // Attempt 2: no matched sampling tail — find the last lm_head / output_norm / layer node!
     if (!cur) {
         // First look backwards for a quantized lm_head linear (handles unrecognized sampler tails cleanly!)
@@ -2457,6 +2486,9 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
             if (l.moe.has_shared_expert && (l.moe.ffn_shexp_size % 64u) != 0) return false;
         }
     }
+
+    if (embedding && (out.has_moe || out.has_hc || !out.has_output_norm ||
+                      out.has_lm_head || out.h_nextn_dev)) return false;
 
     // Compute structural hash (topology + weight pointers + dimensions) for O(1) Plan Cache lookup.
     // Deliberately exclude M / n_outputs / crop_before_last_ffn so prefill plans (which key on
