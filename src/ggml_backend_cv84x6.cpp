@@ -3939,14 +3939,10 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
     }
 
     CachedLlmPlan plan;
-    plan.cmd = detail::StaticProgram::upload_to(
-        rt, detail::StaticProgramLayout(cmd_ptrs), ctx.opt_mmap_ion,
-        [&](const detail::StaticProgramLayout& layout, uint8_t* dst) {
-            g_thread_pool().run_ncore(rt.num_cores(), [&](uint32_t c) {
-                layout.copy_core_to(cmd_ptrs, dst, c, [&](size_t i, const CoreCmdStream& core, uint8_t* gdma) {
-                    if (i < bindings.size()) bindings[i].apply(core, gdma);
-                });
-            });
+    plan.cmd = detail::StaticProgram::upload_groups(
+        rt, cmd_ptrs, ctx.opt_mmap_ion, g_thread_pool(),
+        [&](size_t i, const CoreCmdStream& core, uint8_t* gdma) {
+            if (i < bindings.size()) bindings[i].apply(core, gdma);
         });
     plan.neuron_layout = nlayout;
     plan.rope_layout = rlayout;
@@ -5692,13 +5688,9 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             built.rope_layout = rlayout;
             built.kv_bucket = kv_bucket;
             built.max_experts = max_experts;
-            built.cmd = detail::StaticProgram::upload_to(
-                *rt, detail::StaticProgramLayout(groups), ctx.opt_mmap_ion,
-                [&](const detail::StaticProgramLayout& layout, uint8_t* dst) {
-                    g_thread_pool().run_ncore(rt->num_cores(), [&](uint32_t core) {
-                        layout.copy_core_to(groups, dst, core, [](size_t, const CoreCmdStream&, uint8_t*) {});
-                    });
-                });
+            built.cmd = detail::StaticProgram::upload_groups(
+                *rt, groups, ctx.opt_mmap_ion, g_thread_pool(),
+                [](size_t, const CoreCmdStream&, uint8_t*) {});
 
             auto ins = ctx.moe_onchip_plans.emplace(plan_key, std::move(built));
             ctx.moe_onchip_lru.push_back(plan_key);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cv84x6/runtime.hpp"
+#include "parallel.hpp"
 
 #include <array>
 #include <cstring>
@@ -112,9 +113,32 @@ struct StaticProgram {
     template<class Commands>
     static StaticProgram upload(BareRuntime& rt, const Commands& cmd, bool allow_map) {
         return upload_to(rt, StaticProgramLayout(cmd), allow_map,
-                         [&](const StaticProgramLayout& layout, uint8_t* dst) { layout.copy_to(cmd, dst); });
+                         [&](const StaticProgramLayout& layout, uint8_t* dst, IonBuffer* ion) {
+            layout.copy_to(cmd, dst);
+            if (ion) ion->flush(0, layout.bytes);
+        });
     }
 
+    // BDC and GDMA for a core occupy consecutive whole pages. The worker
+    // that filled those pages can flush them while peers finish relocation.
+    template<class Groups, class Relocate>
+    static StaticProgram upload_groups(BareRuntime& rt, const Groups& groups, bool allow_map,
+                                       WorkerPool& pool, Relocate relocate) {
+        return upload_to(rt, StaticProgramLayout(groups), allow_map,
+                         [&](const StaticProgramLayout& layout, uint8_t* dst, IonBuffer* ion) {
+            pool.run_ncore(rt.num_cores(), [&](uint32_t c) {
+                layout.copy_core_to(groups, dst, c, relocate);
+                if (ion) {
+                    const auto first = layout.request.bdc_cmd_addrs[c];
+                    const auto last = c + 1 == rt.num_cores()
+                        ? layout.bytes : layout.request.bdc_cmd_addrs[c + 1u];
+                    ion->flush(first, last - first);
+                }
+            });
+        });
+    }
+
+private:
     template<class Write>
     static StaticProgram upload_to(BareRuntime& rt, StaticProgramLayout layout, bool allow_map, Write write) {
         if (rt.num_cores() != layout.request.num_cores)
@@ -123,12 +147,11 @@ struct StaticProgram {
         prog.storage = rt.alloc_ion(layout.bytes);
         auto* dst = allow_map ? static_cast<uint8_t*>(prog.storage.map()) : nullptr;
         if (dst) {
-            write(layout, dst);
-            prog.storage.flush(0, layout.bytes);
+            write(layout, dst, &prog.storage);
             prog.storage.unmap();
         } else {
             std::vector<uint8_t> tmp(layout.bytes);
-            write(layout, tmp.data());
+            write(layout, tmp.data(), nullptr);
             prog.storage.upload(tmp.data(), tmp.size());
         }
         prog.request = std::move(layout.request);

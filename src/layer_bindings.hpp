@@ -3,6 +3,7 @@
 #include "cv84x6/jit_layer.hpp"
 
 #include <array>
+#include <cstring>
 #include <stdexcept>
 
 namespace cv84x6::detail {
@@ -29,8 +30,14 @@ struct LayerBindings {
                 throw std::out_of_range("invalid layer patch offset");
             const uint8_t tag = e.tag == kKeepExistingTag ? extract_tag(s.base_addr45) : e.tag;
             const uint64_t addr = make_tagged_addr(tag, extract_offset(s.base_addr45) + e.offset);
-            auto bit = s.is_dst ? DmaTensorDesc::kDstAddrBitOffset : DmaTensorDesc::kSrcAddrBitOffset;
-            write_bits(dst + s.gdma_byte_offset, DmaTensorDesc::kSize, bit, 45, addr);
+            // The two tagged address fields occupy the low 45 bits of
+            // separate words. Keep the upper bits and avoid a byte loop.
+            const size_t bit = s.is_dst ? DmaTensorDesc::kDstAddrBitOffset : DmaTensorDesc::kSrcAddrBitOffset;
+            auto* field = dst + s.gdma_byte_offset + bit / 8u;
+            uint64_t word;
+            std::memcpy(&word, field, sizeof(word));
+            word = (word & ~kAddrMask45) | addr;
+            std::memcpy(field, &word, sizeof(word));
             ++count;
         }
         return count;
