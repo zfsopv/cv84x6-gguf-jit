@@ -8,6 +8,22 @@
 
 namespace cv84x6::detail {
 
+// Include the slot number in the sequence of inputs. Folding slots modulo
+// four would alias a rollback in slot i with a rollback in slot i+4.
+inline uint64_t recurrent_plan_key(uint32_t streams, uint32_t indexed, uint32_t pending,
+                                   bool keep, const uint32_t* replay) {
+    uint64_t h = 0x5245504cULL;
+    auto add = [&](uint32_t word) { h = (h ^ word) * 0x9e3779b97f4a7c15ULL; };
+    add(streams);
+    add(indexed);
+    add(pending);
+    add(keep);
+    if (pending) {
+        for (uint32_t i = 0; i < streams; ++i) add(replay ? replay[i] : 0);
+    }
+    return h;
+}
+
 // Upstream clears one state, gathers s_copy (including the inactive tail),
 // then writes the gathered rows back at head. References can be repeated
 // or cyclic. A core owns a stripe of every row and snapshots all sources

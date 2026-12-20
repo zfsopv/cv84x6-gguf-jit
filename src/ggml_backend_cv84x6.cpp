@@ -3783,7 +3783,19 @@ struct LlmPlanExecConfig {
     uint64_t gdn_spgb_slot_stride = 0;
 };
 
-// Compile and upload an N-layer (+ optional batched output head) MULTI_FULLNET plan!
+// With several live slots the scheduler may split a short prompt around
+// someone else's decode. Select by capacity, not by the number of active
+// slots in this particular graph. A late arrival can have a graph of its own.
+static bool consistent_short_gdn(const MatchedLlmGraph& g) {
+    if (std::getenv("CV84X6_GDN_SERIAL_SHORT")) return env_flag("CV84X6_GDN_SERIAL_SHORT");
+    for (const auto& l : g.layers) {
+        if (l.is_gdn)
+            return !l.gdn_is_replay && l.gdn_ssm_states_all && l.gdn_ssm_states_all->ne[1] > 1;
+    }
+    return false;
+}
+
+// Compile and upload an N-layer plan, including the optional output head.
 CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
                              BareRuntime& rt,
                              const MatchedLlmGraph& g,
@@ -3940,7 +3952,7 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
         tcfg.rms_eps = l.attn_norm_eps;
         tcfg.is_gdn = l.is_gdn;
         tcfg.gdn_chunkwise_wy = true;
-        tcfg.gdn_serial_short = env_flag("CV84X6_GDN_SERIAL_SHORT");
+        tcfg.gdn_serial_short = l.is_gdn && consistent_short_gdn(g);
         tcfg.gdn_num_k_heads = l.gdn_num_k_heads;
         tcfg.gdn_num_v_heads = l.gdn_num_v_heads;
         tcfg.gdn_head_dim = l.gdn_head_dim;
@@ -4898,7 +4910,7 @@ void fill_moe_attn_layer_cfg(const Cv84x6BackendContext& ctx,
     tcfg.rms_eps = l.attn_norm_eps;
     tcfg.is_gdn = l.is_gdn;
     tcfg.gdn_chunkwise_wy = true;
-    tcfg.gdn_serial_short = env_flag("CV84X6_GDN_SERIAL_SHORT");
+    tcfg.gdn_serial_short = l.is_gdn && consistent_short_gdn(g);
     tcfg.gdn_num_k_heads = l.gdn_num_k_heads;
     tcfg.gdn_num_v_heads = l.gdn_num_v_heads;
     tcfg.gdn_head_dim = l.gdn_head_dim;
@@ -5028,7 +5040,7 @@ MoeRouterTopKConfig make_router_topk(const MatchedLlmGraph& g, const MoeAuxPack&
     r.has_exp_probs_bias = aux.layers[i].has_exp_probs_b;
     r.compensated_norm = r.normalize_weights && !r.has_exp_probs_bias &&
         r.gating_func == MoeGatingFunc::Softmax && r.norm_eps == 0.0f &&
-        r.clamp_min * r.n_experts <= 0.5f && env_flag("CV84X6_GDN_SERIAL_SHORT");
+        r.clamp_min * r.n_experts <= 0.5f && consistent_short_gdn(g);
     r.tag_input = src.tag_input;
     r.offset_input = src.offset_input;
     r.weight_is_quantized = src.weight_is_quantized;
@@ -8644,7 +8656,6 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
     uint64_t gdn_spk_slot_bytes = 0;
     uint64_t gdn_spv_slot_bytes = 0;
     uint64_t gdn_spgb_slot_bytes = 0;
-    uint64_t gdn_replay_key_base = 0;
     if (n_gdn_layers > 0) {
         gdn_n_seqs = first_gdn->gdn_n_seqs;
         gdn_rs_head = first_gdn->gdn_rs_head;
@@ -8674,12 +8685,6 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
             gdn_spv_slot_bytes = static_cast<uint64_t>(first_gdn->gdn_spv->nb[1]);
             gdn_spgb_slot_bytes = static_cast<uint64_t>(first_gdn->gdn_spgb->nb[1]);
             gdn_conv4_base = rec_buf->base_addr;
-            gdn_replay_key_base = 0x5245504CULL ^
-                                  (static_cast<uint64_t>(gdn_replay_keep ? 1u : 0u) << 33) ^
-                                  (static_cast<uint64_t>(gdn_replay_n_pend) << 36);
-            for (uint32_t s = 0; s < gdn_n_seqs; ++s) {
-                gdn_replay_key_base ^= static_cast<uint64_t>(gdn_replay_n_rep[s]) << (40u + (s & 3u) * 5u);
-            }
             {
                 std::lock_guard<std::mutex> lk(rec_buf->mu);
                 if (ctx.opt_mmap_ion && !rec_buf->ion.is_mapped()) {
@@ -9111,13 +9116,12 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
         const bool per_token_write = use_multi_tags;
 
         uint64_t plan_key = g.structural_hash;
-        plan_key ^= (static_cast<uint64_t>(compact.rows != 0) << 60);
         plan_key ^= static_cast<uint64_t>(kv_bucket) * 0x9e3779b97f4a7c15ULL;
         plan_key ^= (static_cast<uint64_t>(g.M) << 32);
-        plan_key ^= (static_cast<uint64_t>(gdn_n_seqs) << 40);
         plan_key ^= (static_cast<uint64_t>(per_stream_read ? 1u : 0u) << 48);
         plan_key ^= (static_cast<uint64_t>(per_token_write ? 1u : 0u) << 49);
-        plan_key ^= gdn_replay_key_base;
+        plan_key ^= detail::recurrent_plan_key(gdn_n_seqs, compact.rows, gdn_replay_n_pend,
+                                              gdn_replay_keep, gdn_replay_n_rep);
 
         CachedLlmPlan* plan = nullptr;
         auto it = ctx.decode_plans.find(plan_key);
@@ -9519,7 +9523,8 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
                                          const int32_t* chunk_pos_ptr,
                                          const std::vector<uint32_t>& tok_list,
                                          uint32_t cur_M,
-                                         uint32_t kv_bucket) {
+                                         uint32_t kv_bucket,
+                                         const detail::PrefillRows* packed = nullptr) {
         auto fill_into = [&](uint8_t* base_buf) {
             auto* cos_p = reinterpret_cast<float*>(base_buf + plan->rope_layout.cos_off);
             auto* sin_p = reinterpret_cast<float*>(base_buf + plan->rope_layout.sin_off);
@@ -9552,7 +9557,10 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
                 compute_ggml_rope_cos_sin(first_fa->rope, chunk_pos_ptr, freq_factors_ptr,
                                           cur_M, first_fa->head_dim, cos_p, sin_p);
             }
-            if (plan->rope_layout.diagonal_mask) {
+            if (packed && packed->view.rows) {
+                packed->fill(tok_list, ctx.host_mask_f16.data(), mask_p, kv_bucket,
+                             reinterpret_cast<uint32_t*>(base_buf + plan->rope_layout.kv_rows_off));
+            } else if (plan->rope_layout.diagonal_mask) {
                 detail::fill_diagonal_mask(mask_p);
             } else if (cur_M >= 64u && kv_bucket >= 256u) {
                 g_thread_pool().parallel_for(cur_M, 32u, [&](size_t mb, size_t me) {
@@ -9790,17 +9798,9 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
 
             const bool chunk_rep_first = (t0 == 0u);
             const bool chunk_rep_last = (t0 + cur_tps >= graph_fa_tps);
-            uint64_t chunk_rep_key = 0;
-            if (gdn_is_replay) {
-                chunk_rep_key = 0x5245504CULL ^
-                                (static_cast<uint64_t>((gdn_replay_keep && chunk_rep_last) ? 1u : 0u) << 33) ^
-                                (static_cast<uint64_t>(gdn_replay_n_pend) << 36);
-                if (chunk_rep_first) {
-                    for (uint32_t s = 0; s < gdn_n_seqs; ++s) {
-                        chunk_rep_key ^= static_cast<uint64_t>(gdn_replay_n_rep[s]) << (40u + (s & 3u) * 5u);
-                    }
-                }
-            }
+            const uint64_t chunk_rep_key = detail::recurrent_plan_key(
+                gdn_n_seqs, 0, gdn_replay_n_pend, gdn_replay_keep && chunk_rep_last,
+                chunk_rep_first ? gdn_replay_n_rep : nullptr);
             uint64_t plan_key = g.structural_hash ^
                                 (static_cast<uint64_t>(cur_M) << 32) ^
                                 (static_cast<uint64_t>(graph_fa_streams) << 44) ^
@@ -9936,6 +9936,16 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
         return GGML_STATUS_FAILED; // Fallback only if > 8 streams with non-contiguous multi-stream KV
     }
 
+    // The physical write runs are independent of the columns read by
+    // each logical stream. Keep their source order and omit only columns
+    // that the entire stream masks out, as in the MoE prefill path.
+    auto packed_prefill = [&](const std::vector<uint32_t>& tokens) {
+        if (!has_kv_rows || (n_gdn_layers && kv_rows_slices != gdn_n_seqs) ||
+            (kv_rows_slices == 1 && !detail::displaced_slice(ctx.host_kv_rows_buf.data(), mask_cols)) ||
+            env_flag("CV84X6_NO_COMPACT_KV")) return detail::PrefillRows{};
+        return detail::PrefillRows::make(kv_rows_slices, g.M, max_seq, tokens,
+                                        ctx.host_kv_rows_buf.data(), ctx.host_mask_f16.data(), mask_cols);
+    };
     // Unified-KV + Multi-Seq GDN prefill when M > 512: chunk along per-sequence time axis
     // so every chunk keeps all gdn_n_seqs sequences aligned with their exact GDN state slots!
     if (n_gdn_layers > 0 && gdn_n_seqs > 1u && g.M > 512u) {
@@ -9957,8 +9967,9 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
             const auto runs = detail::kv_write_runs(cur_M, [&](uint32_t i) {
                 return ctx.host_kidxs_buf[tok_list[i]];
             });
-            const uint32_t max_active_col = compute_max_active_kv_for_tokens(tok_list);
-            const uint32_t kv_bucket = choose_kv_bucket(max_active_col + 1u, max_seq);
+            const auto packed = packed_prefill(tok_list);
+            const uint32_t need = packed.view.rows ? packed.view.longest : compute_max_active_kv_for_tokens(tok_list) + 1u;
+            const uint32_t kv_bucket = choose_kv_bucket(need, max_seq);
 
             LlmPlanExecConfig pcfg;
             pcfg.M = cur_M;
@@ -9966,6 +9977,8 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
             pcfg.max_seq = max_seq;
             pcfg.fuse_head = false;
             pcfg.fa_kv_write_runs = runs;
+            pcfg.index_streams = packed.view.rows;
+            pcfg.fa_n_streams = std::max(1u, pcfg.index_streams);
             pcfg.gdn_n_seqs = gdn_n_seqs;
             pcfg.gdn_conv_slot_stride = gdn_conv4_slot_bytes;
             pcfg.gdn_rec_slot_stride = gdn_rec_slot_bytes;
@@ -10004,7 +10017,7 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
                     }
                 }
             }
-            write_chunk_rope_and_mask(plan, chunk_pos.data(), tok_list, cur_M, kv_bucket);
+            write_chunk_rope_and_mask(plan, chunk_pos.data(), tok_list, cur_M, kv_bucket, &packed);
             if (prof) ctx.prof.pp_rope_us += us_since(tp_prope);
 
             MultiFullnetRequest req;
@@ -10053,9 +10066,10 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
         });
 
         const bool single_contiguous = (runs.size() == 1u);
-        const uint32_t max_active_col = compute_max_active_kv_for_tokens(tok_list);
+        const auto packed = packed_prefill(tok_list);
+        const uint32_t need = packed.view.rows ? packed.view.longest : compute_max_active_kv_for_tokens(tok_list) + 1u;
         const bool use_256_prefill_bucket = single_contiguous && !has_kv_rows && gdn_n_seqs == 1u;
-        const uint32_t kv_bucket = choose_kv_bucket(max_active_col + 1u, max_seq, use_256_prefill_bucket);
+        const uint32_t kv_bucket = choose_kv_bucket(need, max_seq, use_256_prefill_bucket);
 
         const bool causal = use_256_prefill_bucket &&
                             (!gdn_is_replay || (has_kq_mask && cur_M >= 256 && !env_flag("CV84X6_NO_REPLAY_CACHE"))) &&
@@ -10064,27 +10078,36 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
                                 mask_cols);
         const bool chunk_rep_first = (c0 == 0u);
         const bool chunk_rep_last = (c0 + cur_M >= g.M);
-        uint64_t chunk_rep_key = 0;
-        if (gdn_is_replay) {
-            chunk_rep_key = 0x5245504CULL ^
-                            (static_cast<uint64_t>((gdn_replay_keep && chunk_rep_last) ? 1u : 0u) << 33) ^
-                            (static_cast<uint64_t>(gdn_replay_n_pend) << 36);
-            if (chunk_rep_first) {
-                for (uint32_t s = 0; s < gdn_n_seqs; ++s) {
-                    chunk_rep_key ^= static_cast<uint64_t>(gdn_replay_n_rep[s]) << (40u + (s & 3u) * 5u);
-                }
+        // Eight single-token streams and a single eight-token stream can
+        // have the same M, KV span and physical write run. Their recurrent
+        // state programs have different slot counts.
+        const uint32_t chunk_seqs = n_gdn_layers && cur_M == g.M ? gdn_n_seqs : 1u;
+        auto bind_streams = [&](LlmPlanExecConfig& pcfg) {
+            pcfg.gdn_n_seqs = chunk_seqs;
+            pcfg.index_streams = packed.view.rows;
+            pcfg.fa_n_streams = std::max(1u, pcfg.index_streams);
+            if (!single_contiguous) {
+                pcfg.fa_kv_write_runs = runs;
+            } else if (pcfg.fa_n_streams > 1) {
+                // The contiguous base has already been shifted to the
+                // first cell. One run spans all the query streams.
+                pcfg.fa_kv_write_runs = {{0, cur_M, 0}};
             }
-        }
+        };
         uint64_t plan_key = g.structural_hash ^
                             (static_cast<uint64_t>(cur_M) << 32) ^
                             (static_cast<uint64_t>(kv_bucket) * 0x9e3779b97f4a7c15ULL) ^
-                            (static_cast<uint64_t>(causal) << 58) ^ chunk_rep_key;
+                            (static_cast<uint64_t>(causal) << 58) ^
+                            detail::recurrent_plan_key(chunk_seqs, packed.view.rows, gdn_replay_n_pend,
+                                                       gdn_replay_keep && chunk_rep_last,
+                                                       chunk_rep_first ? gdn_replay_n_rep : nullptr);
         if (!single_contiguous) {
             plan_key ^= 0x52554E53ULL;
             for (const auto& r : runs) {
-                plan_key ^= (static_cast<uint64_t>(r.tok_start) << 1) ^
-                            (static_cast<uint64_t>(r.tok_len) << 17) ^
-                            (r.cell_offset * 0xbf58476d1ce4e5b9ULL);
+                // Run order matters when a slot is reclaimed or the
+                // circular cache wraps during a mixed chunk.
+                plan_key = (plan_key ^ (uint64_t(r.tok_start) << 32) ^ r.tok_len) * 0x94d049bb133111ebULL;
+                plan_key = (plan_key ^ r.cell_offset) * 0xbf58476d1ce4e5b9ULL;
             }
         }
 
@@ -10108,7 +10131,7 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
                 pcfg.max_seq = max_seq;
                 pcfg.fuse_head = false;
                 pcfg.fa_causal_suffix = causal;
-                pcfg.gdn_n_seqs = (n_gdn_layers > 0 && cur_M == g.M) ? gdn_n_seqs : 1u;
+                bind_streams(pcfg);
                 pcfg.gdn_conv_slot_stride = gdn_conv4_slot_bytes;
                 pcfg.gdn_rec_slot_stride = gdn_rec_slot_bytes;
                 pcfg.gdn_is_replay = gdn_is_replay;
@@ -10141,10 +10164,7 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
                 pcfg.max_seq = max_seq;
                 pcfg.fuse_head = false;
                 pcfg.fa_causal_suffix = causal;
-                if (!single_contiguous) {
-                    pcfg.fa_kv_write_runs = runs;
-                }
-                pcfg.gdn_n_seqs = (n_gdn_layers > 0 && cur_M == g.M) ? gdn_n_seqs : 1u;
+                bind_streams(pcfg);
                 pcfg.gdn_conv_slot_stride = gdn_conv4_slot_bytes;
                 pcfg.gdn_rec_slot_stride = gdn_rec_slot_bytes;
                 pcfg.gdn_is_replay = gdn_is_replay;
@@ -10186,7 +10206,7 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
             }
             chunk_pos_ptr = chunk_pos.data();
         }
-        write_chunk_rope_and_mask(plan, chunk_pos_ptr, tok_list, cur_M, kv_bucket);
+        write_chunk_rope_and_mask(plan, chunk_pos_ptr, tok_list, cur_M, kv_bucket, &packed);
         if (prof) ctx.prof.pp_rope_us += us_since(tp_prope);
 
         const uint64_t kv_write_shift =
@@ -11559,9 +11579,10 @@ enum ggml_status execute_matched_mtp_graph(Cv84x6BackendContext& ctx,
         if (!single_contiguous) {
             plan_key ^= 0x52554E53ULL;
             for (const auto& r : runs) {
-                plan_key ^= (static_cast<uint64_t>(r.tok_start) << 1) ^
-                            (static_cast<uint64_t>(r.tok_len) << 17) ^
-                            (r.cell_offset * 0xbf58476d1ce4e5b9ULL);
+                // Run order matters when a slot is reclaimed or the
+                // circular cache wraps during a mixed chunk.
+                plan_key = (plan_key ^ (uint64_t(r.tok_start) << 32) ^ r.tok_len) * 0x94d049bb133111ebULL;
+                plan_key = (plan_key ^ r.cell_offset) * 0xbf58476d1ce4e5b9ULL;
             }
         }
 

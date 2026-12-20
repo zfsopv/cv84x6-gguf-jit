@@ -15,6 +15,24 @@
 
 using namespace cv84x6;
 
+TEST_CASE(recurrent_plans_distinguish_stream_counts_and_eight_replay_slots) {
+    using detail::recurrent_plan_key;
+    const auto single = recurrent_plan_key(1, 0, 0, false, nullptr);
+    const auto batch = recurrent_plan_key(8, 0, 0, false, nullptr);
+    ASSERT_TRUE(single != batch);
+    ASSERT_TRUE(batch != recurrent_plan_key(8, 8, 0, false, nullptr));
+    uint32_t counts[8]{};
+    for (uint32_t i = 0; i < 4; ++i) {
+        counts[i] = 3;
+        auto first = recurrent_plan_key(8, 8, 4, true, counts);
+        counts[i] = 0;
+        counts[i + 4] = 3;
+        ASSERT_TRUE(first != recurrent_plan_key(8, 8, 4, true, counts));
+        counts[i + 4] = 0;
+    }
+    ASSERT_EQ(recurrent_plan_key(8, 0, 3, true, counts), recurrent_plan_key(8, 0, 3, true, nullptr));
+}
+
 TEST_CASE(layer_bindings_match_independent_descriptor_rewrites) {
     for (uint32_t width : {1u, 2u, 4u}) {
         MultiCoreCmdBuffer original(width, 4 - width);
