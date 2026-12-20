@@ -183,6 +183,55 @@ inline uint32_t prefill_time_cap(uint32_t streams, bool recurrent, uint32_t colu
     return std::max(1u, 512u / std::max(streams, 1u));
 }
 
+struct PrefillGroup {
+    uint32_t rows, streams;
+};
+
+// The scheduler can send several decoding rows and fresh prompts in a
+// single KV slice. Split only after proving all writes are independent
+// across sequences. Historical prefixes, including shared ones, are
+// read through the original row mask. Never infer membership from RoPE.
+inline std::vector<PrefillGroup> independent_prefill(
+        uint32_t rows, uint32_t outputs, const int64_t* writes, const int32_t* map,
+        const uint16_t* mask, uint32_t stride, uint32_t max_seq) {
+    if (!writes || !mask || !map || !stride || stride > max_seq ||
+        rows <= outputs || rows > 256 || outputs < 2 ||
+        outputs > GqaAttentionConfig::kMaxTagStreams) return {};
+    uint32_t cols[256];
+    uint32_t valid = 0;
+    while (valid < stride && map[valid] != -1) {
+        if (uint32_t(map[valid]) >= max_seq || (valid && map[valid] <= map[valid - 1])) return {};
+        ++valid;
+    }
+    for (uint32_t j = valid; j < stride; ++j)
+        if (map[j] != -1) return {};
+    for (uint32_t i = 0; i < rows; ++i) {
+        const auto* p = std::lower_bound(map, map + valid, writes[i]);
+        if (p == map + valid || *p != writes[i]) return {};
+        cols[i] = uint32_t(p - map);
+    }
+    std::vector<PrefillGroup> groups;
+    uint32_t start = 0, count = 0;
+    for (uint32_t i = 0; i < rows; ++i) {
+        const auto* row = mask + size_t(i) * stride;
+        if (i && row[cols[i - 1]] == 0xfc00u) start = i;
+        for (uint32_t j = 0; j < rows; ++j) {
+            if (row[cols[j]] != (j >= start && j <= i ? 0u : 0xfc00u)) return {};
+        }
+        if (i + 1 < rows && !row[stride + cols[i]]) continue;
+        if (++count > outputs) return {};
+        const uint32_t length = i + 1 - start;
+        if (groups.empty() || groups.back().rows / groups.back().streams != length)
+            groups.push_back({length, 1});
+        else {
+            groups.back().rows += length;
+            ++groups.back().streams;
+        }
+    }
+    if (count != outputs) return {};
+    return groups;
+}
+
 // Preserve each logical slice's column order. Ignore only padding or
 // columns invisible to every query of the current chunk.
 struct PrefillRows {
@@ -192,18 +241,18 @@ struct PrefillRows {
 
     static PrefillRows make(uint32_t streams, uint32_t full_rows, uint32_t max_seq,
                             const std::vector<uint32_t>& tokens, const int32_t* map,
-                            const uint16_t* mask, uint32_t stride) {
+                            const uint16_t* mask, uint32_t stride, bool shared_map = false) {
         if (!streams || streams > GqaAttentionConfig::kMaxTagStreams ||
             !stride || stride > max_seq || stride > UINT32_MAX / streams ||
-            !map || !mask || !full_rows || full_rows % streams ||
+            !map || !mask || !full_rows || (!shared_map && full_rows % streams) ||
             tokens.empty() || tokens.size() % streams) return {};
         PrefillRows p;
         const size_t n = tokens.size() / streams;
         const uint32_t tps = full_rows / streams;
         std::vector<uint16_t> flags;
-        for (uint32_t s = 0; s < streams; ++s, map += stride) {
+        for (uint32_t s = 0; s < streams; ++s, map += shared_map ? 0 : stride) {
             for (size_t i = s * n; i < (s + 1) * n; ++i)
-                if (tokens[i] / tps != s) return {};
+                if (tokens[i] >= full_rows || (!shared_map && tokens[i] / tps != s)) return {};
             // Reduce a long mask in row order. Column-wise scans touch one
             // half per cache line and thrash the TLB at large KV strides.
             // Bit 0 is the union of visible columns. Bit 1 rejects additive

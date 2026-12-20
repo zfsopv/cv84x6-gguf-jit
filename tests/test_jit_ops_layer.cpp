@@ -365,6 +365,36 @@ TEST_CASE(test_unified_kv_chunk_keeps_stream_columns_and_masks) {
     ASSERT_EQ(make().view.rows, 0u);
 }
 
+TEST_CASE(test_mixed_prefill_shared_slice_requires_isolated_writes) {
+    // Two old slots resume as two fresh two-token prompts enter.
+    const int64_t writes[] = {4, 5, 6, 7, 8, 9};
+    int32_t map[] = {0, 1, 4, 5, 6, 7, 8, 9, -1};
+    std::vector<uint16_t> mask(6 * 9, 0xfc00u);
+    for (uint32_t i = 0; i < 6; ++i) mask[i * 9 + i + 2] = 0;
+    mask[0] = mask[10] = mask[3 * 9 + 4] = mask[5 * 9 + 6] = 0;
+    const auto group = [&] {
+        return detail::independent_prefill(6, 4, writes, map, mask.data(), 9, 64);
+    };
+    const auto parts = group();
+    ASSERT_EQ(parts.size(), 2u);
+    ASSERT_EQ(parts[0].rows, 2u);
+    ASSERT_EQ(parts[0].streams, 2u);
+    ASSERT_EQ(parts[1].rows, 4u);
+    ASSERT_EQ(parts[1].streams, 2u);
+    const auto packed = detail::PrefillRows::make(2, 6, 64, {2, 3, 4, 5}, map, mask.data(), 9, true);
+    ASSERT_EQ(packed.view.rows, 2u);
+    ASSERT_EQ(packed.view.longest, 2u);
+    ASSERT_TRUE(packed.view.cells == std::vector<uint32_t>({6, 7, 8, 9}));
+    mask[2 * 9 + 2] = 0;
+    ASSERT_TRUE(group().empty());  // cross-request dependency
+    mask[2 * 9 + 2] = 0xfc00u;
+    mask[5 * 9 + 6] = 0x3c00u;
+    ASSERT_TRUE(group().empty());  // additive bias
+    mask[5 * 9 + 6] = 0;
+    map[4] = 5;
+    ASSERT_TRUE(group().empty());  // repeated cell
+}
+
 TEST_CASE(test_plain_prefill_slices_survive_flat_chunk_boundaries) {
     ASSERT_EQ(detail::prefill_streams(0, 0), 1u);
     ASSERT_EQ(detail::prefill_streams(0, 9), 1u);

@@ -10043,9 +10043,15 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
 
     // Check if k_idxs is one contiguous run (standard fast prefill) or multiple runs (mixed Prefill+Decode)
     const uint32_t chunk_cap = chunk_streams > 1u ? g.M : choose_prefill_chunk(g);
-    for (uint32_t c0 = 0; c0 < g.M; c0 += chunk_cap) {
+    std::vector<detail::PrefillGroup> mixed;
+    if (!n_gdn_layers && has_kv_rows && kv_rows_slices == 1 && !env_flag("CV84X6_NO_COMPACT_KV")) {
+        mixed = detail::independent_prefill(g.M, g.n_outputs, ctx.host_kidxs_buf.data(),
+                                           ctx.host_kv_rows_buf.data(), ctx.host_mask_f16.data(),
+                                           mask_cols, max_seq);
+    }
+    for (uint32_t c0 = 0, group = 0; c0 < g.M; ++group) {
         auto tp_pplan = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        const uint32_t cur_M = std::min(chunk_cap, g.M - c0);
+        const uint32_t cur_M = mixed.empty() ? std::min(chunk_cap, g.M - c0) : mixed[group].rows;
         std::vector<uint32_t> tok_list(cur_M);
         for (uint32_t i = 0; i < cur_M; ++i) tok_list[i] = c0 + i;
 
@@ -10055,7 +10061,11 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
         });
 
         const bool single_contiguous = (runs.size() == 1u);
-        const auto packed = packed_prefill(tok_list);
+        auto packed = mixed.empty() ? packed_prefill(tok_list) :
+            detail::PrefillRows::make(mixed[group].streams, g.M, max_seq, tok_list,
+                                      ctx.host_kv_rows_buf.data(), ctx.host_mask_f16.data(),
+                                      mask_cols, /*shared_map=*/true);
+        if (!mixed.empty() && shifted) kv_buf->order_rows(packed.view, &packed.columns);
         const uint32_t need = packed.view.rows ? packed.view.longest : compute_max_active_kv_for_tokens(tok_list) + 1u;
         const bool use_256_prefill_bucket = single_contiguous && !has_kv_rows && gdn_n_seqs == 1u;
         const uint32_t kv_bucket = choose_kv_bucket(need, max_seq, use_256_prefill_bucket);
@@ -10225,6 +10235,7 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
         auto tp_ppost = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         collect_chunk_hidden(plan, tok_list, /*contiguous=*/true, c0, cur_M);
         if (prof) ctx.prof.pp_post_us += us_since(tp_ppost);
+        c0 += cur_M;
     }
 
     auto st = run_output_head();
