@@ -5556,14 +5556,19 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             RopeMaskLayout rlayout = plan_rope_mask_layout(1u, rotary_dim, kv_bucket);
             const uint64_t moe_base = nlayout.total_bytes;
 
-            MultiCoreCmdBuffer cmd(rt->topology());
-            uint16_t msg = 0x18;
-            MoeAttnCbParams cb0;
-            cb0.gdn_n_seqs = 1u;
-            cb0.gdn_conv_slot_stride = gdn_conv4_slot_bytes;
-            cb0.gdn_rec_slot_stride = gdn_rec_slot_bytes;
+            // Workers emit contiguous layer groups. The residual barrier
+            // at each layer boundary makes the groups independent at JIT
+            // time. The firmware consumes them in order in one submission.
+            const size_t parts = std::min<size_t>(4, n_layers);
+            std::vector<MultiCoreCmdBuffer> fragments;
+            fragments.reserve(parts);
+            for (size_t i = 0; i < parts; ++i) fragments.emplace_back(rt->topology());
 
-            for (size_t i = 0; i < n_layers; ++i) {
+            auto emit_layer = [&](MultiCoreCmdBuffer& cmd, uint16_t& msg, size_t i) {
+                MoeAttnCbParams cb0;
+                cb0.gdn_n_seqs = 1u;
+                cb0.gdn_conv_slot_stride = gdn_conv4_slot_bytes;
+                cb0.gdn_rec_slot_stride = gdn_rec_slot_bytes;
                 const auto& l = g.layers[i];
                 const auto& ao = aux.layers[i];
                 const auto& mw = moe_w[i];
@@ -5637,10 +5642,9 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                 omc.emit_start_barrier = false;
                 omc.emit_end_barrier = true;
                 emit_moe_ffn_decode_onchip_4core(cmd, omc, msg);
-            }
+            };
 
-            // 4. Final OutputNorm + lm_head (chained in the SAME single cmd_group!)
-            {
+            auto emit_head = [&](MultiCoreCmdBuffer& cmd, uint16_t& msg) {
                 Cv84x6BufferContext* hb = nullptr;
                 RepackedTensorInfo hmeta;
                 if (!resolve_weight_meta(g.lm_head_w, hb, hmeta)) {
@@ -5668,8 +5672,19 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                 hc.tag_logits = kTagLogitsOut;
                 hc.offset_logits = 0;
                 emit_output_head_4core(cmd, hc, msg);
-            }
-            cmd.finalize();
+            };
+            g_thread_pool().parallel_for(parts, 1, [&](size_t begin, size_t end) {
+                for (size_t part = begin; part < end; ++part) {
+                    auto& cmd = fragments[part];
+                    uint16_t msg = 0x18;
+                    for (size_t i = n_layers * part / parts; i < n_layers * (part + 1) / parts; ++i)
+                        emit_layer(cmd, msg, i);
+                    if (part + 1 == parts) emit_head(cmd, msg);
+                    cmd.finalize();
+                }
+            });
+            std::vector<const MultiCoreCmdBuffer*> groups;
+            for (const auto& cmd : fragments) groups.push_back(&cmd);
 
             CachedMoeOnChipPlan built;
             built.neuron_layout = nlayout;
@@ -5677,7 +5692,13 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             built.rope_layout = rlayout;
             built.kv_bucket = kv_bucket;
             built.max_experts = max_experts;
-            built.cmd = detail::StaticProgram::upload(*rt, cmd, ctx.opt_mmap_ion);
+            built.cmd = detail::StaticProgram::upload_to(
+                *rt, detail::StaticProgramLayout(groups), ctx.opt_mmap_ion,
+                [&](const detail::StaticProgramLayout& layout, uint8_t* dst) {
+                    g_thread_pool().run_ncore(rt->num_cores(), [&](uint32_t core) {
+                        layout.copy_core_to(groups, dst, core, [](size_t, const CoreCmdStream&, uint8_t*) {});
+                    });
+                });
 
             auto ins = ctx.moe_onchip_plans.emplace(plan_key, std::move(built));
             ctx.moe_onchip_lru.push_back(plan_key);
