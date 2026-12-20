@@ -2,6 +2,7 @@
 #include "parallel.hpp"
 #include "qsa_pool.hpp"
 #include "static_program.hpp"
+#include "layer_bindings.hpp"
 #include "cv84x6/ggml_backend.hpp"
 #include "cv84x6/ggml_graph_plan.hpp"
 #include "cv84x6/gguf.hpp"
@@ -2019,6 +2020,36 @@ struct CachedCgraphMtpEntry {
 };
 
 #ifdef CV84X6_ENABLE_BMLIB
+// Reuse immutable, unbound recurrent layer templates across attention buckets.
+// Per-layer tensor addresses and replay state never enter this cache.
+struct DenseLayerTemplate {
+    TransformerLayerConfig cfg;
+    MultiCoreCmdBuffer code;
+
+    // Widths, tag selection, scratch layout and replay are common to one
+    // build. Recurrent templates retained across builds also check the owner.
+    bool matches(const TransformerLayerConfig& b) const {
+        const auto& a = cfg;
+        return a.quant == b.quant && a.ffn_size == b.ffn_size &&
+               a.has_q_bias == b.has_q_bias && a.has_k_bias == b.has_k_bias &&
+               a.has_v_bias == b.has_v_bias && a.has_o_bias == b.has_o_bias &&
+               a.has_qk_norm == b.has_qk_norm && a.has_full_qk_norm == b.has_full_qk_norm &&
+               a.attn_output_gate == b.attn_output_gate && a.rope_interleaved == b.rope_interleaved &&
+               a.attn_scale == b.attn_scale && a.rms_eps == b.rms_eps &&
+               a.gdn_num_k_heads == b.gdn_num_k_heads && a.gdn_num_v_heads == b.gdn_num_v_heads &&
+               a.gdn_head_dim == b.gdn_head_dim && a.gdn_conv_kernel == b.gdn_conv_kernel &&
+               a.gdn_rec_state_bf16 == b.gdn_rec_state_bf16 &&
+               a.skip_start_barrier == b.skip_start_barrier &&
+               a.fuse_input_res_norm == b.fuse_input_res_norm && a.skip_end_residual == b.skip_end_residual;
+    }
+};
+
+struct RecurrentTemplates {
+    using Key = std::array<uint64_t, 8>;
+    Key owner{};
+    std::vector<std::shared_ptr<const DenseLayerTemplate>> layers;
+};
+
 struct CachedLlmPlan {
     detail::StaticProgram cmd;
     NeuronLayout neuron_layout;
@@ -2238,9 +2269,8 @@ struct Cv84x6BackendContext {
     std::deque<uint64_t> moe_prefill_lru;
     uint64_t tail_moe_prefill_key = 0;
     CachedMoePrefillAttnPlan tail_moe_prefill_plan;
-    // Cached GDN decode layer commands keyed by (model_hash, M, n_seqs, rec_stride)
-    uint64_t gdn_decode_owner_hash = 0;
-    std::vector<MultiCoreCmdBuffer> gdn_decode_layers;
+    // One working set per phase. Never keep a full copy per layer.
+    RecurrentTemplates recurrent_decode, recurrent_prefill;
     // Single-slot tail prefill & output head & LRU ViT/MTP plan caches
     uint64_t tail_prefill_key = 0;
     CachedLlmPlan tail_prefill_plan;
@@ -3653,59 +3683,35 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
     }
     RopeMaskLayout rlayout = plan_rope_mask_layout(M, rotary_dim, kv_bucket);
 
-    // Build layer templates keyed by (LayerQuantSpec + structural flags) and PatchTable-patch each layer!
-    struct TemplateKey {
-        LayerQuantSpec q;
-        bool has_q_bias = false, has_k_bias = false, has_v_bias = false, has_o_bias = false;
-        bool has_qk_norm = false, attn_gate = false, rope_interleaved = false;
-        bool skip_start_barrier = false, fuse_input_res_norm = false, skip_end_residual = false;
-        uint32_t ffn_size = 0;
-        bool operator==(const TemplateKey& o) const {
-            return q == o.q && has_q_bias == o.has_q_bias && has_k_bias == o.has_k_bias &&
-                   has_v_bias == o.has_v_bias && has_o_bias == o.has_o_bias &&
-                   has_qk_norm == o.has_qk_norm && attn_gate == o.attn_gate &&
-                   rope_interleaved == o.rope_interleaved &&
-                   skip_start_barrier == o.skip_start_barrier &&
-                   fuse_input_res_norm == o.fuse_input_res_norm &&
-                   skip_end_residual == o.skip_end_residual &&
-                   ffn_size == o.ffn_size;
+    // Compile each distinct shape once. A later pass binds tensor addresses
+    // while copying the per-core streams straight into their final allocation.
+    auto& cache = M == pcfg.gdn_n_seqs ? ctx.recurrent_decode : ctx.recurrent_prefill;
+    const RecurrentTemplates::Key owner{g.structural_hash, M, pcfg.gdn_n_seqs,
+        pcfg.gdn_conv_slot_stride, pcfg.gdn_rec_slot_stride, nlayout.total_bytes,
+        nlayout.attn_out, nlayout.gdn_qkv};
+    const bool use_cache = gdn_nk && !pcfg.gdn_is_replay;
+    std::vector<std::shared_ptr<DenseLayerTemplate>> pending;
+    std::vector<std::shared_ptr<const DenseLayerTemplate>> recurrent;
+    auto get_template = [&](const TransformerLayerConfig& cfg) -> const MultiCoreCmdBuffer* {
+        if (cfg.is_gdn && use_cache && owner == cache.owner) {
+            for (const auto& t : cache.layers) {
+                if (t->matches(cfg)) {
+                    if (std::find(recurrent.begin(), recurrent.end(), t) == recurrent.end())
+                        recurrent.push_back(t);
+                    return &t->code;
+                }
+            }
         }
+        for (const auto& t : pending) {
+            if (t->matches(cfg)) return &t->code;
+        }
+        auto t = std::make_shared<DenseLayerTemplate>();
+        t->cfg = cfg;
+        pending.push_back(t);
+        if (cfg.is_gdn && use_cache) recurrent.push_back(t);
+        return &t->code;
     };
-    std::vector<std::pair<TemplateKey, MultiCoreCmdBuffer>> templates;
-
-    auto find_or_build_template = [&](const TemplateKey& tk, const TransformerLayerConfig& tcfg)
-        -> const MultiCoreCmdBuffer& {
-        for (const auto& kv : templates) {
-            if (kv.first == tk) return kv.second;
-        }
-        templates.emplace_back(tk, jit_transformer_layer_4core(tcfg, rt.num_cores(), rt.core_start()));
-        return templates.back().second;
-    };
-
-    const bool do_interlayer_key = ctx.opt_interlayer_fusion && ctx.opt_fused_res_norm;
-    const bool fuse_head_key = fuse_head && g.has_output_norm && g.has_lm_head;
-    uint64_t replay_key = 0;
-    if (pcfg.gdn_is_replay) {
-        replay_key = 0x5245504CULL ^
-                     (static_cast<uint64_t>(pcfg.gdn_replay_keep ? 1u : 0u) << 33) ^
-                     (static_cast<uint64_t>(pcfg.gdn_replay_n_pend) << 36);
-        for (uint32_t s = 0; s < std::min<uint32_t>(pcfg.gdn_n_seqs, GqaAttentionConfig::kMaxTagStreams); ++s) {
-            replay_key ^= static_cast<uint64_t>(pcfg.gdn_replay_n_rep[s]) << (40u + (s & 3u) * 5u);
-        }
-    }
-    const uint64_t gdn_cache_key = g.structural_hash ^
-                                   (static_cast<uint64_t>(M) << 32) ^
-                                   (static_cast<uint64_t>(pcfg.gdn_n_seqs) << 20) ^
-                                   (static_cast<uint64_t>(do_interlayer_key ? 1u : 0u) << 18) ^
-                                   (static_cast<uint64_t>(fuse_head_key ? 1u : 0u) << 19) ^
-                                   (pcfg.gdn_conv_slot_stride * 0x9e3779b97f4a7c15ULL) ^
-                                   (pcfg.gdn_rec_slot_stride * 0xbf58476d1ce4e5b9ULL) ^
-                                   replay_key;
-    const bool can_cache_gdn_decode =
-        (gdn_nk > 0 && !pcfg.gdn_is_replay && pcfg.gdn_n_seqs == M && M <= GqaAttentionConfig::kMaxTagStreams);
-    const bool reuse_gdn_decode = (can_cache_gdn_decode && ctx.gdn_decode_owner_hash == gdn_cache_key &&
-                                   ctx.gdn_decode_layers.size() == g.layers.size());
-    std::vector<MultiCoreCmdBuffer> layer_cmds(g.layers.size());
+    std::vector<detail::LayerBindings> bindings(g.layers.size());
     std::vector<const MultiCoreCmdBuffer*> cmd_ptrs;
     cmd_ptrs.reserve(g.layers.size() + (fuse_head ? 1u : 0u));
 
@@ -3720,12 +3726,6 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
     size_t gdn_idx = 0;
     for (size_t i = 0; i < g.layers.size(); ++i) {
         const auto& l = g.layers[i];
-        if (l.is_gdn && reuse_gdn_decode && !ctx.gdn_decode_layers[i].core(0).bdc_bytes().empty()) {
-            cmd_ptrs.push_back(&ctx.gdn_decode_layers[i]);
-            ++gdn_idx;
-            continue;
-        }
-
         LayerQuantSpec qs;
         qs.is_gdn = l.is_gdn;
         LayerWeightOffsets woff;
@@ -3800,12 +3800,6 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
         tcfg.neuron = nlayout;
         tcfg.rope_mask = rlayout;
 
-        TemplateKey tk;
-        tk.ffn_size = l.ffn_size;
-        tk.skip_start_barrier = tcfg.skip_start_barrier;
-        tk.fuse_input_res_norm = tcfg.fuse_input_res_norm;
-        tk.skip_end_residual = tcfg.skip_end_residual;
-
         if (l.is_gdn) {
             bind_q(l.gdn_wqkv, woff.qkv_w, woff.qkv_q, qs.qkv_bits, qs.qkv_sym_zp);
             bind_q(l.gdn_wz, woff.z_w, woff.z_q, qs.z_bits, qs.z_sym_zp);
@@ -3821,24 +3815,20 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
             woff.conv_w = 0;
 
             tcfg.quant = qs;
-            tk.q = qs;
-            const MultiCoreCmdBuffer& tmpl = find_or_build_template(tk, tcfg);
-            layer_cmds[i] = tmpl;
-
             uint64_t conv_st_off = pcfg.gdn_is_replay ? rec_buf->offset_of(l.gdn_conv_states_all)
                                                       : gdn_conv4_layer_offs[gdn_idx];
             uint64_t rec_st_off = rec_buf->offset_of(l.gdn_ssm_states_all);
-            patch_gdn_layer_cmd_buffer(layer_cmds[i], woff, conv_st_off, rec_st_off);
+            bindings[i] = detail::LayerBindings::recurrent(woff, conv_st_off, rec_st_off);
             if (pcfg.gdn_is_replay) {
-                layer_cmds[i].patch_addresses(PatchRole::Custom, kTagGdnSpk,
-                                              rec_buf->offset_of(l.gdn_spk), kSlotGdnSpk);
-                layer_cmds[i].patch_addresses(PatchRole::Custom, kTagGdnSpv,
-                                              rec_buf->offset_of(l.gdn_spv), kSlotGdnSpv);
-                layer_cmds[i].patch_addresses(PatchRole::Custom, kTagGdnSpgb,
-                                              rec_buf->offset_of(l.gdn_spgb), kSlotGdnSpgb);
+                bindings[i].set(PatchRole::Custom, kTagGdnSpk,
+                                rec_buf->offset_of(l.gdn_spk), kSlotGdnSpk);
+                bindings[i].set(PatchRole::Custom, kTagGdnSpv,
+                                rec_buf->offset_of(l.gdn_spv), kSlotGdnSpv);
+                bindings[i].set(PatchRole::Custom, kTagGdnSpgb,
+                                rec_buf->offset_of(l.gdn_spgb), kSlotGdnSpgb);
             }
-            layer_cmds[i].patch_addresses(PatchRole::Weight, /*tag=*/16u,
-                                          gdn_conv_w_offs_in_wbuf_or_rel[gdn_idx], kSlotGdnConvW);
+            bindings[i].set(PatchRole::Weight, /*tag=*/16u,
+                            gdn_conv_w_offs_in_wbuf_or_rel[gdn_idx], kSlotGdnConvW);
             out_need_gdn_conv_w_ext_tag = true;
             ++gdn_idx;
         } else {
@@ -3864,35 +3854,23 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
             tcfg.has_o_bias = (l.wo_b != nullptr);
             tcfg.quant = qs;
 
-            tk.q = qs;
-            tk.has_q_bias = tcfg.has_q_bias;
-            tk.has_k_bias = tcfg.has_k_bias;
-            tk.has_v_bias = tcfg.has_v_bias;
-            tk.has_o_bias = tcfg.has_o_bias;
-            tk.has_qk_norm = tcfg.has_qk_norm;
-            tk.attn_gate = tcfg.attn_output_gate;
-            tk.rope_interleaved = tcfg.rope_interleaved;
-
-            const MultiCoreCmdBuffer& tmpl = find_or_build_template(tk, tcfg);
-            layer_cmds[i] = tmpl;
-
             uint64_t kv_k_off = kv_buf->offset_of(l.k_cache);
             uint64_t kv_v_off = kv_buf->offset_of(l.v_cache);
-            patch_layer_cmd_buffer(layer_cmds[i], woff, kv_k_off, kv_v_off);
+            bindings[i] = detail::LayerBindings::attention(woff, kv_k_off, kv_v_off);
         }
 
-        cmd_ptrs.push_back(&layer_cmds[i]);
+        cmd_ptrs.push_back(get_template(tcfg));
     }
 
-    // Cache GDN decode layers across kv_bucket switches!
-    if (can_cache_gdn_decode && !reuse_gdn_decode) {
-        ctx.gdn_decode_owner_hash = gdn_cache_key;
-        ctx.gdn_decode_layers.resize(g.layers.size());
-        for (size_t i = 0; i < g.layers.size(); ++i) {
-            if (g.layers[i].is_gdn) {
-                ctx.gdn_decode_layers[i] = layer_cmds[i];
-            }
+    g_thread_pool().parallel_for(pending.size(), 1, [&](size_t begin, size_t end) {
+        for (size_t i = begin; i < end; ++i) {
+            auto& t = *pending[i];
+            t.code = jit_transformer_layer_4core(t.cfg, rt.num_cores(), rt.core_start());
         }
+    });
+    if (use_cache) {
+        cache.owner = owner;
+        cache.layers = std::move(recurrent);
     }
 
     MultiCoreCmdBuffer head_cmd(rt.topology());
@@ -3932,7 +3910,15 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
     }
 
     CachedLlmPlan plan;
-    plan.cmd = detail::StaticProgram::upload(rt, cmd_ptrs, ctx.opt_mmap_ion);
+    plan.cmd = detail::StaticProgram::upload_to(
+        rt, detail::StaticProgramLayout(cmd_ptrs), ctx.opt_mmap_ion,
+        [&](const detail::StaticProgramLayout& layout, uint8_t* dst) {
+            g_thread_pool().run_ncore(rt.num_cores(), [&](uint32_t c) {
+                layout.copy_core_to(cmd_ptrs, dst, c, [&](size_t i, const CoreCmdStream& core, uint8_t* gdma) {
+                    if (i < bindings.size()) bindings[i].apply(core, gdma);
+                });
+            });
+        });
     plan.neuron_layout = nlayout;
     plan.rope_layout = rlayout;
     plan.chunk_M = M;

@@ -61,22 +61,29 @@ struct StaticProgramLayout {
 
     template<class Groups>
     void copy_to(const Groups& groups, uint8_t* dst) const {
-        if (!dst || groups.size() != request.cmd_groups[0].size())
+        for (uint32_t c = 0; c < request.num_cores; ++c)
+            copy_core_to(groups, dst, c, [](size_t, const CoreCmdStream&, uint8_t*) {});
+    }
+
+    // The four destination streams are disjoint. A caller may copy and
+    // relocate them concurrently, then flush the allocation once after join.
+    template<class Groups, class Relocate>
+    void copy_core_to(const Groups& groups, uint8_t* dst, uint32_t c, Relocate relocate) const {
+        if (!dst || c >= request.num_cores || groups.size() != request.cmd_groups[c].size())
             throw std::invalid_argument("invalid command copy");
-        for (uint32_t c = 0; c < request.num_cores; ++c) {
-            size_t bdc = request.bdc_cmd_addrs[c], gdma = request.gdma_cmd_addrs[c];
-            for (size_t i = 0; i < groups.size(); ++i) {
-                const auto& desc = request.cmd_groups[c][i];
-                if (!groups[i] || groups[i]->num_cores() != request.num_cores)
-                    throw std::invalid_argument("invalid command copy width");
-                const auto& core = groups[i]->core(c);
-                if (core.bdc_size() != desc.bdc_cmd_bytes || core.gdma_size() != desc.gdma_cmd_bytes)
-                    throw std::invalid_argument("command group size changed");
-                if (core.bdc_size()) std::memcpy(dst + bdc, core.bdc_data(), core.bdc_size());
-                if (core.gdma_size()) std::memcpy(dst + gdma, core.gdma_data(), core.gdma_size());
-                bdc += core.bdc_size();
-                gdma += core.gdma_size();
-            }
+        size_t bdc = request.bdc_cmd_addrs[c], gdma = request.gdma_cmd_addrs[c];
+        for (size_t i = 0; i < groups.size(); ++i) {
+            const auto& desc = request.cmd_groups[c][i];
+            if (!groups[i] || groups[i]->num_cores() != request.num_cores)
+                throw std::invalid_argument("invalid command copy width");
+            const auto& core = groups[i]->core(c);
+            if (core.bdc_size() != desc.bdc_cmd_bytes || core.gdma_size() != desc.gdma_cmd_bytes)
+                throw std::invalid_argument("command group size changed");
+            if (core.bdc_size()) std::memcpy(dst + bdc, core.bdc_data(), core.bdc_size());
+            if (core.gdma_size()) std::memcpy(dst + gdma, core.gdma_data(), core.gdma_size());
+            relocate(i, core, dst + gdma);
+            bdc += core.bdc_size();
+            gdma += core.gdma_size();
         }
     }
 };
@@ -98,19 +105,24 @@ struct StaticProgram {
 
     template<class Commands>
     static StaticProgram upload(BareRuntime& rt, const Commands& cmd, bool allow_map) {
-        StaticProgramLayout layout(cmd);
+        return upload_to(rt, StaticProgramLayout(cmd), allow_map,
+                         [&](const StaticProgramLayout& layout, uint8_t* dst) { layout.copy_to(cmd, dst); });
+    }
+
+    template<class Write>
+    static StaticProgram upload_to(BareRuntime& rt, StaticProgramLayout layout, bool allow_map, Write write) {
         if (rt.num_cores() != layout.request.num_cores)
             throw std::invalid_argument("program core count mismatch");
         StaticProgram prog;
         prog.storage = rt.alloc_ion(layout.bytes);
         auto* dst = allow_map ? static_cast<uint8_t*>(prog.storage.map()) : nullptr;
         if (dst) {
-            layout.copy_to(cmd, dst);
+            write(layout, dst);
             prog.storage.flush(0, layout.bytes);
             prog.storage.unmap();
         } else {
             std::vector<uint8_t> tmp(layout.bytes);
-            layout.copy_to(cmd, tmp.data());
+            write(layout, tmp.data());
             prog.storage.upload(tmp.data(), tmp.size());
         }
         prog.request = std::move(layout.request);

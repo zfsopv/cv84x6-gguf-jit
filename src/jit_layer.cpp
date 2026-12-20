@@ -1,4 +1,5 @@
 #include "cv84x6/jit_layer.hpp"
+#include "layer_bindings.hpp"
 
 #include <cmath>
 #include <cstring>
@@ -720,70 +721,80 @@ MultiCoreCmdBuffer jit_transformer_layer_4core(const TransformerLayerConfig& cfg
     return cmd;
 }
 
+detail::LayerBindings detail::LayerBindings::attention(
+        const LayerWeightOffsets& w, uint64_t kv_k_layer_off, uint64_t kv_v_layer_off) {
+    LayerBindings out;
+    out.set(PatchRole::Weight, kTagLayerWeights, w.attn_norm_w, kSlotAttnNormW);
+    out.set(PatchRole::Weight, kTagLayerWeights, w.q_w, kSlotQProj);
+    out.set(PatchRole::ScaleZp, kTagLayerWeights, w.q_q, kSlotQProj);
+    out.set(PatchRole::Bias, kTagLayerWeights, w.q_b, kSlotQBias);
+    out.set(PatchRole::Weight, kTagLayerWeights, w.k_w, kSlotKProj);
+    out.set(PatchRole::ScaleZp, kTagLayerWeights, w.k_q, kSlotKProj);
+    out.set(PatchRole::Bias, kTagLayerWeights, w.k_b, kSlotKBias);
+    out.set(PatchRole::Weight, kTagLayerWeights, w.v_w, kSlotVProj);
+    out.set(PatchRole::ScaleZp, kTagLayerWeights, w.v_q, kSlotVProj);
+    out.set(PatchRole::Bias, kTagLayerWeights, w.v_b, kSlotVBias);
+    out.set(PatchRole::Weight, kTagLayerWeights, w.q_norm_w, kSlotQNormW);
+    out.set(PatchRole::Weight, kTagLayerWeights, w.k_norm_w, kSlotKNormW);
+    out.set(PatchRole::KvCacheK, kKeepExistingTag, kv_k_layer_off, kSlotKvKRead);
+    out.set(PatchRole::KvCacheV, kKeepExistingTag, kv_v_layer_off, kSlotKvVRead);
+    out.set(PatchRole::KvCacheK, kKeepExistingTag, kv_k_layer_off, kSlotKvKWrite);
+    out.set(PatchRole::KvCacheV, kKeepExistingTag, kv_v_layer_off, kSlotKvVWrite);
+    out.set(PatchRole::Weight, kTagLayerWeights, w.o_w, kSlotOProj);
+    out.set(PatchRole::ScaleZp, kTagLayerWeights, w.o_q, kSlotOProj);
+    out.set(PatchRole::Bias, kTagLayerWeights, w.o_b, kSlotOBias);
+    out.set(PatchRole::Weight, kTagLayerWeights, w.ffn_norm_w, kSlotFfnNormW);
+    out.set(PatchRole::Weight, kTagLayerWeights, w.gate_w, kSlotGateProj);
+    out.set(PatchRole::ScaleZp, kTagLayerWeights, w.gate_q, kSlotGateProj);
+    out.set(PatchRole::Weight, kTagLayerWeights, w.up_w, kSlotUpProj);
+    out.set(PatchRole::ScaleZp, kTagLayerWeights, w.up_q, kSlotUpProj);
+    out.set(PatchRole::Weight, kTagLayerWeights, w.down_w, kSlotDownProj);
+    out.set(PatchRole::ScaleZp, kTagLayerWeights, w.down_q, kSlotDownProj);
+    return out;
+}
+
 size_t patch_layer_cmd_buffer(MultiCoreCmdBuffer& cmd_buf,
                               const LayerWeightOffsets& w,
                               uint64_t kv_k_layer_off,
                               uint64_t kv_v_layer_off) {
-    size_t n = 0;
-    n += cmd_buf.patch_addresses(PatchRole::Weight, kTagLayerWeights, w.attn_norm_w, kSlotAttnNormW);
-    n += cmd_buf.patch_addresses(PatchRole::Weight, kTagLayerWeights, w.q_w, kSlotQProj);
-    n += cmd_buf.patch_addresses(PatchRole::ScaleZp, kTagLayerWeights, w.q_q, kSlotQProj);
-    n += cmd_buf.patch_addresses(PatchRole::Bias, kTagLayerWeights, w.q_b, kSlotQBias);
-    n += cmd_buf.patch_addresses(PatchRole::Weight, kTagLayerWeights, w.k_w, kSlotKProj);
-    n += cmd_buf.patch_addresses(PatchRole::ScaleZp, kTagLayerWeights, w.k_q, kSlotKProj);
-    n += cmd_buf.patch_addresses(PatchRole::Bias, kTagLayerWeights, w.k_b, kSlotKBias);
-    n += cmd_buf.patch_addresses(PatchRole::Weight, kTagLayerWeights, w.v_w, kSlotVProj);
-    n += cmd_buf.patch_addresses(PatchRole::ScaleZp, kTagLayerWeights, w.v_q, kSlotVProj);
-    n += cmd_buf.patch_addresses(PatchRole::Bias, kTagLayerWeights, w.v_b, kSlotVBias);
-    n += cmd_buf.patch_addresses(PatchRole::Weight, kTagLayerWeights, w.q_norm_w, kSlotQNormW);
-    n += cmd_buf.patch_addresses(PatchRole::Weight, kTagLayerWeights, w.k_norm_w, kSlotKNormW);
-    n += cmd_buf.patch_addresses(PatchRole::KvCacheK, kKeepExistingTag, kv_k_layer_off, kSlotKvKRead);
-    n += cmd_buf.patch_addresses(PatchRole::KvCacheV, kKeepExistingTag, kv_v_layer_off, kSlotKvVRead);
-    n += cmd_buf.patch_addresses(PatchRole::KvCacheK, kKeepExistingTag, kv_k_layer_off, kSlotKvKWrite);
-    n += cmd_buf.patch_addresses(PatchRole::KvCacheV, kKeepExistingTag, kv_v_layer_off, kSlotKvVWrite);
-    n += cmd_buf.patch_addresses(PatchRole::Weight, kTagLayerWeights, w.o_w, kSlotOProj);
-    n += cmd_buf.patch_addresses(PatchRole::ScaleZp, kTagLayerWeights, w.o_q, kSlotOProj);
-    n += cmd_buf.patch_addresses(PatchRole::Bias, kTagLayerWeights, w.o_b, kSlotOBias);
-    n += cmd_buf.patch_addresses(PatchRole::Weight, kTagLayerWeights, w.ffn_norm_w, kSlotFfnNormW);
-    n += cmd_buf.patch_addresses(PatchRole::Weight, kTagLayerWeights, w.gate_w, kSlotGateProj);
-    n += cmd_buf.patch_addresses(PatchRole::ScaleZp, kTagLayerWeights, w.gate_q, kSlotGateProj);
-    n += cmd_buf.patch_addresses(PatchRole::Weight, kTagLayerWeights, w.up_w, kSlotUpProj);
-    n += cmd_buf.patch_addresses(PatchRole::ScaleZp, kTagLayerWeights, w.up_q, kSlotUpProj);
-    n += cmd_buf.patch_addresses(PatchRole::Weight, kTagLayerWeights, w.down_w, kSlotDownProj);
-    n += cmd_buf.patch_addresses(PatchRole::ScaleZp, kTagLayerWeights, w.down_q, kSlotDownProj);
-    return n;
+    return detail::LayerBindings::attention(w, kv_k_layer_off, kv_v_layer_off).apply(cmd_buf);
+}
+
+detail::LayerBindings detail::LayerBindings::recurrent(
+        const LayerWeightOffsets& w, uint64_t conv_state_layer_off, uint64_t rec_state_layer_off) {
+    LayerBindings out;
+    out.set(PatchRole::Weight, kTagLayerWeights, w.attn_norm_w, kSlotAttnNormW);
+    out.set(PatchRole::Weight, kTagLayerWeights, w.qkv_w, kSlotGdnQkvProj);
+    out.set(PatchRole::ScaleZp, kTagLayerWeights, w.qkv_q, kSlotGdnQkvProj);
+    out.set(PatchRole::Weight, kTagLayerWeights, w.z_w, kSlotGdnZProj);
+    out.set(PatchRole::ScaleZp, kTagLayerWeights, w.z_q, kSlotGdnZProj);
+    out.set(PatchRole::Weight, kTagLayerWeights, w.alpha_w, kSlotGdnAlphaProj);
+    out.set(PatchRole::ScaleZp, kTagLayerWeights, w.alpha_q, kSlotGdnAlphaProj);
+    out.set(PatchRole::Weight, kTagLayerWeights, w.beta_w, kSlotGdnBetaProj);
+    out.set(PatchRole::ScaleZp, kTagLayerWeights, w.beta_q, kSlotGdnBetaProj);
+    out.set(PatchRole::Weight, kTagLayerWeights, w.conv_w, kSlotGdnConvW);
+    out.set(PatchRole::Weight, kTagLayerWeights, w.neg_a, kSlotGdnNegA);
+    out.set(PatchRole::Weight, kTagLayerWeights, w.dt_bias, kSlotGdnDtBias);
+    out.set(PatchRole::Weight, kTagLayerWeights, w.ssm_norm_w, kSlotGdnSsmNorm);
+    out.set(PatchRole::Custom, kTagGdnConvState, conv_state_layer_off, kSlotGdnConvState);
+    out.set(PatchRole::Custom, kTagGdnRecState, rec_state_layer_off, kSlotGdnRecState);
+    out.set(PatchRole::Weight, kTagLayerWeights, w.ssm_out_w, kSlotGdnOutProj);
+    out.set(PatchRole::ScaleZp, kTagLayerWeights, w.ssm_out_q, kSlotGdnOutProj);
+    out.set(PatchRole::Weight, kTagLayerWeights, w.ffn_norm_w, kSlotFfnNormW);
+    out.set(PatchRole::Weight, kTagLayerWeights, w.gate_w, kSlotGateProj);
+    out.set(PatchRole::ScaleZp, kTagLayerWeights, w.gate_q, kSlotGateProj);
+    out.set(PatchRole::Weight, kTagLayerWeights, w.up_w, kSlotUpProj);
+    out.set(PatchRole::ScaleZp, kTagLayerWeights, w.up_q, kSlotUpProj);
+    out.set(PatchRole::Weight, kTagLayerWeights, w.down_w, kSlotDownProj);
+    out.set(PatchRole::ScaleZp, kTagLayerWeights, w.down_q, kSlotDownProj);
+    return out;
 }
 
 size_t patch_gdn_layer_cmd_buffer(MultiCoreCmdBuffer& cmd_buf,
                                   const LayerWeightOffsets& w,
                                   uint64_t conv_state_layer_off,
                                   uint64_t rec_state_layer_off) {
-    size_t n = 0;
-    n += cmd_buf.patch_addresses(PatchRole::Weight, kTagLayerWeights, w.attn_norm_w, kSlotAttnNormW);
-    n += cmd_buf.patch_addresses(PatchRole::Weight, kTagLayerWeights, w.qkv_w, kSlotGdnQkvProj);
-    n += cmd_buf.patch_addresses(PatchRole::ScaleZp, kTagLayerWeights, w.qkv_q, kSlotGdnQkvProj);
-    n += cmd_buf.patch_addresses(PatchRole::Weight, kTagLayerWeights, w.z_w, kSlotGdnZProj);
-    n += cmd_buf.patch_addresses(PatchRole::ScaleZp, kTagLayerWeights, w.z_q, kSlotGdnZProj);
-    n += cmd_buf.patch_addresses(PatchRole::Weight, kTagLayerWeights, w.alpha_w, kSlotGdnAlphaProj);
-    n += cmd_buf.patch_addresses(PatchRole::ScaleZp, kTagLayerWeights, w.alpha_q, kSlotGdnAlphaProj);
-    n += cmd_buf.patch_addresses(PatchRole::Weight, kTagLayerWeights, w.beta_w, kSlotGdnBetaProj);
-    n += cmd_buf.patch_addresses(PatchRole::ScaleZp, kTagLayerWeights, w.beta_q, kSlotGdnBetaProj);
-    n += cmd_buf.patch_addresses(PatchRole::Weight, kTagLayerWeights, w.conv_w, kSlotGdnConvW);
-    n += cmd_buf.patch_addresses(PatchRole::Weight, kTagLayerWeights, w.neg_a, kSlotGdnNegA);
-    n += cmd_buf.patch_addresses(PatchRole::Weight, kTagLayerWeights, w.dt_bias, kSlotGdnDtBias);
-    n += cmd_buf.patch_addresses(PatchRole::Weight, kTagLayerWeights, w.ssm_norm_w, kSlotGdnSsmNorm);
-    n += cmd_buf.patch_addresses(PatchRole::Custom, kTagGdnConvState, conv_state_layer_off, kSlotGdnConvState);
-    n += cmd_buf.patch_addresses(PatchRole::Custom, kTagGdnRecState, rec_state_layer_off, kSlotGdnRecState);
-    n += cmd_buf.patch_addresses(PatchRole::Weight, kTagLayerWeights, w.ssm_out_w, kSlotGdnOutProj);
-    n += cmd_buf.patch_addresses(PatchRole::ScaleZp, kTagLayerWeights, w.ssm_out_q, kSlotGdnOutProj);
-    n += cmd_buf.patch_addresses(PatchRole::Weight, kTagLayerWeights, w.ffn_norm_w, kSlotFfnNormW);
-    n += cmd_buf.patch_addresses(PatchRole::Weight, kTagLayerWeights, w.gate_w, kSlotGateProj);
-    n += cmd_buf.patch_addresses(PatchRole::ScaleZp, kTagLayerWeights, w.gate_q, kSlotGateProj);
-    n += cmd_buf.patch_addresses(PatchRole::Weight, kTagLayerWeights, w.up_w, kSlotUpProj);
-    n += cmd_buf.patch_addresses(PatchRole::ScaleZp, kTagLayerWeights, w.up_q, kSlotUpProj);
-    n += cmd_buf.patch_addresses(PatchRole::Weight, kTagLayerWeights, w.down_w, kSlotDownProj);
-    n += cmd_buf.patch_addresses(PatchRole::ScaleZp, kTagLayerWeights, w.down_q, kSlotDownProj);
-    return n;
+    return detail::LayerBindings::recurrent(w, conv_state_layer_off, rec_state_layer_off).apply(cmd_buf);
 }
 
 void emit_output_head_4core(MultiCoreCmdBuffer& cmd, const OutputHeadConfig& cfg, uint16_t& msg) {

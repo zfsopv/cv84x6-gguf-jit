@@ -3,6 +3,7 @@
 #include "cv84x6/jit_layer.hpp"
 #include "cv84x6/jit_ops.hpp"
 #include "cv84x6/runtime.hpp"
+#include "../src/layer_bindings.hpp"
 #include "test_framework.hpp"
 
 #include <cmath>
@@ -11,6 +12,46 @@
 #include <vector>
 
 using namespace cv84x6;
+
+TEST_CASE(layer_bindings_match_independent_descriptor_rewrites) {
+    for (uint32_t width : {1u, 2u, 4u}) {
+        MultiCoreCmdBuffer original(width, 4 - width);
+        for (uint32_t c = 0; c < width; ++c) {
+            auto& st = original.core(c);
+            DmaTensorDesc d;
+            d.src_addr = make_tagged_addr(5 + c, 0x123450u);
+            d.dst_addr = make_tagged_addr(22 + c, 0x9abcu);
+            st.emit_dma_tensor(d, PatchRole::Weight, PatchRole::None, kSlotQProj);
+            st.emit_dma_tensor(d, PatchRole::ScaleZp, PatchRole::None, kSlotQProj);
+            st.emit_dma_tensor(d, PatchRole::KvCacheK, PatchRole::None, kSlotKvKRead);
+            st.emit_dma_tensor(d, PatchRole::None, PatchRole::KvCacheV, kSlotKvVWrite);
+            st.emit_dma_tensor(d, PatchRole::Input, PatchRole::None, kSlotQProj);
+            st.emit_dma_tensor(d, PatchRole::Custom, PatchRole::None, kSlotGdnSpgb + 1);
+            st.emit_dma_tensor(d, PatchRole::Weight, PatchRole::None, kSlotGdnConvW);
+        }
+        original.finalize();
+        LayerWeightOffsets w;
+        w.q_w = 0x100001000ULL;
+        w.q_q = 0x300008000ULL;
+        auto bindings = detail::LayerBindings::attention(w, 0x20000, 0x40000);
+        bindings.set(PatchRole::Weight, 16, 0x50000, kSlotGdnConvW);
+        auto expected = original;
+        expected.patch_addresses(PatchRole::Weight, kTagLayerWeights, w.q_w, kSlotQProj);
+        expected.patch_addresses(PatchRole::ScaleZp, kTagLayerWeights, w.q_q, kSlotQProj);
+        expected.patch_addresses(PatchRole::KvCacheK, kKeepExistingTag, 0x20000, kSlotKvKRead);
+        expected.patch_addresses(PatchRole::KvCacheV, kKeepExistingTag, 0x40000, kSlotKvVWrite);
+        expected.patch_addresses(PatchRole::Weight, 16, 0x50000, kSlotGdnConvW);
+        for (uint32_t c = 0; c < width; ++c) {
+            const auto& src = original.core(c);
+            auto bytes = src.gdma_bytes();
+            ASSERT_EQ(bindings.apply(src, bytes.data()), 5u);
+            ASSERT_TRUE(bytes == expected.core(c).gdma_bytes());
+            ASSERT_EQ(bindings.apply(src, bytes.data()), 5u);
+            ASSERT_TRUE(bytes == expected.core(c).gdma_bytes());
+            ASSERT_TRUE(bytes != src.gdma_bytes());
+        }
+    }
+}
 
 TEST_CASE(test_gqa_partial_kv_tile) {
     for (uint32_t m : {1u, 8u}) {
