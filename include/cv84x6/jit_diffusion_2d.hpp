@@ -445,6 +445,91 @@ struct ResNetBlock2dConfig {
     uint16_t barrier_msg_id = 0x18;
 };
 
+// ----------------------------------------------------------------------------
+// 11. 4-Core Lightweight Elementwise Binary (Add / Mul, same-shape or row-bcast)
+// ----------------------------------------------------------------------------
+enum class DiffusionBinOp : uint8_t {
+    Add = 0,
+    Mul = 1,
+};
+
+struct ElemwiseBin2dConfig {
+    uint32_t M = 1;
+    uint32_t N = 64;
+    DiffusionBinOp op = DiffusionBinOp::Add;
+    bool b_broadcast_row = false; // True: B is [1, N]; False: B is [M, N]
+    bool b_is_fp32 = false;       // True: B is F32 (e.g. aux weight/bias); False: BF16
+
+    uint8_t tag_a = 4;
+    uint8_t tag_b = 4;
+    uint8_t tag_out = 4;
+
+    uint64_t offset_a = 0;
+    uint64_t offset_b = 0;
+    uint64_t offset_out = 0;
+
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x18;
+};
+
+// ----------------------------------------------------------------------------
+// 12. 4-Core Elementwise Affine Scale: out = bf16(fp32(in) * scale + bias)
+// ----------------------------------------------------------------------------
+struct Scale2dConfig {
+    uint32_t rows = 1;
+    uint32_t cols = 64;
+    float scale = 1.0f;
+    float bias = 0.0f;
+
+    uint8_t tag_in = 4;
+    uint8_t tag_out = 4;
+    uint64_t offset_in = 0;
+    uint64_t offset_out = 0;
+
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x18;
+};
+
+// ----------------------------------------------------------------------------
+// 13. 4-Core GDMA Transpose [B, H, S, D] <-> [B, S, H, D] (BF16, zero LMEM)
+// ----------------------------------------------------------------------------
+struct TransposeHsdConfig {
+    uint32_t B = 1;
+    uint32_t H = 8;
+    uint32_t S = 64;
+    uint32_t D = 64;
+    bool hsd_to_shd = true; // True: [B,H,S,D]->[B,S,H,D]; False: [B,S,H,D]->[B,H,S,D]
+
+    uint8_t tag_in = 4;
+    uint8_t tag_out = 4;
+    uint64_t offset_in = 0;
+    uint64_t offset_out = 0;
+
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x18;
+};
+
+// ----------------------------------------------------------------------------
+// 14. 4-Core GDMA NCHW Channel Concat: [N, C1, H, W] + [N, C2, H, W] -> [N, C1+C2, H, W]
+// ----------------------------------------------------------------------------
+struct ConcatDim2Config {
+    uint32_t N = 1;
+    uint32_t C1 = 64;
+    uint32_t C2 = 64;
+    uint32_t H = 32;
+    uint32_t W = 32;
+
+    uint8_t tag_a = 4;
+    uint8_t tag_b = 4;
+    uint8_t tag_out = 4;
+    uint64_t offset_a = 0;
+    uint64_t offset_b = 0;
+    uint64_t offset_out = 0;
+
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x18;
+};
+
 // ============================================================================
 // Planning & Helper Functions (Host / Pure C++17)
 // ============================================================================
@@ -506,6 +591,10 @@ uint32_t emit_im2col_2d_4core(MultiCoreCmdBuffer& cmd_buf, const Im2Col2dConfig&
 uint32_t emit_conv2d_4core(MultiCoreCmdBuffer& cmd_buf, const Conv2dConfig& cfg);
 uint32_t emit_upsample_2d_4core(MultiCoreCmdBuffer& cmd_buf, const Upsample2dConfig& cfg);
 uint32_t emit_resnet_block_2d_4core(MultiCoreCmdBuffer& cmd_buf, const ResNetBlock2dConfig& cfg);
+uint32_t emit_elemwise_bin_4core(MultiCoreCmdBuffer& cmd_buf, const ElemwiseBin2dConfig& cfg);
+uint32_t emit_scale_4core(MultiCoreCmdBuffer& cmd_buf, const Scale2dConfig& cfg);
+uint32_t emit_transpose_hsd_4core(MultiCoreCmdBuffer& cmd_buf, const TransposeHsdConfig& cfg);
+uint32_t emit_concat_dim2_4core(MultiCoreCmdBuffer& cmd_buf, const ConcatDim2Config& cfg);
 
 // ============================================================================
 // Pure FP32 CPU Reference Functions (for Host unit tests & G3 verification)
