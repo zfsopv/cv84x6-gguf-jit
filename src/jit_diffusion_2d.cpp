@@ -1330,8 +1330,14 @@ uint32_t emit_joint_attention_4core(MultiCoreCmdBuffer& cmd_buf, const JointAtte
                                  ? cfg.attn_scale
                                  : (1.0f / std::sqrt(static_cast<float>(D)));
     const uint32_t gqa_ratio = n_heads / n_kv_heads;
-    const uint64_t k_cos_base = cfg.offset_k_cos ? cfg.offset_k_cos : cfg.offset_q_cos;
-    const uint64_t k_sin_base = cfg.offset_k_sin ? cfg.offset_k_sin : cfg.offset_q_sin;
+    const bool explicit_k_rope = (cfg.offset_k_cos != 0 || cfg.offset_k_sin != 0);
+    const uint64_t k_cos_base = explicit_k_rope ? cfg.offset_k_cos : cfg.offset_q_cos;
+    const uint64_t k_sin_base = explicit_k_rope ? cfg.offset_k_sin : cfg.offset_q_sin;
+    const uint8_t tag_q = cfg.tag_q ? cfg.tag_q : cfg.tag_act;
+    const uint8_t tag_k = cfg.tag_k ? cfg.tag_k : cfg.tag_act;
+    const uint8_t tag_v = cfg.tag_v ? cfg.tag_v : cfg.tag_act;
+    const uint8_t tag_out = cfg.tag_out ? cfg.tag_out : cfg.tag_act;
+    const uint8_t tag_rope = cfg.tag_rope ? cfg.tag_rope : cfg.tag_dynamic;
 
     const auto sp = plan_joint_attention_scratch(S_q, S_kv, n_kv_heads, D, cfg.has_attn_mask);
     const uint32_t S_pad = sp.s_kv_pad;
@@ -1452,11 +1458,11 @@ uint32_t emit_joint_attention_4core(MultiCoreCmdBuffer& cmd_buf, const JointAtte
             const uint64_t kv_dst_off = head_kv_off + static_cast<uint64_t>(m_off) * D * 2ULL;
 
             // V -> V_scratch
-            st.emit_dma_tensor(make_s2l_2d(tm, D, v_stride, DmaFormat::Bf16, cfg.tag_act, cfg.offset_v + v_in_off, qk_bf));
+            st.emit_dma_tensor(make_s2l_2d(tm, D, v_stride, DmaFormat::Bf16, tag_v, cfg.offset_v + v_in_off, qk_bf));
             st.emit_dma_tensor(make_l2s_2d(tm, D, D, DmaFormat::Bf16, qk_bf, cfg.tag_act, cfg.offset_v_scratch + kv_dst_off));
 
             // K -> optional K-Norm -> optional RoPE -> K_scratch
-            st.emit_dma_tensor(make_s2l_2d(tm, D, k_stride, DmaFormat::Bf16, cfg.tag_act, cfg.offset_k + k_in_off, qk_bf));
+            st.emit_dma_tensor(make_s2l_2d(tm, D, k_stride, DmaFormat::Bf16, tag_k, cfg.offset_k + k_in_off, qk_bf));
             if (cfg.has_qk_norm || cfg.apply_rope) {
                 emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tm, D, qk_f32, qk_bf);
                 if (cfg.has_qk_norm) {
@@ -1464,8 +1470,8 @@ uint32_t emit_joint_attention_4core(MultiCoreCmdBuffer& cmd_buf, const JointAtte
                 }
                 if (cfg.apply_rope) {
                     const uint64_t cs_off = static_cast<uint64_t>(m_off) * half_R * 4ULL;
-                    st.emit_dma_tensor(make_s2l_2d(tm, half_R, half_R, DmaFormat::Fp32, cfg.tag_dynamic, k_cos_base + cs_off, cos_addr));
-                    st.emit_dma_tensor(make_s2l_2d(tm, half_R, half_R, DmaFormat::Fp32, cfg.tag_dynamic, k_sin_base + cs_off, sin_addr));
+                    st.emit_dma_tensor(make_s2l_2d(tm, half_R, half_R, DmaFormat::Fp32, tag_rope, k_cos_base + cs_off, cos_addr));
+                    st.emit_dma_tensor(make_s2l_2d(tm, half_R, half_R, DmaFormat::Fp32, tag_rope, k_sin_base + cs_off, sin_addr));
                     if (cfg.rope_interleaved) {
                         emit_lmem_interleaved_rope_fp32(st, tm, D, R, qk_f32, qk_rot, cos_addr, sin_addr, rope_t0, rope_t1);
                     } else if (neox_in_lmem) {
@@ -1503,7 +1509,7 @@ uint32_t emit_joint_attention_4core(MultiCoreCmdBuffer& cmd_buf, const JointAtte
             const uint64_t q_in_off = (static_cast<uint64_t>(q_off) * q_stride + static_cast<uint64_t>(qh) * D) * 2ULL;
             const uint64_t out_off = (static_cast<uint64_t>(q_off) * out_stride + static_cast<uint64_t>(qh) * D) * 2ULL;
 
-            st.emit_dma_tensor(make_s2l_2d(cur_bq, D, q_stride, DmaFormat::Bf16, cfg.tag_act, cfg.offset_q + q_in_off, qk_bf));
+            st.emit_dma_tensor(make_s2l_2d(cur_bq, D, q_stride, DmaFormat::Bf16, tag_q, cfg.offset_q + q_in_off, qk_bf));
             if (cfg.has_qk_norm || cfg.apply_rope) {
                 emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, cur_bq, D, qk_f32, qk_bf);
                 if (cfg.has_qk_norm) {
@@ -1511,8 +1517,8 @@ uint32_t emit_joint_attention_4core(MultiCoreCmdBuffer& cmd_buf, const JointAtte
                 }
                 if (cfg.apply_rope) {
                     const uint64_t cs_off = static_cast<uint64_t>(q_off) * half_R * 4ULL;
-                    st.emit_dma_tensor(make_s2l_2d(cur_bq, half_R, half_R, DmaFormat::Fp32, cfg.tag_dynamic, cfg.offset_q_cos + cs_off, cos_addr));
-                    st.emit_dma_tensor(make_s2l_2d(cur_bq, half_R, half_R, DmaFormat::Fp32, cfg.tag_dynamic, cfg.offset_q_sin + cs_off, sin_addr));
+                    st.emit_dma_tensor(make_s2l_2d(cur_bq, half_R, half_R, DmaFormat::Fp32, tag_rope, cfg.offset_q_cos + cs_off, cos_addr));
+                    st.emit_dma_tensor(make_s2l_2d(cur_bq, half_R, half_R, DmaFormat::Fp32, tag_rope, cfg.offset_q_sin + cs_off, sin_addr));
                     if (cfg.rope_interleaved) {
                         emit_lmem_interleaved_rope_fp32(st, cur_bq, D, R, qk_f32, qk_rot, cos_addr, sin_addr, rope_t0, rope_t1);
                     } else {
@@ -1589,7 +1595,7 @@ uint32_t emit_joint_attention_4core(MultiCoreCmdBuffer& cmd_buf, const JointAtte
             emit_ar_bcast_w(st, ArEuType::Mul, TiuPrec::Fp32, cur_bq, D, o_acc, o_acc, alpha);
             emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, cur_bq, D, pv_bf, o_acc);
             st.emit_dma_tensor(make_l2s_2d(cur_bq, D, out_stride, DmaFormat::Bf16,
-                                           pv_bf, cfg.tag_act, cfg.offset_out + out_off));
+                                           pv_bf, tag_out, cfg.offset_out + out_off));
         }
     };
 
@@ -2470,12 +2476,15 @@ uint32_t emit_resnet_block_2d_4core(MultiCoreCmdBuffer& cmd_buf, const ResNetBlo
         return static_cast<uint16_t>(0x18u + ((base_slot + step) % 20u));
     };
 
+    const uint8_t in_tag = cfg.tag_in ? cfg.tag_in : cfg.tag_act;
+    const uint8_t out_tag = cfg.tag_out ? cfg.tag_out : cfg.tag_act;
+
     // 1. GroupNorm1 + SiLU: in -> h1
     GroupNorm2dConfig n1 = cfg.norm1;
     n1.N = cfg.N; n1.C = cfg.IC; n1.H = cfg.H; n1.W = cfg.W;
     n1.num_groups = cfg.num_groups; n1.eps = cfg.eps;
     n1.post_act = DiffusionActKind::Silu;
-    n1.tag_input = cfg.tag_act; n1.offset_input = cfg.offset_in;
+    n1.tag_input = in_tag; n1.offset_input = cfg.offset_in;
     n1.tag_output = cfg.tag_act; n1.offset_output = cfg.offset_h1;
     n1.emit_end_barrier = true; n1.barrier_msg_id = stage_msg(1u);
     peak = std::max(peak, emit_groupnorm_2d_4core(cmd_buf, n1));
@@ -2510,6 +2519,7 @@ uint32_t emit_resnet_block_2d_4core(MultiCoreCmdBuffer& cmd_buf, const ResNetBlo
     peak = std::max(peak, emit_groupnorm_2d_4core(cmd_buf, n2));
 
     // 5. Optional 1x1 shortcut conv: in -> skip
+    uint8_t skip_tag = in_tag;
     uint64_t skip_off = cfg.offset_in;
     if (cfg.has_shortcut) {
         Conv2dConfig sc = cfg.shortcut;
@@ -2517,11 +2527,12 @@ uint32_t emit_resnet_block_2d_4core(MultiCoreCmdBuffer& cmd_buf, const ResNetBlo
         sc.KH = 1; sc.KW = 1; sc.stride_h = 1; sc.stride_w = 1;
         sc.pad_top = sc.pad_bottom = sc.pad_left = sc.pad_right = 0;
         sc.input_is_nchw = true; sc.output_is_nchw = true;
-        sc.tag_in = cfg.tag_act; sc.offset_in = cfg.offset_in;
+        sc.tag_in = in_tag; sc.offset_in = cfg.offset_in;
         sc.tag_out = cfg.tag_act; sc.offset_out = cfg.offset_skip;
         sc.fuse_residual = false; sc.post_act = DiffusionActKind::None;
         sc.emit_end_barrier = true; sc.barrier_msg_id = stage_msg(13u);
         peak = std::max(peak, emit_conv2d_4core(cmd_buf, sc));
+        skip_tag = cfg.tag_act;
         skip_off = cfg.offset_skip;
     }
 
@@ -2530,9 +2541,9 @@ uint32_t emit_resnet_block_2d_4core(MultiCoreCmdBuffer& cmd_buf, const ResNetBlo
     c2.N = cfg.N; c2.IH = cfg.H; c2.IW = cfg.W; c2.IC = cfg.OC; c2.OC = cfg.OC;
     c2.input_is_nchw = true; c2.output_is_nchw = true;
     c2.tag_in = cfg.tag_act; c2.offset_in = cfg.offset_h3;
-    c2.tag_out = cfg.tag_act; c2.offset_out = cfg.offset_out;
+    c2.tag_out = out_tag; c2.offset_out = cfg.offset_out;
     c2.fuse_residual = true;
-    c2.tag_residual = cfg.tag_act; c2.offset_residual = skip_off;
+    c2.tag_residual = skip_tag; c2.offset_residual = skip_off;
     c2.post_act = DiffusionActKind::None;
     c2.emit_end_barrier = cfg.emit_end_barrier; c2.barrier_msg_id = cfg.barrier_msg_id;
     peak = std::max(peak, emit_conv2d_4core(cmd_buf, c2));

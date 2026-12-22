@@ -169,6 +169,10 @@ struct JointAttentionConfig {
     uint32_t out_row_stride = 0;     // 0 = n_heads * head_dim
 
     uint8_t tag_act = 4;
+    uint8_t tag_q = 0;               // 0 -> reuse tag_act (enables address-independent Tag relocation)
+    uint8_t tag_k = 0;               // 0 -> reuse tag_act
+    uint8_t tag_v = 0;               // 0 -> reuse tag_act
+    uint8_t tag_out = 0;             // 0 -> reuse tag_act
     uint64_t offset_q = 0;           // [S_q, q_row_stride] BF16
     uint64_t offset_k = 0;           // [S_kv, k_row_stride] BF16
     uint64_t offset_v = 0;           // [S_kv, v_row_stride] BF16
@@ -183,6 +187,7 @@ struct JointAttentionConfig {
     uint32_t slot_k_norm_w = 0;
 
     uint8_t tag_dynamic = 10;
+    uint8_t tag_rope = 0;            // 0 -> reuse tag_dynamic
     uint64_t offset_q_cos = 0;       // [S_q, rot_dim/2] F32
     uint64_t offset_q_sin = 0;       // [S_q, rot_dim/2] F32
     uint64_t offset_k_cos = 0;       // [S_kv, rot_dim/2] F32 (0 -> reuse offset_q_cos)
@@ -432,6 +437,8 @@ struct ResNetBlock2dConfig {
     Conv2dConfig shortcut;
 
     uint8_t tag_act = 4;
+    uint8_t tag_in = 0;              // 0 = reuse tag_act
+    uint8_t tag_out = 0;             // 0 = reuse tag_act
     uint8_t tag_temb = 10;
     uint64_t offset_in = 0;          // [N, IC, H, W] BF16
     uint64_t offset_h1 = 0;          // [N, IC, H, W] BF16 (GN1+SiLU out)
