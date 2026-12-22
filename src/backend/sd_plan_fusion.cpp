@@ -591,6 +591,71 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
         seg.owned_nodes.erase(std::unique(seg.owned_nodes.begin(), seg.owned_nodes.end()), seg.owned_nodes.end());
         seg.last_node_idx = seg.owned_nodes.back();
     };
+    // Verify that deferring all nodes in `cand_owned` to `cand_owned.back()` is safe against
+    // any intervening unowned node `k` (both topological consumer inversions and ggml_gallocr
+    // buffer reuse clobbering an external input before the merged segment executes).
+    auto is_merge_safe = [&](const std::vector<int>& cand_owned, const ggml_tensor* seg_out) -> bool {
+        if (cand_owned.size() <= 1) return true;
+        std::vector<int> sorted = cand_owned;
+        std::sort(sorted.begin(), sorted.end());
+        sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+        const int first = sorted.front();
+        const int last = sorted.back();
+        if (last - first + 1 == static_cast<int>(sorted.size())) return true; // Contiguous: zero intervening nodes
+
+        std::unordered_set<int> own_set(sorted.begin(), sorted.end());
+        std::unordered_set<const ggml_tensor*> own_ptrs;
+        struct ExtInput {
+            const ggml_tensor* tensor;
+            const ggml_tensor* base;
+            int prod_idx;
+        };
+        std::vector<ExtInput> ext_inputs;
+        own_ptrs.reserve(sorted.size() * 2u);
+        for (int oi : sorted) own_ptrs.insert(ggml_graph_node(cgraph, oi));
+        for (int oi : sorted) {
+            const ggml_tensor* on = ggml_graph_node(cgraph, oi);
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                const ggml_tensor* src = on->src[s];
+                if (!src || own_ptrs.count(src)) continue;
+                if (src->buffer && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) continue;
+                const ggml_tensor* base = src;
+                while (base->view_src) base = base->view_src;
+                int pidx = std::max(node_index(src), node_index(base));
+                ext_inputs.push_back({src, base, pidx});
+            }
+        }
+
+        for (int k = first + 1; k < last; ++k) {
+            if (own_set.count(k)) continue;
+            const ggml_tensor* kn = ggml_graph_node(cgraph, k);
+            // 1. No intervening node may read an internal (non-output) node of the merged segment.
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                const ggml_tensor* src = kn->src[s];
+                if (src && src != seg_out && own_ptrs.count(src)) return false;
+            }
+            // 2. Skip pure metadata views that do not write memory.
+            if (kn->op == GGML_OP_NONE || kn->op == GGML_OP_VIEW || kn->op == GGML_OP_RESHAPE ||
+                kn->op == GGML_OP_PERMUTE || kn->op == GGML_OP_TRANSPOSE) {
+                continue;
+            }
+            // 3. No intervening compute node executing AFTER an external input's producer may
+            //    overwrite that external input's GGML buffer.
+            if (!kn->data) continue;
+            const uintptr_t k_lo = reinterpret_cast<uintptr_t>(kn->data);
+            const uintptr_t k_hi = k_lo + ggml_nbytes(kn);
+            for (const auto& ext : ext_inputs) {
+                if (kn == ext.tensor || kn == ext.base || k <= ext.prod_idx) continue;
+                const ggml_tensor* inp = ext.tensor;
+                if (!inp->data) continue;
+                if (kn->buffer && inp->buffer && kn->buffer != inp->buffer) continue;
+                const uintptr_t i_lo = reinterpret_cast<uintptr_t>(inp->data);
+                const uintptr_t i_hi = i_lo + ggml_nbytes(inp);
+                if (k_lo < i_hi && i_lo < k_hi) return false;
+            }
+        }
+        return true;
+    };
 
     // 1. Merge FusedResNet2D (GN1+SiLU -> Conv1 [+temb] -> GN2+SiLU -> Conv2 + skip/shortcut)
     for (size_t s2 = 0; s2 < raw_segs.size(); ++s2) {
@@ -717,12 +782,13 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
         if (s_sc < raw_segs.size()) append_owned_sorted(rn.owned_nodes, raw_segs[s_sc].owned_nodes);
         if (s_res_add < raw_segs.size()) {
             append_owned_sorted(rn.owned_nodes, raw_segs[s_res_add].owned_nodes);
-            merged[s_res_add] = 1u;
         } else {
             rn.owned_nodes.push_back(res_add_idx);
         }
+        if (!is_merge_safe(rn.owned_nodes, rn.output)) continue;
         finalize_owned(rn);
 
+        if (s_res_add < raw_segs.size()) merged[s_res_add] = 1u;
         merged[s_gn1] = merged[s_c1] = merged[s_gn2] = merged[s2] = 1u;
         if (s_sc < raw_segs.size()) merged[s_sc] = 1u;
         out.push_back(std::move(rn));
@@ -756,6 +822,7 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
                     append_owned_sorted(f.owned_nodes, lg.owned_nodes);
                     append_owned_sorted(f.owned_nodes, lu.owned_nodes);
                     append_owned_sorted(f.owned_nodes, glu.owned_nodes);
+                    if (!is_merge_safe(f.owned_nodes, f.output)) continue;
                     merged[it_g->second] = merged[it_u->second] = merged[sg] = 1u;
 
                     // Also absorb feeding AdaLNZero if its ONLY 2 consumers are lg and lu!
@@ -764,16 +831,20 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
                         raw_segs[it_a->second].kind == SdGraphSegment::Kind::AdaLNZero &&
                         uses[raw_segs[it_a->second].output] == 2) {
                         const auto& ad = raw_segs[it_a->second];
-                        f.kind = SdGraphSegment::Kind::FusedAdaLnDualLinearGlu;
-                        f.input = ad.input;
-                        f.adaln_rms = ad.adaln_rms;
-                        f.eps = ad.eps;
-                        f.adaln_norm_w = ad.adaln_norm_w;
-                        f.adaln_norm_b = ad.adaln_norm_b;
-                        f.adaln_scale = ad.adaln_scale;
-                        f.adaln_shift = ad.adaln_shift;
-                        append_owned_sorted(f.owned_nodes, ad.owned_nodes);
-                        merged[it_a->second] = 1u;
+                        std::vector<int> cand_owned = f.owned_nodes;
+                        append_owned_sorted(cand_owned, ad.owned_nodes);
+                        if (is_merge_safe(cand_owned, f.output)) {
+                            f.kind = SdGraphSegment::Kind::FusedAdaLnDualLinearGlu;
+                            f.input = ad.input;
+                            f.adaln_rms = ad.adaln_rms;
+                            f.eps = ad.eps;
+                            f.adaln_norm_w = ad.adaln_norm_w;
+                            f.adaln_norm_b = ad.adaln_norm_b;
+                            f.adaln_scale = ad.adaln_scale;
+                            f.adaln_shift = ad.adaln_shift;
+                            f.owned_nodes = std::move(cand_owned);
+                            merged[it_a->second] = 1u;
+                        }
                     }
                     finalize_owned(f);
                     out.push_back(std::move(f));
@@ -797,6 +868,7 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
                 f.glu_swapped = glu.glu_swapped;
                 append_owned_sorted(f.owned_nodes, lin.owned_nodes);
                 append_owned_sorted(f.owned_nodes, glu.owned_nodes);
+                if (!is_merge_safe(f.owned_nodes, f.output)) continue;
                 finalize_owned(f);
                 merged[it_l->second] = merged[sg] = 1u;
                 out.push_back(std::move(f));
@@ -832,6 +904,7 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
         append_owned_sorted(f.owned_nodes, lin.owned_nodes);
         append_owned_sorted(f.owned_nodes, nm.owned_nodes);
         append_owned_sorted(f.owned_nodes, gr.owned_nodes);
+        if (!is_merge_safe(f.owned_nodes, f.output)) continue;
         finalize_owned(f);
         merged[it_l->second] = merged[it_n->second] = merged[sgr] = 1u;
         out.push_back(std::move(f));
@@ -860,6 +933,7 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
         f.adaln_shift = ad.adaln_shift;
         append_owned_sorted(f.owned_nodes, ad.owned_nodes);
         append_owned_sorted(f.owned_nodes, lin.owned_nodes);
+        if (!is_merge_safe(f.owned_nodes, f.output)) continue;
         finalize_owned(f);
         merged[it_a->second] = merged[sl] = 1u;
         out.push_back(std::move(f));
@@ -898,6 +972,7 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
         f.lin_residual = res_t;
         append_owned_sorted(f.owned_nodes, lin.owned_nodes);
         append_owned_sorted(f.owned_nodes, add.owned_nodes);
+        if (!is_merge_safe(f.owned_nodes, f.output)) continue;
         finalize_owned(f);
         merged[s_lin] = merged[se] = 1u;
         out.push_back(std::move(f));

@@ -110,6 +110,20 @@ bool try_execute_diffusion_2d_graph(BackendContext& ctx, ggml_cgraph* cgraph, gg
                      segs.size(), n_nodes);
     }
 
+#ifndef CV84X6_ENABLE_BMLIB
+    // On Host builds without BMLib hardware, execute every node in original GGML topological
+    // order so ggml_gallocr buffer reuse lifetimes are never violated by segment deferral.
+    for (int i = 0; i < n_nodes; ++i) {
+        st.stats.cpu_fallback_ops++;
+        auto fst = execute_fallback_node(ctx.stats, ggml_graph_node(cgraph, i));
+        if (fst != GGML_STATUS_SUCCESS) {
+            out_status = fst;
+            return true;
+        }
+    }
+    out_status = GGML_STATUS_SUCCESS;
+    return true;
+#else
     std::vector<int> owner(static_cast<size_t>(n_nodes), -1);
     for (size_t s = 0; s < segs.size(); ++s) {
         for (int idx : segs[s].owned_nodes) {
@@ -117,25 +131,20 @@ bool try_execute_diffusion_2d_graph(BackendContext& ctx, ggml_cgraph* cgraph, gg
         }
     }
 
-#ifdef CV84X6_ENABLE_BMLIB
     BareRuntime* rt = ctx.dev_ctx->ensure_runtime();
     if (!rt) return false;
     AsyncScopeGuard async_guard(*rt);
     ResidentBf16Pool pool(*rt, st, cgraph, owner, segs, ctx.opt_mmap_ion);
-#endif
 
     std::unordered_map<int, uint64_t> fb_by_op;
     for (int i = 0; i < n_nodes; ++i) {
-#ifdef CV84X6_ENABLE_BMLIB
         pool.set_node_index(i);
-#endif
         const int seg_id = owner[static_cast<size_t>(i)];
         if (seg_id >= 0) {
             const auto& seg = segs[static_cast<size_t>(seg_id)];
             if (i != seg.last_node_idx) continue;
             if (seg.output && !(seg.output->flags & GGML_TENSOR_FLAG_COMPUTE)) continue;
             bool ok = false;
-#ifdef CV84X6_ENABLE_BMLIB
             try {
                 ok = execute_sd_segment_npu(ctx, st, pool, seg);
             } catch (const std::invalid_argument& e) {
@@ -150,7 +159,6 @@ bool try_execute_diffusion_2d_graph(BackendContext& ctx, ggml_cgraph* cgraph, gg
                 out_status = GGML_STATUS_FAILED;
                 return true;
             }
-#endif
             if (!ok) {
                 if (ctx.debug && st.stats.graphs_matched <= 4) {
                     std::fprintf(stderr, "[cv84x6-sd] NPU segment returned false: kind=%d out=%s ne=[%lld,%lld,%lld,%lld]\n",
@@ -163,15 +171,11 @@ bool try_execute_diffusion_2d_graph(BackendContext& ctx, ggml_cgraph* cgraph, gg
                 }
                 for (int oi : seg.owned_nodes) {
                     ggml_tensor* node = ggml_graph_node(cgraph, oi);
-#ifdef CV84X6_ENABLE_BMLIB
                     pool.before_cpu_fallback(node);
-#endif
                     st.stats.cpu_fallback_ops++;
                     if (ctx.debug) fb_by_op[static_cast<int>(node->op)]++;
                     auto fst = execute_fallback_node(ctx.stats, node);
-#ifdef CV84X6_ENABLE_BMLIB
                     pool.after_cpu_fallback(node);
-#endif
                     if (fst != GGML_STATUS_SUCCESS) {
                         out_status = fst;
                         return true;
@@ -180,18 +184,14 @@ bool try_execute_diffusion_2d_graph(BackendContext& ctx, ggml_cgraph* cgraph, gg
             }
         } else {
             ggml_tensor* node = ggml_graph_node(cgraph, i);
-#ifdef CV84X6_ENABLE_BMLIB
             if (pool.try_propagate_alias(node)) {
                 continue;
             }
             pool.before_cpu_fallback(node);
-#endif
             st.stats.cpu_fallback_ops++;
             if (ctx.debug) fb_by_op[static_cast<int>(node->op)]++;
             auto fst = execute_fallback_node(ctx.stats, node);
-#ifdef CV84X6_ENABLE_BMLIB
             pool.after_cpu_fallback(node);
-#endif
             if (fst != GGML_STATUS_SUCCESS) {
                 out_status = fst;
                 return true;
@@ -208,13 +208,12 @@ bool try_execute_diffusion_2d_graph(BackendContext& ctx, ggml_cgraph* cgraph, gg
         std::fprintf(stderr, "\n");
     }
 
-#ifdef CV84X6_ENABLE_BMLIB
     pool.finalize_graph();
     async_guard.dismiss();
-#endif
 
     out_status = GGML_STATUS_SUCCESS;
     return true;
+#endif
 }
 
 } // namespace cv84x6::backend::sd_exec
