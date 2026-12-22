@@ -180,6 +180,8 @@ jobs:
             echo "${var}=${!var}" >> "${GITHUB_ENV}"
             echo "${var}=${!var}" >> "${GITHUB_OUTPUT}"
           done
+          SAFE_REF_NAME="$(printf '%s' "${GITHUB_REF_NAME}" | tr -c 'A-Za-z0-9._-' '-')"
+          echo "ARTIFACT_REF_NAME=${SAFE_REF_NAME}" >> "${GITHUB_OUTPUT}"
 
       - name: Reject overwrite of existing published release
         if: github.ref_type == 'tag'
@@ -579,7 +581,7 @@ jobs:
       - name: Upload unified .deb and SHA256SUMS workflow artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: cv84x6-gguf-jit-deb-${{ github.ref_name }}
+          name: cv84x6-gguf-jit-deb-${{ steps.upstream.outputs.ARTIFACT_REF_NAME }}
           path: |
             out/deb/*.deb
             out/deb/SHA256SUMS
