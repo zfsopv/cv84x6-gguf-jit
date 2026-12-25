@@ -1856,18 +1856,118 @@ SimExecResult SimIsaExecutor::execute_single_chip(
     const size_t n_groups = req.cmd_groups[0].size();
     std::array<uint64_t, kCoreNum> bdc_off{};
     std::array<uint64_t, kCoreNum> gdma_off{};
-    std::vector<uint8_t> l2_sram(kL2SramSizeBytes, 0xCC);
-    std::array<CoreLmem, kCoreNum> lmems;
-    std::array<CoreScratch, kCoreNum> scratches;
+    const bool timing_only = (exec_mode_ == SimExecMode::TimingOnly);
+    std::vector<uint8_t> l2_sram;
+    std::unique_ptr<std::array<CoreLmem, kCoreNum>> lmems_ptr;
+    std::unique_ptr<std::array<CoreScratch, kCoreNum>> scratches_ptr;
+    if (!timing_only) {
+        l2_sram.assign(kL2SramSizeBytes, 0xCC);
+        lmems_ptr = std::make_unique<std::array<CoreLmem, kCoreNum>>();
+        scratches_ptr = std::make_unique<std::array<CoreScratch, kCoreNum>>();
+    }
     SimCudaBackend* eff_cuda = (exec_mode_ == SimExecMode::FullCuda && cuda_ && cuda_->is_active())
                                    ? cuda_
                                    : nullptr;
 
+    // Synthesize valid balanced MoE router outputs on Tag 11 in TimingOnly mode
+    // purely from decoded GDMA descriptor geometry (zero model-name hardcoding).
+    auto synth_timing_only_router_tag11 =
+        [&](const std::array<const std::vector<SimDecodedGdma>*, kCoreNum>& gptrs) {
+            static std::atomic<uint64_t> s_timing_router_seq{1ULL};
+            constexpr uint8_t kRouterTag = 11u;
+            if (!tags.valid[kRouterTag]) return;
+            uint32_t iota_e = 0u;
+            uint32_t row_w = 0u;
+            uint64_t max_end_bytes = 0u;
+            bool saw_write = false;
+            for (uint32_t c = 0; c < nc; ++c) {
+                if (!gptrs[c]) continue;
+                for (const auto& gd : *gptrs[c]) {
+                    if (gd.kind != SimGdmaKind::Tensor) continue;
+                    const auto& t = gd.tensor;
+                    const uint8_t st = extract_tag(t.src_addr);
+                    const uint8_t dt = extract_tag(t.dst_addr);
+                    if (st == kRouterTag && t.src_data_format == DmaFormat::Int32 &&
+                        extract_offset(t.src_addr) > 0 && t.src_wsize >= 8u) {
+                        iota_e = std::max<uint32_t>(iota_e, t.src_wsize);
+                    }
+                    if (dt == kRouterTag &&
+                        (t.src_data_format == DmaFormat::Int32 || t.src_data_format == DmaFormat::Fp32)) {
+                        saw_write = true;
+                        const uint64_t off_b = extract_offset(t.dst_addr);
+                        const uint32_t w = std::max<uint32_t>(1u, t.dst_wsize);
+                        const uint32_t rows = std::max<uint32_t>(
+                            1u, static_cast<uint32_t>(t.dst_nsize) * t.dst_csize * t.dst_hsize);
+                        const uint64_t stride_b =
+                            (t.stride_enable && t.dst_cstride >= w)
+                                ? static_cast<uint64_t>(t.dst_cstride) * 4ULL
+                                : static_cast<uint64_t>(w) * 4ULL;
+                        row_w = std::max<uint32_t>(row_w, w);
+                        max_end_bytes = std::max<uint64_t>(max_end_bytes, off_b + static_cast<uint64_t>(rows) * stride_b);
+                    }
+                }
+            }
+            if (!saw_write || row_w == 0u || max_end_bytes == 0u) return;
+
+            uint8_t* dst = nullptr;
+            std::string dummy_err;
+            if (!tags.resolve_ion(ion, kRouterTag, 0ULL, static_cast<size_t>(max_end_bytes), true, dst, dummy_err)) {
+                return;
+            }
+            uint64_t rng = s_timing_router_seq.fetch_add(1ULL, std::memory_order_relaxed) *
+                           0x9e3779b97f4a7c15ULL;
+            auto next_u64 = [&]() -> uint64_t {
+                rng += 0x9e3779b97f4a7c15ULL;
+                uint64_t z = rng;
+                z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+                return z ^ (z >> 31);
+            };
+
+            if (iota_e >= 8u && (row_w & 1u) == 1u && row_w <= 33u) {
+                const uint32_t K = (row_w - 1u) / 2u;
+                const uint64_t row_bytes = static_cast<uint64_t>(row_w) * 4ULL;
+                const uint64_t n_rows = max_end_bytes / row_bytes;
+                std::vector<uint32_t> picked(K);
+                for (uint64_t r = 0; r < n_rows; ++r) {
+                    for (uint32_t j = 0; j < K; ++j) {
+                        uint32_t cand = static_cast<uint32_t>(next_u64() % iota_e);
+                        for (uint32_t tries = 0; tries < iota_e; ++tries) {
+                            bool dup = false;
+                            for (uint32_t p = 0; p < j; ++p) {
+                                if (picked[p] == cand) { dup = true; break; }
+                            }
+                            if (!dup) break;
+                            cand = (cand + 1u) % iota_e;
+                        }
+                        picked[j] = cand;
+                    }
+                    auto* base_u32 = reinterpret_cast<uint32_t*>(dst + r * row_bytes);
+                    auto* base_f32 = reinterpret_cast<float*>(dst + r * row_bytes);
+                    float wsum = 0.0f;
+                    for (uint32_t j = 0; j < K; ++j) {
+                        base_u32[j] = picked[j];
+                        const float w = (1.0f / static_cast<float>(K)) *
+                                        (1.0f - 0.01f * static_cast<float>(j));
+                        base_f32[K + j] = w;
+                        wsum += w;
+                    }
+                    base_f32[2u * K] = wsum;
+                }
+            } else {
+                const uint64_t n_floats = max_end_bytes / 4ULL;
+                auto* fptr = reinterpret_cast<float*>(dst);
+                for (uint64_t i = 0; i < n_floats; ++i) {
+                    fptr[i] = 0.05f + static_cast<float>(next_u64() & 0xFFFFu) * (0.90f / 65535.0f);
+                }
+            }
+        };
+
     for (size_t g = 0; g < n_groups; ++g) {
         std::array<std::shared_ptr<const std::vector<SimDecodedBdc>>, kCoreNum> bdc_sp;
         std::array<std::shared_ptr<const std::vector<SimDecodedGdma>>, kCoreNum> gdma_sp;
-        std::array<std::vector<SimDecodedBdc>, kCoreNum> bdc_copy_for_timing;
-        std::array<std::vector<SimDecodedGdma>, kCoreNum> gdma_copy_for_timing;
+        std::array<const std::vector<SimDecodedBdc>*, kCoreNum> bdc_ptrs{};
+        std::array<const std::vector<SimDecodedGdma>*, kCoreNum> gdma_ptrs{};
 
         for (uint32_t c = 0; c < nc; ++c) {
             const auto& cg = req.cmd_groups[c][g];
@@ -1884,15 +1984,13 @@ SimExecResult SimIsaExecutor::execute_single_chip(
             }
             bdc_off[c] += cg.bdc_cmd_bytes;
             gdma_off[c] += cg.gdma_cmd_bytes;
-            if (timing_) {
-                bdc_copy_for_timing[c] = *bdc_sp[c];
-                gdma_copy_for_timing[c] = *gdma_sp[c];
-            }
+            bdc_ptrs[c] = bdc_sp[c].get();
+            gdma_ptrs[c] = gdma_sp[c].get();
         }
 
         if (timing_) {
-            const LaunchTimingSample smp = timing_->simulate_single_chip_launch(
-                dev_id, nc, bdc_copy_for_timing, gdma_copy_for_timing, 1u);
+            const LaunchTimingSample smp = timing_->simulate_single_chip_launch_ptrs(
+                dev_id, nc, bdc_ptrs, gdma_ptrs, 1u);
             if (g == 0) {
                 res.timing = smp;
             } else {
@@ -1906,16 +2004,31 @@ SimExecResult SimIsaExecutor::execute_single_chip(
                 res.timing.ddr_bytes += smp.ddr_bytes;
                 res.timing.l2_bytes += smp.l2_bytes;
                 res.timing.tiu_flops += smp.tiu_flops;
+                res.timing.mm2_flops += smp.mm2_flops;
+                res.timing.max_mm2_m = std::max(res.timing.max_mm2_m, smp.max_mm2_m);
+                if (smp.min_mm2_m > 0u) {
+                    res.timing.min_mm2_m = (res.timing.min_mm2_m == 0u)
+                                               ? smp.min_mm2_m
+                                               : std::min(res.timing.min_mm2_m, smp.min_mm2_m);
+                }
+                if (smp.phase == SimPhaseKind::Prefill) {
+                    res.timing.phase = SimPhaseKind::Prefill;
+                    res.timing.inferred_tokens = std::max(res.timing.inferred_tokens, smp.inferred_tokens);
+                }
             }
         }
 
-        if (exec_mode_ == SimExecMode::TimingOnly) {
+        if (timing_only) {
+            synth_timing_only_router_tag11(gdma_ptrs);
             for (uint32_t c = 0; c < nc; ++c) {
                 res.stats.bdc_executed += bdc_sp[c]->size();
                 res.stats.gdma_executed += gdma_sp[c]->size();
             }
             continue;
         }
+
+        auto& lmems = *lmems_ptr;
+        auto& scratches = *scratches_ptr;
 
         if (poison_lmem_) {
             for (uint32_t c = 0; c < nc; ++c) lmems[c].poison();
@@ -2076,6 +2189,138 @@ SimExecResult SimIsaExecutor::execute_multi_chip_sccl(
     }
     const uint32_t nc = reqs[0].num_cores;
 
+    if (exec_mode_ == SimExecMode::TimingOnly) {
+        std::vector<std::array<std::vector<SimDecodedBdc>, kCoreNum>> timing_bdc(nr);
+        std::vector<std::array<std::vector<SimDecodedGdma>, kCoreNum>> timing_gdma(nr);
+        std::vector<std::vector<SimDecodedCdma>> timing_cdma(nr);
+        static std::atomic<uint64_t> s_mc_router_seq{1ULL};
+        const uint64_t step_seed = s_mc_router_seq.fetch_add(1ULL, std::memory_order_relaxed);
+        for (size_t r = 0; r < nr; ++r) {
+            TagAddressTable rtags;
+            if (!rtags.build(reqs[r], *ions[r], res.error)) return res;
+            for (uint32_t c = 0; c < nc; ++c) {
+                const auto& cg = reqs[r].cmd_groups[c][0];
+                std::string derr;
+                auto bsp = caches[r]->get_or_decode_bdc(*ions[r], reqs[r].bdc_cmd_addrs[c], cg.bdc_cmd_bytes, derr);
+                if (!bsp) {
+                    res.error = "Rank" + std::to_string(r) + " Core" + std::to_string(c) + " BDC: " + derr;
+                    return res;
+                }
+                auto gsp = caches[r]->get_or_decode_gdma(*ions[r], reqs[r].gdma_cmd_addrs[c], cg.gdma_cmd_bytes, derr);
+                if (!gsp) {
+                    res.error = "Rank" + std::to_string(r) + " Core" + std::to_string(c) + " GDMA: " + derr;
+                    return res;
+                }
+                timing_bdc[r][c] = *bsp;
+                timing_gdma[r][c] = *gsp;
+            }
+            if (reqs[r].cdma_cmd_nums[0] > 0u) {
+                uint8_t* cptr = nullptr;
+                const size_t est_bytes = align_up_sz(static_cast<size_t>(reqs[r].cdma_cmd_nums[0]) * 48u + 128u, 128u);
+                std::string cerr;
+                size_t probe = est_bytes;
+                while (probe >= 128u && !ions[r]->resolve(reqs[r].cdma_cmd_addrs[0], probe, false, cptr, nullptr, cerr)) {
+                    probe -= 128u;
+                }
+                if (!cptr) {
+                    res.error = "Rank" + std::to_string(r) + " CDMA buffer resolve: " + cerr;
+                    return res;
+                }
+                if (!decode_sim_cdma_stream(cptr, probe, reqs[r].cdma_cmd_nums[0], timing_cdma[r], &cerr)) {
+                    res.error = "Rank" + std::to_string(r) + " CDMA decode: " + cerr;
+                    return res;
+                }
+            }
+            // Synthesize identical balanced Tag 11 MoE router outputs across all TP ranks
+            constexpr uint8_t kRouterTag = 11u;
+            if (rtags.valid[kRouterTag]) {
+                uint32_t iota_e = 0u, row_w = 0u;
+                uint64_t max_end_bytes = 0u;
+                bool saw_write = false;
+                for (uint32_t c = 0; c < nc; ++c) {
+                    for (const auto& gd : timing_gdma[r][c]) {
+                        if (gd.kind != SimGdmaKind::Tensor) continue;
+                        const auto& t = gd.tensor;
+                        if (extract_tag(t.src_addr) == kRouterTag && t.src_data_format == DmaFormat::Int32 &&
+                            extract_offset(t.src_addr) > 0 && t.src_wsize >= 8u) {
+                            iota_e = std::max<uint32_t>(iota_e, t.src_wsize);
+                        }
+                        if (extract_tag(t.dst_addr) == kRouterTag &&
+                            (t.src_data_format == DmaFormat::Int32 || t.src_data_format == DmaFormat::Fp32)) {
+                            saw_write = true;
+                            const uint64_t off_b = extract_offset(t.dst_addr);
+                            const uint32_t w = std::max<uint32_t>(1u, t.dst_wsize);
+                            const uint32_t rows = std::max<uint32_t>(
+                                1u, static_cast<uint32_t>(t.dst_nsize) * t.dst_csize * t.dst_hsize);
+                            const uint64_t stride_b =
+                                (t.stride_enable && t.dst_cstride >= w)
+                                    ? static_cast<uint64_t>(t.dst_cstride) * 4ULL
+                                    : static_cast<uint64_t>(w) * 4ULL;
+                            row_w = std::max<uint32_t>(row_w, w);
+                            max_end_bytes = std::max<uint64_t>(max_end_bytes, off_b + static_cast<uint64_t>(rows) * stride_b);
+                        }
+                    }
+                }
+                uint8_t* dst = nullptr;
+                std::string dummy_err;
+                if (saw_write && row_w > 0u && max_end_bytes > 0u &&
+                    rtags.resolve_ion(*ions[r], kRouterTag, 0ULL, static_cast<size_t>(max_end_bytes), true, dst, dummy_err)) {
+                    uint64_t rng = step_seed * 0x9e3779b97f4a7c15ULL;
+                    auto next_u64 = [&]() -> uint64_t {
+                        rng += 0x9e3779b97f4a7c15ULL;
+                        uint64_t z = rng;
+                        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+                        return z ^ (z >> 31);
+                    };
+                    if (iota_e >= 8u && (row_w & 1u) == 1u && row_w <= 33u) {
+                        const uint32_t K = (row_w - 1u) / 2u;
+                        const uint64_t row_bytes = static_cast<uint64_t>(row_w) * 4ULL;
+                        const uint64_t n_rows = max_end_bytes / row_bytes;
+                        std::vector<uint32_t> picked(K);
+                        for (uint64_t row = 0; row < n_rows; ++row) {
+                            for (uint32_t j = 0; j < K; ++j) {
+                                uint32_t cand = static_cast<uint32_t>(next_u64() % iota_e);
+                                for (uint32_t tries = 0; tries < iota_e; ++tries) {
+                                    bool dup = false;
+                                    for (uint32_t p = 0; p < j; ++p) {
+                                        if (picked[p] == cand) { dup = true; break; }
+                                    }
+                                    if (!dup) break;
+                                    cand = (cand + 1u) % iota_e;
+                                }
+                                picked[j] = cand;
+                            }
+                            auto* base_u32 = reinterpret_cast<uint32_t*>(dst + row * row_bytes);
+                            auto* base_f32 = reinterpret_cast<float*>(dst + row * row_bytes);
+                            float wsum = 0.0f;
+                            for (uint32_t j = 0; j < K; ++j) {
+                                base_u32[j] = picked[j];
+                                const float w = (1.0f / static_cast<float>(K)) * (1.0f - 0.01f * static_cast<float>(j));
+                                base_f32[K + j] = w;
+                                wsum += w;
+                            }
+                            base_f32[2u * K] = wsum;
+                        }
+                    } else {
+                        const uint64_t n_floats = max_end_bytes / 4ULL;
+                        auto* fptr = reinterpret_cast<float*>(dst);
+                        for (uint64_t i = 0; i < n_floats; ++i) {
+                            fptr[i] = 0.05f + static_cast<float>(next_u64() & 0xFFFFu) * (0.90f / 65535.0f);
+                        }
+                    }
+                }
+            }
+        }
+        if (timing_) {
+            res.timing = timing_->simulate_multi_chip_launch(static_cast<uint32_t>(nr), nc,
+                                                             timing_bdc, timing_gdma, timing_cdma);
+            timing_->commit_sample(res.timing);
+        }
+        res.ok = true;
+        return res;
+    }
+
     struct RankState {
         TagAddressTable tags;
         std::array<std::vector<SimDecodedBdc>, kCoreNum> bdc;
@@ -2168,6 +2413,91 @@ SimExecResult SimIsaExecutor::execute_multi_chip_sccl(
                                    ? cuda_
                                    : nullptr;
 
+    const bool is_quad_cascade_topo =
+        (nr == 4u && timing_ != nullptr && timing_->topology().kind == SimTopoKind::QuadPcieCascade);
+    std::array<uint32_t, 4> cascade_round = {0u, 0u, 0u, 0u};
+
+    auto at_send_recv = [&](size_t r) -> bool {
+        return ranks[r].cdma_pc + 1u < ranks[r].cdma.size() &&
+               ranks[r].cdma[ranks[r].cdma_pc].kind == SimCdmaKind::Send &&
+               ranks[r].cdma[ranks[r].cdma_pc + 1u].kind == SimCdmaKind::Recv;
+    };
+
+    auto apply_cdma_recv = [&](size_t dst_r, const std::vector<uint8_t>& tx_bytes, std::string& err) -> bool {
+        const auto& rc = ranks[dst_r].cdma[ranks[dst_r].cdma_pc + 1u].recv;
+        const size_t elem_b = sim_dma_format_bits(rc.dst_data_format) / 8u;
+        const size_t nb = static_cast<size_t>(rc.n_elems) * elem_b;
+        if (tx_bytes.size() != nb) {
+            err = "CDMA Send/Recv byte mismatch across ranks";
+            return false;
+        }
+        uint8_t* dp = nullptr;
+        const uint8_t dtag = extract_tag(rc.dst_addr);
+        if (dtag == 0u && rc.dst_addr >= kL2SramBaseAddr &&
+            (rc.dst_addr - kL2SramBaseAddr) + nb <= ranks[dst_r].l2_sram.size()) {
+            dp = ranks[dst_r].l2_sram.data() + static_cast<size_t>(rc.dst_addr - kL2SramBaseAddr);
+        } else {
+            if (!ranks[dst_r].tags.resolve_ion(*ions[dst_r], dtag, extract_offset(rc.dst_addr), nb, true, dp, err)) {
+                err = "Rank" + std::to_string(dst_r) + " CDMA Recv OOB: " + err;
+                return false;
+            }
+        }
+
+        const bool is_bf16 = (rc.dst_data_format == DmaFormat::Bf16);
+        const bool is_f32 = (rc.dst_data_format == DmaFormat::Fp32);
+        if (eff_cuda && (is_bf16 || is_f32) && rc.n_elems >= 4096u) {
+            std::string cerr;
+            if (!eff_cuda->run_cdma_allreduce(dp, tx_bytes.data(), rc.n_elems,
+                                              rc.reduce_op, is_bf16, &cerr)) {
+                err = "CUDA CDMA AllReduce failed: " + cerr;
+                return false;
+            }
+            res.stats.cuda_offloads++;
+        } else if (rc.reduce_op == CdmaReduceOp::Nop) {
+            std::memcpy(dp, tx_bytes.data(), nb);
+        } else if (is_bf16) {
+            auto* d16 = reinterpret_cast<uint16_t*>(dp);
+            const auto* s16 = reinterpret_cast<const uint16_t*>(tx_bytes.data());
+            for (uint32_t i = 0; i < rc.n_elems; ++i) {
+                const float a = bf16_to_f32(d16[i]);
+                const float b = bf16_to_f32(s16[i]);
+                float v = a;
+                if (rc.reduce_op == CdmaReduceOp::Add) v = a + b;
+                else if (rc.reduce_op == CdmaReduceOp::Max) v = std::max(a, b);
+                else if (rc.reduce_op == CdmaReduceOp::Min) v = std::min(a, b);
+                else if (rc.reduce_op == CdmaReduceOp::Mul) v = a * b;
+                d16[i] = f32_to_bf16(v);
+            }
+        } else if (is_f32) {
+            auto* df = reinterpret_cast<float*>(dp);
+            const auto* sf = reinterpret_cast<const float*>(tx_bytes.data());
+            for (uint32_t i = 0; i < rc.n_elems; ++i) {
+                if (rc.reduce_op == CdmaReduceOp::Add) df[i] += sf[i];
+                else if (rc.reduce_op == CdmaReduceOp::Max) df[i] = std::max(df[i], sf[i]);
+                else if (rc.reduce_op == CdmaReduceOp::Min) df[i] = std::min(df[i], sf[i]);
+                else if (rc.reduce_op == CdmaReduceOp::Mul) df[i] *= sf[i];
+            }
+        } else {
+            std::memcpy(dp, tx_bytes.data(), nb);
+        }
+        return true;
+    };
+
+    auto snapshot_cdma_send = [&](size_t r, std::vector<uint8_t>& out_buf, std::string& err) -> bool {
+        const auto& s = ranks[r].cdma[ranks[r].cdma_pc].send;
+        const size_t elem_b = sim_dma_format_bits(s.src_data_format) / 8u;
+        const size_t nb = static_cast<size_t>(s.n_elems) * elem_b;
+        uint8_t* sp = nullptr;
+        if (!ranks[r].tags.resolve_ion(*ions[r], extract_tag(s.src_addr),
+                                       extract_offset(s.src_addr), nb, false, sp, err)) {
+            err = "Rank" + std::to_string(r) + " CDMA Send DDR OOB: " + err;
+            return false;
+        }
+        out_buf.resize(nb);
+        std::memcpy(out_buf.data(), sp, nb);
+        return true;
+    };
+
     while (true) {
         bool progressed = false;
         bool any_active = false;
@@ -2256,98 +2586,72 @@ SimExecResult SimIsaExecutor::execute_multi_chip_sccl(
             }
         }
 
-        // Cross-chip ring/paired CDMA Send+Recv rendezvous across all nr ranks:
-        // Rank r sends to Rank (r + 1) % nr (exact pair swap for nr == 2, ring step for nr == 4).
-        bool all_cdma_ready = true;
-        for (size_t r = 0; r < nr; ++r) {
-            if (ranks[r].cdma_pc + 1u >= ranks[r].cdma.size() ||
-                ranks[r].cdma[ranks[r].cdma_pc].kind != SimCdmaKind::Send ||
-                ranks[r].cdma[ranks[r].cdma_pc + 1u].kind != SimCdmaKind::Recv) {
-                all_cdma_ready = false;
-                break;
+        // Determine if current 4-chip step uses Cascade 3-stage Meet-in-the-Middle
+        // (either topology is QuadPcieCascade, or Ring fell back to Cascade for tiny n_elems < 4).
+        bool use_cascade_step = is_quad_cascade_topo;
+        if (!use_cascade_step && nr == 4u) {
+            if ((cascade_round[1] % 3u) != 0u || (cascade_round[2] % 3u) != 0u) {
+                use_cascade_step = true;
+            } else if (at_send_recv(0u) && at_send_recv(1u)) {
+                const auto& s0 = ranks[0].cdma[ranks[0].cdma_pc].send;
+                const auto& r0 = ranks[0].cdma[ranks[0].cdma_pc + 1u].recv;
+                const auto& r1 = ranks[1].cdma[ranks[1].cdma_pc + 1u].recv;
+                if (s0.n_elems < 4u && r0.reduce_op == CdmaReduceOp::Nop && r1.reduce_op == CdmaReduceOp::Add) {
+                    use_cascade_step = true;
+                }
             }
         }
-        if (all_cdma_ready) {
-            std::vector<std::vector<uint8_t>> tx_bufs(nr);
-            for (size_t r = 0; r < nr; ++r) {
-                const auto& s = ranks[r].cdma[ranks[r].cdma_pc].send;
-                const size_t elem_b = sim_dma_format_bits(s.src_data_format) / 8u;
-                const size_t nb = static_cast<size_t>(s.n_elems) * elem_b;
-                uint8_t* sp = nullptr;
-                std::string err;
-                if (!ranks[r].tags.resolve_ion(*ions[r], extract_tag(s.src_addr),
-                                               extract_offset(s.src_addr), nb, false, sp, err)) {
-                    res.error = "Rank" + std::to_string(r) + " CDMA Send DDR OOB: " + err;
-                    return res;
-                }
-                tx_bufs[r].resize(nb);
-                std::memcpy(tx_bufs[r].data(), sp, nb);
+
+        if (use_cascade_step && nr == 4u) {
+            // Strictly adjacent symmetric pairs ONLY: 0<->1, 1<->2, 2<->3 (ZERO 3<->0 link!)
+            auto exec_bidir_pair = [&](size_t a, size_t b) -> bool {
+                std::vector<uint8_t> txa, txb;
+                if (!snapshot_cdma_send(a, txa, res.error)) return false;
+                if (!snapshot_cdma_send(b, txb, res.error)) return false;
+                if (!apply_cdma_recv(a, txb, res.error)) return false;
+                if (!apply_cdma_recv(b, txa, res.error)) return false;
+                ranks[a].cdma_pc += 2u;
+                ranks[b].cdma_pc += 2u;
+                res.stats.cdma_executed += 4u;
+                cascade_round[a]++;
+                cascade_round[b]++;
+                progressed = true;
+                return true;
+            };
+
+            if (at_send_recv(0u) && at_send_recv(1u) && (cascade_round[1] % 3u) != 1u) {
+                if (!exec_bidir_pair(0u, 1u)) return res;
             }
-
-            for (size_t r = 0; r < nr; ++r) {
-                const size_t src_rank = (r + nr - 1u) % nr;
-                const auto& rc = ranks[r].cdma[ranks[r].cdma_pc + 1u].recv;
-                const size_t elem_b = sim_dma_format_bits(rc.dst_data_format) / 8u;
-                const size_t nb = static_cast<size_t>(rc.n_elems) * elem_b;
-                if (tx_bufs[src_rank].size() != nb) {
-                    res.error = "CDMA Send/Recv byte mismatch across ranks";
-                    return res;
-                }
-                uint8_t* dp = nullptr;
-                const uint8_t dtag = extract_tag(rc.dst_addr);
-                if (dtag == 0u && rc.dst_addr >= kL2SramBaseAddr &&
-                    (rc.dst_addr - kL2SramBaseAddr) + nb <= ranks[r].l2_sram.size()) {
-                    dp = ranks[r].l2_sram.data() + static_cast<size_t>(rc.dst_addr - kL2SramBaseAddr);
-                } else {
-                    std::string err;
-                    if (!ranks[r].tags.resolve_ion(*ions[r], dtag, extract_offset(rc.dst_addr), nb, true, dp, err)) {
-                        res.error = "Rank" + std::to_string(r) + " CDMA Recv OOB: " + err;
-                        return res;
-                    }
-                }
-
-                const bool is_bf16 = (rc.dst_data_format == DmaFormat::Bf16);
-                const bool is_f32 = (rc.dst_data_format == DmaFormat::Fp32);
-                if (eff_cuda && (is_bf16 || is_f32) && rc.n_elems >= 4096u) {
-                    std::string cerr;
-                    if (!eff_cuda->run_cdma_allreduce(dp, tx_bufs[src_rank].data(), rc.n_elems,
-                                                      rc.reduce_op, is_bf16, &cerr)) {
-                        res.error = "CUDA CDMA AllReduce failed: " + cerr;
-                        return res;
-                    }
-                    res.stats.cuda_offloads++;
-                } else if (rc.reduce_op == CdmaReduceOp::Nop) {
-                    std::memcpy(dp, tx_bufs[src_rank].data(), nb);
-                } else if (is_bf16) {
-                    auto* d16 = reinterpret_cast<uint16_t*>(dp);
-                    const auto* s16 = reinterpret_cast<const uint16_t*>(tx_bufs[src_rank].data());
-                    for (uint32_t i = 0; i < rc.n_elems; ++i) {
-                        const float a = bf16_to_f32(d16[i]);
-                        const float b = bf16_to_f32(s16[i]);
-                        float v = a;
-                        if (rc.reduce_op == CdmaReduceOp::Add) v = a + b;
-                        else if (rc.reduce_op == CdmaReduceOp::Max) v = std::max(a, b);
-                        else if (rc.reduce_op == CdmaReduceOp::Min) v = std::min(a, b);
-                        else if (rc.reduce_op == CdmaReduceOp::Mul) v = a * b;
-                        d16[i] = f32_to_bf16(v);
-                    }
-                } else if (is_f32) {
-                    auto* df = reinterpret_cast<float*>(dp);
-                    const auto* sf = reinterpret_cast<const float*>(tx_bufs[src_rank].data());
-                    for (uint32_t i = 0; i < rc.n_elems; ++i) {
-                        if (rc.reduce_op == CdmaReduceOp::Add) df[i] += sf[i];
-                        else if (rc.reduce_op == CdmaReduceOp::Max) df[i] = std::max(df[i], sf[i]);
-                        else if (rc.reduce_op == CdmaReduceOp::Min) df[i] = std::min(df[i], sf[i]);
-                        else if (rc.reduce_op == CdmaReduceOp::Mul) df[i] *= sf[i];
-                    }
-                } else {
-                    std::memcpy(dp, tx_bufs[src_rank].data(), nb);
-                }
-
-                ranks[r].cdma_pc += 2u;
-                res.stats.cdma_executed += 2u;
+            if (at_send_recv(2u) && at_send_recv(3u) && (cascade_round[2] % 3u) != 1u) {
+                if (!exec_bidir_pair(2u, 3u)) return res;
             }
-            progressed = true;
+            if (at_send_recv(1u) && at_send_recv(2u) &&
+                (cascade_round[1] % 3u) == 1u && (cascade_round[2] % 3u) == 1u) {
+                if (!exec_bidir_pair(1u, 2u)) return res;
+            }
+        } else {
+            // Cross-chip ring/paired CDMA Send+Recv rendezvous across all nr ranks:
+            // Rank r sends to Rank (r + 1) % nr (exact pair swap for nr == 2, ring step for nr == 4).
+            bool all_cdma_ready = true;
+            for (size_t r = 0; r < nr; ++r) {
+                if (!at_send_recv(r)) {
+                    all_cdma_ready = false;
+                    break;
+                }
+            }
+            if (all_cdma_ready) {
+                std::vector<std::vector<uint8_t>> tx_bufs(nr);
+                for (size_t r = 0; r < nr; ++r) {
+                    if (!snapshot_cdma_send(r, tx_bufs[r], res.error)) return res;
+                }
+                for (size_t r = 0; r < nr; ++r) {
+                    const size_t src_rank = (r + nr - 1u) % nr;
+                    if (!apply_cdma_recv(r, tx_bufs[src_rank], res.error)) return res;
+                    ranks[r].cdma_pc += 2u;
+                    res.stats.cdma_executed += 2u;
+                }
+                progressed = true;
+            }
         }
 
         if (!any_active) break;

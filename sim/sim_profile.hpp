@@ -1,5 +1,7 @@
 #pragma once
 
+#include "hw_profile.hpp"
+
 #include <array>
 #include <cstdint>
 #include <cstdlib>
@@ -19,6 +21,18 @@ enum class SimTopoKind : uint8_t {
     QuadPcieSw = 4,      // 4x PCIe Gen4 EP behind 1-hop star PCIe Switch
     QuadPcieCascade = 5, // 4x PCIe EP daisy-chain cascade (0 <-> 1 <-> 2 <-> 3)
 };
+
+inline HwTopologyKind to_hw_topology_kind(SimTopoKind k) noexcept {
+    switch (k) {
+        case SimTopoKind::SingleSoc:       return HwTopologyKind::SingleSoc;
+        case SimTopoKind::SingleEp:        return HwTopologyKind::SingleEp;
+        case SimTopoKind::DualC2c:         return HwTopologyKind::DualC2c;
+        case SimTopoKind::DualPcie:        return HwTopologyKind::DualPcie;
+        case SimTopoKind::QuadPcieSw:      return HwTopologyKind::QuadPcieSw;
+        case SimTopoKind::QuadPcieCascade: return HwTopologyKind::QuadPcieCascade;
+    }
+    return HwTopologyKind::SingleSoc;
+}
 
 enum class SimExecMode : uint8_t {
     FullCuda = 0,   // Full functional ISA execution with CUDA acceleration + timing
@@ -147,79 +161,144 @@ inline SimMemTier parse_mem_tier(const std::string& raw) {
 }
 
 // Microarchitecture physical hardware timing profile for CV84X6.
-// Defaults reflect physical CV84X6 architecture specifications and can be overridden
-// via Stage 1A calibrated hw_profile integration or JSON/environment overrides.
+// Single physical source of truth backed directly by Stage 1A silicon-calibrated
+// sim/hw_profile.hpp (zero model-name hardcoding). Diagnostic overrides may still
+// be applied via CV84X6_SIM_PROFILE_JSON.
 struct SimHwProfile {
-    // --- Compute (TIU / BDC) ---
-    double tiu_freq_ghz = 1.0;            // Core clock frequency (GHz)
-    double bf16_macs_per_cycle = 2048.0;  // Per-core BF16 MACs/cycle (4 cores @ 1 GHz = 16.38 TFLOPS)
-    double fp32_macs_per_cycle = 512.0;   // Per-core FP32 MACs/cycle
-    double int8_macs_per_cycle = 4096.0;  // Per-core INT8 MACs/cycle
-    double dq2_elems_per_cycle = 512.0;   // Per-core DQ2 dequant throughput (elems/cycle)
-    double ar_elems_per_cycle = 256.0;    // Per-core vector AR throughput (16 lanes x 16 EU)
-    double sfu_elems_per_cycle = 64.0;    // Per-core SFU (RSQRT/Taylor) throughput
-    double reduce_elems_per_cycle = 256.0;// Per-core REDUCE throughput
-    double cwbc_elems_per_cycle = 256.0;  // Per-core CW/BC transpose/broadcast throughput
-    double tiu_cmd_startup_ns = 28.0;     // Per-descriptor TIU pipeline startup latency (ns)
+    HwProfile hw = get_hw_profile(HwTopologyKind::SingleSoc);
 
-    // --- On-Chip & LPDDR5X Memory Hierarchy ---
-    double ddr_peak_gbps = 136.53;        // Theoretical 128-bit @ 8533 MT/s peak (GB/s)
-    double ddr_eff_1c = 0.56;             // Effective sustained ratio with 1 active GDMA core
-    double ddr_eff_2c = 0.72;             // Effective sustained aggregate ratio with 2 active cores
-    double ddr_eff_4c = 0.80;             // Effective sustained aggregate ratio with 4 active cores
-    double gdma_setup_ns = 45.0;          // Fixed GDMA descriptor issue/handshake latency (ns)
-    double gdma_burst_half_bytes = 256.0; // Half-efficiency burst length for short transfers (B)
-    double gdma_strided_eff = 0.55;       // Efficiency multiplier for non-unit inner stride
-    double gdma_gather_eff = 0.42;        // Efficiency multiplier for indirect GDMA_gather
-    double l2_sram_bw_gbps = 256.0;       // On-chip 1 MiB L2 SRAM effective bandwidth (GB/s)
-    double l2_sram_lat_ns = 30.0;         // L2 SRAM access latency (ns)
-    double lmem_bw_gbps = 512.0;          // Per-core LMEM internal copy bandwidth (GB/s)
+    // --- Compute (TIU / BDC) — populated from hw.tiu ---
+    double tiu_freq_ghz = 1.0;
+    double bf16_macs_per_cycle = 2765.0;
+    double bf16_m16_macs_per_cycle = 2285.0;
+    double bf16_m1_macs_per_cycle = 206.0;
+    double fp32_macs_per_cycle = 1060.0;
+    double int8_macs_per_cycle = 5410.0;
+    double dq2_elems_per_cycle = 365.0;
+    double ar_elems_per_cycle = 176.0;
+    double ar_fp32_elems_per_cycle = 60.0;
+    double sfu_elems_per_cycle = 9.66;
+    double reduce_elems_per_cycle = 195.0;
+    double cwbc_gbs_per_core = 58.2;
+    double tiu_cmd_startup_ns = 12.0;
+    double mm2_pipe_drain_ns = 32.0;
 
-    // --- Firmware, Synchronization & Host ---
-    double msg_sync_ns = 65.0;            // Cross-core hardware MsgSync barrier latency (ns)
-    double fw_launch_us_1c = 18.0;        // sg_api_multi_fullnet + sync round-trip (1 core, us)
-    double fw_launch_us_2c = 22.0;        // sg_api_multi_fullnet + sync round-trip (2 cores, us)
-    double fw_launch_us_4c = 26.0;        // sg_api_multi_fullnet + sync round-trip (4 cores, us)
-    double host_dispatch_us = 12.0;       // Non-overlapped ARM host graph scheduling overhead (us)
-    double host_logits_readback_us = 18.0;// Logits readback & sampling overhead per decode step (us)
+    // --- On-Chip & LPDDR5X Memory Hierarchy — populated from hw.{soc,ep}_mem ---
+    double ddr_peak_gbps = 125.20;
+    double ddr_eff_1c = 0.431;
+    double ddr_eff_2c = 0.807;
+    double ddr_eff_4c = 1.000;
+    double ddr_bw_scale = 0.955;      // Sustained mixed R/W + refresh LPDDR5X efficiency
+    double gdma_setup_ns = 220.0;     // Per-descriptor GDMA startup overhead (ns, from hw.mem.gdma_small_pkt_startup_us)
+    double gdma_strided_scale = 1.0;  // Multiplier on hw_profile strided curve
+    double gdma_gather_scale = 1.0;   // Multiplier on hw_profile gather curve
+    double l2_sram_bw_gbps = 280.6;
+    double l2_sram_lat_ns = 24.0;
+    double lmem_bw_gbps = 514.0;
 
-    // --- Multi-Chip Interconnects ---
-    // 1. Dual C2C CDMA hardware link
-    double c2c_bw_gbps = 22.0;            // Bidirectional hardware C2C CDMA effective BW (GB/s/dir)
-    double c2c_lat_us = 2.8;              // Per-CDMA transfer fixed latency (us)
-    double c2c_pingpong_us = 1.2;         // L2 SRAM 512 KiB ping-pong synchronization overhead (us)
+    // --- Firmware, Synchronization & ARM Host CPU — populated from hw.{soc,ep}_host ---
+    double msg_sync_ns = 28.7;
+    double fw_launch_us_1c = 141.5;
+    double fw_launch_us_2c = 145.1;
+    double fw_launch_us_4c = 161.7;
+    double sccl_init_extra_us = 25.6;
+    double host_dispatch_us = 140.0;       // Non-overlapped ARM A55 decode graph prep + sampling
+    double host_per_layer_us = 3.8;        // Non-overlapped ARM A55 host work per layer
+    double host_logits_readback_us = 450.0;// ARM A55 logits readback / argmax baseline
+    double host_prefill_per_tok_us = 0.0;  // Non-overlapped ARM A55 host prep per prefill token
 
-    // 2. Dual PCIe (DirectMmapDma vs HostStaging)
-    double pcie_direct_bw_gbps = 10.5;    // DirectMmapDma effective bandwidth (GB/s)
-    double pcie_direct_lat_us = 14.0;     // DirectMmapDma per-transfer latency (us)
-    double pcie_host_bw_gbps = 8.5;       // HostStaging effective one-way PCIe DMA bandwidth (GB/s)
-    double pcie_host_lat_us = 22.0;       // HostStaging per-call latency (us)
-    double host_bf16_reduce_gbps = 24.0;  // ARM host NEON BF16 reduction throughput (GB/s)
+    // --- Multi-Chip Interconnects — populated from hw.interconnect ---
+    double c2c_bw_gbps = 6.64;
+    double c2c_lat_us = 1.75;
+    double c2c_pingpong_us = 0.0;
+    double pcie_direct_bw_gbps = 2.50;
+    double pcie_direct_lat_us = 30.84;
+    double pcie_host_bw_gbps = 2.20;
+    double pcie_host_lat_us = 31.94;
+    double host_bf16_reduce_gbps = 2.95;
+    double pcie_sw_ep_bw_gbps = 6.68;
+    double pcie_sw_fabric_bw_gbps = 12.8;
+    double pcie_sw_hop_lat_us = 0.15;
+    double pcie_cascade_link_bw_gbps = 6.64;
+    double pcie_cascade_hop_lat_us = 1.90;
 
-    // 3. Quad PCIe Gen4 Switch (1-hop star topology + shared RC/Switch uplink contention)
-    double pcie_sw_ep_bw_gbps = 11.5;     // Per-EP PCIe Gen4 x4/x8 link effective BW (GB/s)
-    double pcie_sw_fabric_bw_gbps = 24.0; // Shared Switch/RC aggregate cross-section BW (GB/s)
-    double pcie_sw_hop_lat_us = 1.8;      // 1-hop PCIe Switch forwarding latency (us)
+    void sync_from_hw() noexcept {
+        tiu_freq_ghz = hw.tiu.tpu_clk_ghz;
+        bf16_macs_per_cycle = hw.tiu.mm2_bf16_peak_mac_per_cyc_core;
+        bf16_m16_macs_per_cycle = hw.tiu.mm2_bf16_m16_mac_per_cyc_core;
+        bf16_m1_macs_per_cycle = hw.tiu.mm2_bf16_m1_mac_per_cyc_core;
+        fp32_macs_per_cycle = hw.tiu.mm2_fp32_mac_per_cyc_core;
+        int8_macs_per_cycle = hw.tiu.mm2_int8_mac_per_cyc_core;
+        dq2_elems_per_cycle = hw.tiu.dq2_w4_elems_per_cyc_core;
+        ar_elems_per_cycle = hw.tiu.ar_bf16_elems_per_cyc_core;
+        ar_fp32_elems_per_cycle = hw.tiu.ar_fp32_lin_elems_per_cyc_core;
+        sfu_elems_per_cycle = hw.tiu.sfu_rsqrt_fp32_elems_per_cyc;
+        reduce_elems_per_cycle = hw.tiu.reduce_fp32_elems_per_cyc_core;
+        cwbc_gbs_per_core = hw.tiu.cwbc_transpose_gbs_per_core;
+        tiu_cmd_startup_ns = hw.tiu.tiu_issue_overhead_ns;
+        mm2_pipe_drain_ns = hw.tiu.mm2_pipe_drain_us * 1e3;
 
-    // 4. Quad PCIe Cascade / Daisy-Chain (0 <-> 1 <-> 2 <-> 3, multi-hop |i-j|)
-    double pcie_cascade_link_bw_gbps = 10.0; // Per adjacent hop link effective BW (GB/s)
-    double pcie_cascade_hop_lat_us = 3.2;    // Forwarding latency per hop |i - j| (us)
+        const auto& mem0 = hw.mem_for_chip(0u);
+        ddr_peak_gbps = mem0.ddr_peak_read_gbs;
+        ddr_eff_1c = mem0.ddr_curves[0].read_gbs.back() / std::max(1.0, ddr_peak_gbps);
+        ddr_eff_2c = mem0.ddr_curves[1].read_gbs.back() / std::max(1.0, ddr_peak_gbps);
+        ddr_eff_4c = 1.0;
+        ddr_bw_scale = mem0.ddr_mixed_sustained_eff;
+        gdma_setup_ns = mem0.gdma_small_pkt_startup_us * 1e3;
+        l2_sram_bw_gbps = mem0.l2_to_l2_gbs;
+        lmem_bw_gbps = mem0.lmem_copy_gbs_core;
 
-    double ddr_aggregate_bw_gbps(uint32_t active_cores) const noexcept {
-        if (active_cores <= 1u) return ddr_peak_gbps * ddr_eff_1c;
-        if (active_cores == 2u) return ddr_peak_gbps * ddr_eff_2c;
-        if (active_cores == 3u) return ddr_peak_gbps * (0.5 * (ddr_eff_2c + ddr_eff_4c));
-        return ddr_peak_gbps * ddr_eff_4c;
+        const auto& host0 = hw.host_for_chip(0u);
+        msg_sync_ns = host0.msgsync_all_cores_ns;
+        fw_launch_us_1c = host0.launch_rtt_1c_us;
+        fw_launch_us_2c = host0.launch_rtt_2c_us;
+        fw_launch_us_4c = host0.launch_rtt_4c_us;
+        sccl_init_extra_us = host0.sccl_init_extra_us;
+        host_dispatch_us = host0.host_decode_step_fixed_us;
+        host_per_layer_us = host0.host_graph_dispatch_us_per_layer;
+        host_bf16_reduce_gbps = host0.host_bf16_add_rw_gbs;
+
+        c2c_bw_gbps = hw.interconnect.c2c_bidir_ar_peak_gbs;
+        c2c_lat_us = hw.interconnect.c2c_hop_fixed_lat_us;
+        pcie_sw_ep_bw_gbps = hw.interconnect.switch_per_ep_p2p_gbs;
+        pcie_sw_fabric_bw_gbps = hw.interconnect.rc_shared_host_bw_gbs;
+        pcie_sw_hop_lat_us = hw.interconnect.switch_hop_overhead_us;
+        pcie_cascade_link_bw_gbps = hw.interconnect.cascade_link_bw_gbs;
+        pcie_cascade_hop_lat_us = hw.interconnect.cascade_per_hop_lat_us;
     }
 
-    double fw_launch_us(uint32_t num_cores) const noexcept {
-        if (num_cores <= 1u) return fw_launch_us_1c;
-        if (num_cores == 2u) return fw_launch_us_2c;
-        return fw_launch_us_4c;
+    double effective_mm2_bf16_mac_per_cyc(uint32_t tile_m) const noexcept {
+        if (tile_m <= 1u) return bf16_m1_macs_per_cycle;
+        if (tile_m < 16u) {
+            const double t = static_cast<double>(tile_m - 1u) / 15.0;
+            return bf16_m1_macs_per_cycle + t * (bf16_m16_macs_per_cycle - bf16_m1_macs_per_cycle);
+        }
+        if (tile_m < 64u) {
+            const double t = static_cast<double>(tile_m - 16u) / 48.0;
+            return bf16_m16_macs_per_cycle + t * (bf16_macs_per_cycle - bf16_m16_macs_per_cycle);
+        }
+        return bf16_macs_per_cycle;
+    }
+
+    double ddr_aggregate_bw_gbps(uint32_t active_cores, uint32_t chip_rank = 0u,
+                                 size_t agg_bytes = 524288u, bool is_write = false) const noexcept {
+        const auto& mem = hw.mem_for_chip(chip_rank);
+        const auto& mem0 = hw.mem_for_chip(0u);
+        const double bw = mem.effective_ddr_bw_gbs(agg_bytes, active_cores, is_write);
+        const double tier_eff = (active_cores <= 1u)
+                                    ? mem.ddr_mixed_eff_1c
+                                    : ((active_cores <= 2u) ? mem.ddr_mixed_eff_2c : mem.ddr_mixed_eff_4c);
+        const double override_ratio = ddr_bw_scale / std::max(0.1, mem0.ddr_mixed_sustained_eff);
+        return bw * tier_eff * override_ratio;
+    }
+
+    double fw_launch_us(uint32_t num_cores, uint32_t chip_rank = 0u, bool with_sccl = false) const noexcept {
+        const auto& h = hw.host_for_chip(chip_rank);
+        return h.launch_rtt_us(num_cores, with_sccl);
     }
 };
 
-// Lightweight flat JSON key-value override loader (e.g. {"ddr_peak_gbps": 136.53, ...}).
+// Lightweight flat JSON key-value override loader (e.g. {"ddr_bw_scale": 0.98, ...}).
 inline bool apply_profile_json_overrides(const std::string& path, SimHwProfile& prof, std::string* err = nullptr) {
     std::ifstream ifs(path);
     if (!ifs.is_open()) {
@@ -249,22 +328,23 @@ inline bool apply_profile_json_overrides(const std::string& path, SimHwProfile& 
 
     parse_key("tiu_freq_ghz", prof.tiu_freq_ghz);
     parse_key("bf16_macs_per_cycle", prof.bf16_macs_per_cycle);
+    parse_key("bf16_m16_macs_per_cycle", prof.bf16_m16_macs_per_cycle);
+    parse_key("bf16_m1_macs_per_cycle", prof.bf16_m1_macs_per_cycle);
     parse_key("fp32_macs_per_cycle", prof.fp32_macs_per_cycle);
     parse_key("int8_macs_per_cycle", prof.int8_macs_per_cycle);
     parse_key("dq2_elems_per_cycle", prof.dq2_elems_per_cycle);
     parse_key("ar_elems_per_cycle", prof.ar_elems_per_cycle);
+    parse_key("ar_fp32_elems_per_cycle", prof.ar_fp32_elems_per_cycle);
     parse_key("sfu_elems_per_cycle", prof.sfu_elems_per_cycle);
     parse_key("reduce_elems_per_cycle", prof.reduce_elems_per_cycle);
-    parse_key("cwbc_elems_per_cycle", prof.cwbc_elems_per_cycle);
+    parse_key("cwbc_gbs_per_core", prof.cwbc_gbs_per_core);
     parse_key("tiu_cmd_startup_ns", prof.tiu_cmd_startup_ns);
+    parse_key("mm2_pipe_drain_ns", prof.mm2_pipe_drain_ns);
     parse_key("ddr_peak_gbps", prof.ddr_peak_gbps);
-    parse_key("ddr_eff_1c", prof.ddr_eff_1c);
-    parse_key("ddr_eff_2c", prof.ddr_eff_2c);
-    parse_key("ddr_eff_4c", prof.ddr_eff_4c);
+    parse_key("ddr_bw_scale", prof.ddr_bw_scale);
     parse_key("gdma_setup_ns", prof.gdma_setup_ns);
-    parse_key("gdma_burst_half_bytes", prof.gdma_burst_half_bytes);
-    parse_key("gdma_strided_eff", prof.gdma_strided_eff);
-    parse_key("gdma_gather_eff", prof.gdma_gather_eff);
+    parse_key("gdma_strided_scale", prof.gdma_strided_scale);
+    parse_key("gdma_gather_scale", prof.gdma_gather_scale);
     parse_key("l2_sram_bw_gbps", prof.l2_sram_bw_gbps);
     parse_key("l2_sram_lat_ns", prof.l2_sram_lat_ns);
     parse_key("lmem_bw_gbps", prof.lmem_bw_gbps);
@@ -272,8 +352,11 @@ inline bool apply_profile_json_overrides(const std::string& path, SimHwProfile& 
     parse_key("fw_launch_us_1c", prof.fw_launch_us_1c);
     parse_key("fw_launch_us_2c", prof.fw_launch_us_2c);
     parse_key("fw_launch_us_4c", prof.fw_launch_us_4c);
+    parse_key("sccl_init_extra_us", prof.sccl_init_extra_us);
     parse_key("host_dispatch_us", prof.host_dispatch_us);
+    parse_key("host_per_layer_us", prof.host_per_layer_us);
     parse_key("host_logits_readback_us", prof.host_logits_readback_us);
+    parse_key("host_prefill_per_tok_us", prof.host_prefill_per_tok_us);
     parse_key("c2c_bw_gbps", prof.c2c_bw_gbps);
     parse_key("c2c_lat_us", prof.c2c_lat_us);
     parse_key("c2c_pingpong_us", prof.c2c_pingpong_us);
@@ -290,8 +373,18 @@ inline bool apply_profile_json_overrides(const std::string& path, SimHwProfile& 
     return true;
 }
 
-inline SimHwProfile load_default_profile() {
+inline SimHwProfile load_default_profile(SimTopoKind kind = SimTopoKind::SingleSoc,
+                                         bool dual_all_ep = false) {
     SimHwProfile prof;
+    prof.hw = get_hw_profile(to_hw_topology_kind(kind));
+    if (dual_all_ep && (kind == SimTopoKind::DualC2c || kind == SimTopoKind::DualPcie)) {
+        prof.hw.chip_is_soc = {false, false, false, false};
+    }
+    if (kind == SimTopoKind::QuadPcieCascade) {
+        // Virtual quad_pcie_cascade exposes 4 PCIe EP cards by default
+        prof.hw.chip_is_soc = {false, false, false, false};
+    }
+    prof.sync_from_hw();
     const char* p = std::getenv("CV84X6_SIM_PROFILE_JSON");
     if (p && p[0] != '\0') {
         apply_profile_json_overrides(p, prof, nullptr);

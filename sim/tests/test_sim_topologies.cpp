@@ -159,9 +159,10 @@ TEST_CASE(topo_quad_pcie_sw_and_cascade) {
             if (i == j) {
                 ASSERT_EQ(e.pcie_link_num, 0u);
             } else {
+                const bool is_cw = (((i + 1) & 3) == j);
                 ASSERT_EQ(e.pcie_link_num, 1u);
-                ASSERT_EQ(e.send_port[0], i);
-                ASSERT_EQ(e.recv_port[0], j);
+                ASSERT_EQ(e.send_port[0], is_cw ? 1 : 0);
+                ASSERT_EQ(e.recv_port[0], is_cw ? 1 : 0);
             }
         }
     }

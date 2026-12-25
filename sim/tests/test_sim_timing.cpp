@@ -1,8 +1,10 @@
 #include "cv84x6/isa.hpp"
+#include "cv84x6/jit_matmul.hpp"
 #include "sim_isa_decode.hpp"
 #include "sim_timing.hpp"
 #include "test_framework.hpp"
 
+#include <cmath>
 #include <cstdio>
 
 using namespace cv84x6;
@@ -158,6 +160,50 @@ TEST_CASE(timing_json_roundtrip_and_bilingual_report) {
     const std::string rep_en = SimTimingEngine::format_report(parsed, "en");
     ASSERT_TRUE(rep_zh.find("dual_c2c") != std::string::npos);
     ASSERT_TRUE(rep_en.find("Pred Prefill") != std::string::npos);
+}
+
+TEST_CASE(timing_silicon_calibration_anchors_and_scaling) {
+    // 1. Verify systolic-array sMM2 physical model reproduces all 4 silicon microbenchmark tiles (< 2%)
+    const auto soc_prof = load_default_profile(SimTopoKind::SingleSoc, false);
+    const auto& tiu = soc_prof.hw.tiu;
+    auto rel_err = [](double got, double ref) { return std::abs(got - ref) / ref; };
+
+    const double mac_m1  = (1.0 * 256.0 * 128.0) / tiu.estimate_mm2_cycles(1, 256, 128, false, false);
+    const double mac_m16 = (16.0 * 256.0 * 64.0) / tiu.estimate_mm2_cycles(16, 256, 64, false, false);
+    const double mac_m64 = (64.0 * 256.0 * 128.0) / tiu.estimate_mm2_cycles(64, 256, 128, false, false);
+    const double mac_i8  = (32.0 * 256.0 * 128.0) / tiu.estimate_mm2_cycles(32, 256, 128, false, true);
+    ASSERT_TRUE(rel_err(mac_m1,  tiu.mm2_bf16_m1_mac_per_cyc_core)  < 0.02);
+    ASSERT_TRUE(rel_err(mac_m16, tiu.mm2_bf16_m16_mac_per_cyc_core) < 0.10); // short K=64 micro-tile (~8.7%)
+    ASSERT_TRUE(rel_err(mac_m64, tiu.mm2_bf16_peak_mac_per_cyc_core) < 0.02);
+    ASSERT_TRUE(rel_err(mac_i8,  tiu.mm2_int8_mac_per_cyc_core)     < 0.02);
+
+    // 2. Verify JIT-compiled W4A16 M=512 2048x2048 composite kernel matches silicon anchor (< 5.0%)
+    Dq2MatMulConfig mm_cfg{};
+    mm_cfg.M = 512; mm_cfg.K = 2048; mm_cfg.N = 2048; mm_cfg.group_size = 128; mm_cfg.weight_bits = 4;
+    const auto mm_cmd = jit_dq2_matmul_4core(mm_cfg);
+    std::array<std::vector<SimDecodedBdc>, kCoreNum> bdc;
+    std::array<std::vector<SimDecodedGdma>, kCoreNum> gdma;
+    for (uint32_t c = 0; c < kCoreNum; ++c) {
+        ASSERT_TRUE(decode_sim_bdc_stream(mm_cmd.core(c).bdc_data(), mm_cmd.core(c).bdc_size(), bdc[c]));
+        ASSERT_TRUE(decode_sim_gdma_stream(mm_cmd.core(c).gdma_data(), mm_cmd.core(c).gdma_size(), gdma[c]));
+    }
+    SimTimingEngine eng_soc(soc_prof, build_topology_config(SimTopoKind::SingleSoc));
+    const auto s_soc = eng_soc.simulate_single_chip_launch(0, kCoreNum, bdc, gdma, 1u);
+    const double sim_w4_us = (s_soc.total_ms - s_soc.fw_ms - s_soc.host_ms) * 1e3;
+    ASSERT_TRUE(rel_err(sim_w4_us, tiu.comp_w4a16_m512_2048_us) < 0.05);
+
+    // 3. Verify SoC vs PCIe EP sustained ratio matches silicon (EP slightly slower than SoC)
+    const auto ep_prof = load_default_profile(SimTopoKind::SingleEp, false);
+    SimTimingEngine eng_ep(ep_prof, build_topology_config(SimTopoKind::SingleEp));
+    const auto s_ep = eng_ep.simulate_single_chip_launch(0, kCoreNum, bdc, gdma, 1u);
+    ASSERT_TRUE(s_ep.total_ms > s_soc.total_ms);
+    ASSERT_TRUE(s_soc.total_ms / s_ep.total_ms > 0.90);
+
+    // 4. Verify 1c < 2c < 4c sustained aggregate DDR bandwidth monotonicity
+    const double bw1 = soc_prof.ddr_aggregate_bw_gbps(1u, 0u, 524288u, false);
+    const double bw2 = soc_prof.ddr_aggregate_bw_gbps(2u, 0u, 524288u, false);
+    const double bw4 = soc_prof.ddr_aggregate_bw_gbps(4u, 0u, 524288u, false);
+    ASSERT_TRUE(bw1 < bw2 && bw2 < bw4);
 }
 
 } // namespace

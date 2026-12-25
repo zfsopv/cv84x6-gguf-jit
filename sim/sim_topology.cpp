@@ -35,26 +35,26 @@ void heap_sizes_for_tier(SimMemTier tier, bool is_soc,
                 out_heap1 = 4ULL * kGiB;
                 return;
             case SimMemTier::Mem64G:
-                out_heap0 = 48ULL * kGiB;
+                out_heap0 = 50ULL * kGiB;
                 out_heap1 = 8ULL * kGiB;
                 return;
         }
     }
     switch (tier) {
         case SimMemTier::Mem16G:
-            out_heap0 = 10ULL * kGiB;
+            out_heap0 = 12ULL * kGiB;
             out_heap1 = 2ULL * kGiB;
             return;
         case SimMemTier::Mem32G:
-            out_heap0 = 20ULL * kGiB;
-            out_heap1 = 4ULL * kGiB;
+            out_heap0 = 24ULL * kGiB; // Matches real 32GB CV84X6 EVB TPU ION heap0 (24320-24576 MiB)
+            out_heap1 = 4ULL * kGiB;  // Matches VPP ION heap1 (4094 MiB)
             return;
         case SimMemTier::Mem64G:
-            out_heap0 = 44ULL * kGiB;
-            out_heap1 = 10ULL * kGiB;
+            out_heap0 = 50ULL * kGiB; // Matches 64GB EVB memory_edit (51200 MiB TPU + 8190 MiB VPP)
+            out_heap1 = 8ULL * kGiB;
             return;
     }
-    out_heap0 = 20ULL * kGiB;
+    out_heap0 = 24ULL * kGiB;
     out_heap1 = 4ULL * kGiB;
 }
 
@@ -146,15 +146,17 @@ SimTopologyConfig build_topology_config(SimTopoKind kind, SimMemTier tier, bool 
             if (i == j) continue;
 
             if (kind == SimTopoKind::DualC2c) {
+                const auto hw_mat = build_dual_c2c_topology_matrix();
+                const auto& hw_e = hw_mat[i * 2u + j];
                 entry.pcie_link_num = 1u;
-                entry.src_pcie_id[0] = static_cast<uint8_t>(i);
-                entry.dst_pcie_id[0] = static_cast<uint8_t>(j);
-                entry.send_port[0] = 0;
-                entry.recv_port[0] = 0;
+                entry.src_pcie_id[0] = hw_e.src_pcie_id[0];
+                entry.dst_pcie_id[0] = hw_e.dst_pcie_id[0];
+                entry.send_port[0] = hw_e.send_port[0];
+                entry.recv_port[0] = hw_e.recv_port[0];
                 rt.has_c2c = true;
                 rt.hop_count = 1u;
-                rt.send_port = 0;
-                rt.recv_port = 0;
+                rt.send_port = hw_e.send_port[0];
+                rt.recv_port = hw_e.recv_port[0];
                 rt.path_hops.push_back(0);
             } else if (kind == SimTopoKind::DualPcie) {
                 // No hardware C2C link; transfers traverse PCIe/Host path (1 hop).
@@ -163,24 +165,27 @@ SimTopologyConfig build_topology_config(SimTopoKind kind, SimMemTier tier, bool 
                 rt.path_hops.push_back(0);
             } else if (kind == SimTopoKind::QuadPcieSw) {
                 // 4-chip PCIe Gen4 Switch star topology: every pair (i != j) connects
-                // through the central Switch in 1 logical hop; C2C matrix exposes direct
-                // switch fabric port assignments for topology probing.
+                // through the central Switch in 1 logical hop; C2C matrix matches
+                // sim/hw_profile.hpp build_quad_pcie_sw_topology_matrix().
+                const auto hw_mat = build_quad_pcie_sw_topology_matrix();
+                const auto& hw_e = hw_mat[i * 4u + j];
                 entry.pcie_link_num = 1u;
-                entry.src_pcie_id[0] = static_cast<uint8_t>(i);
-                entry.dst_pcie_id[0] = static_cast<uint8_t>(j);
-                entry.send_port[0] = static_cast<int8_t>(i);
-                entry.recv_port[0] = static_cast<int8_t>(j);
-                rt.has_c2c = false; // Star PCIe Switch fabric (not direct C2C CDMA)
+                entry.src_pcie_id[0] = hw_e.src_pcie_id[0];
+                entry.dst_pcie_id[0] = hw_e.dst_pcie_id[0];
+                entry.send_port[0] = hw_e.send_port[0];
+                entry.recv_port[0] = hw_e.recv_port[0];
+                rt.has_c2c = true;
                 rt.hop_count = 1u;
-                rt.send_port = static_cast<int8_t>(i);
-                rt.recv_port = static_cast<int8_t>(j);
+                rt.send_port = hw_e.send_port[0];
+                rt.recv_port = hw_e.recv_port[0];
                 // Path traverses EP_i uplink (link i) and EP_j downlink (link j) + shared switch fabric
                 rt.path_hops.push_back(static_cast<int>(i));
                 rt.path_hops.push_back(static_cast<int>(j));
             } else if (kind == SimTopoKind::QuadPcieCascade) {
-                // Daisy-chain cascade: Chip0 <-> Chip1 <-> Chip2 <-> Chip3.
-                // Adjacent chips (|i - j| == 1) have direct link; non-adjacent chips
-                // traverse hop = |i - j| links across intermediate chips.
+                // Daisy-chain cascade: Chip0 <-> Chip1 <-> Chip2 <-> Chip3 (ZERO 3<->0 link).
+                // Adjacent chips (|i - j| == 1) match sim/hw_profile.hpp cascade matrix.
+                const auto hw_mat = build_quad_pcie_cascade_topology_matrix();
+                const auto& hw_e = hw_mat[i * 4u + j];
                 const size_t lo = std::min(i, j);
                 const size_t hi = std::max(i, j);
                 const size_t hops = hi - lo;
@@ -189,16 +194,14 @@ SimTopologyConfig build_topology_config(SimTopoKind kind, SimMemTier tier, bool 
                     rt.path_hops.push_back(static_cast<int>(k));
                 }
                 if (hops == 1u) {
-                    const int8_t sp = (j > i) ? 1 : 0; // Port 1 = downstream (+1), Port 0 = upstream (-1)
-                    const int8_t rp = (j > i) ? 0 : 1;
                     entry.pcie_link_num = 1u;
-                    entry.src_pcie_id[0] = static_cast<uint8_t>(i);
-                    entry.dst_pcie_id[0] = static_cast<uint8_t>(j);
-                    entry.send_port[0] = sp;
-                    entry.recv_port[0] = rp;
+                    entry.src_pcie_id[0] = hw_e.src_pcie_id[0];
+                    entry.dst_pcie_id[0] = hw_e.dst_pcie_id[0];
+                    entry.send_port[0] = hw_e.send_port[0];
+                    entry.recv_port[0] = hw_e.recv_port[0];
                     rt.has_c2c = true;
-                    rt.send_port = sp;
-                    rt.recv_port = rp;
+                    rt.send_port = hw_e.send_port[0];
+                    rt.recv_port = hw_e.recv_port[0];
                 } else {
                     // Multi-hop indirect route (no single-hop direct port; routed via intermediate hops)
                     entry.pcie_link_num = 0u;
