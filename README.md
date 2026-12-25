@@ -238,7 +238,35 @@ python3 tools/convert_campplus_to_gguf.py \
   -ngl 99 -f tools/eval/ppl_corpus.txt
 ```
 
-### 5. 常用运行时环境变量
+### 5. 无 EVB 全链路仿真器（支持 CUDA 加速与性能预测）
+
+无 CV84X6 EVB 硬件时，可启用可选目标 `-DCV84X6_BUILD_SIM=ON` 构建 Drop-in 虚拟 `libbmlib.so.0`（`sim/libcv84x6_sim_bmlib.so`，默认 `OFF` 对生产 `libggml-cv84x6.so` 零影响），通过 `LD_PRELOAD` 直接运行零改动 `llama-cli` / `llama-bench` / `llama-completion`，完整仿真 **单芯（`single_soc` / `single_ep`）、双芯（`dual_c2c` / `dual_pcie`）、四芯 PCIe Switch（`quad_pcie_sw`）与四芯 PCIe 级联（`quad_pcie_cascade`）** 的全链路执行结果与 9 引擎微架构性能预测（标定集 Decode MAPE `1.84%` / Prefill MAPE `2.65%`；7 模型盲测核心集 Prefill MAPE `2.54%` / Decode MAPE `2.65%`）：
+
+```bash
+# 1. 宿主机编译仿真器（自动探测 Clang nvptx64 / libcuda.so.1 启用 CUDA 加速，无 GPU 自动回退多线程 CPU）
+cmake -S . -B build-sim -DCMAKE_BUILD_TYPE=Release \
+  -DCV84X6_BUILD_GGML_BACKEND=ON -DCV84X6_BUILD_SIM=ON \
+  -DCV84X6_LLAMA_CPP_DIR=/path/to/llama.cpp \
+  -DCV84X6_LLAMA_BUILD_DIR=/path/to/llama-build-host
+cmake --build build-sim -j"$(nproc)"
+
+# 2. 无 EVB 端到端功能仿真（支持 vram_resident 与 pinned_host_tile_streaming 双显存模式）
+LD_PRELOAD=./build-sim/sim/libcv84x6_sim_bmlib.so \
+GGML_BACKEND_PATH=./build-sim/libggml-cv84x6.so \
+CV84X6_SIM_TOPO=quad_pcie_sw CV84X6_MULTI_MODE=tp CV84X6_SIM_CUDA=auto \
+  /path/to/llama-build-host/bin/llama-completion -m Qwen3.5-4B-Q4_K_M.gguf -ngl 99 -fa 1 -no-cnv -n 16 -p "Hello"
+
+# 3. 秒级性能预测（timing_only：完整解码硬件指令流并运行 9 引擎离散事件计时）
+LD_PRELOAD=./build-sim/sim/libcv84x6_sim_bmlib.so \
+GGML_BACKEND_PATH=./build-sim/libggml-cv84x6.so \
+CV84X6_SIM_TOPO=dual_c2c CV84X6_MULTI_MODE=tp CV84X6_SIM_EXEC_MODE=timing_only \
+  /path/to/llama-build-host/bin/llama-bench -m Qwen3.5-4B-Q4_K_M.gguf -ngl 99 -fa 1 -p 512 -n 128 -r 1
+
+# 4. 一键无 EVB 全模式自测套件（6 拓扑 + CUDA 对齐 + 1/2/4 芯投毒一致 + <5% 标定回归）
+bash tools/run_sim_selftest.sh --build-dir ./build-sim --llama-bin /path/to/llama-build-host/bin --model-dir /path/to/gguf_models
+```
+
+### 6. 常用运行时环境变量
 
 | 环境变量 | 默认值 | 说明 |
 |---|---|---|
@@ -260,8 +288,9 @@ python3 tools/convert_campplus_to_gguf.py \
 ```text
 include/cv84x6/   公共头文件（ISA、GGUF、运行时、通用/MoE/MTP/Qwen4/ViT/语音/扩散 JIT、GGML 后端接口）
 src/              纯 C++17 核心实现与模块化后端目录（src/backend/）
-tests/            23 组宿主机/板端 CTest 回归测试（含 G2 离线 ISA 静态审计、G3 开源软件 ISA 仿真器、C2C AllReduce 双 Rank 仿真、HC PP=2 切分仿真、TDNN/转换器单测与 50-op 奇偶校验）
-tools/            独立 CLI、G4 合成 GGUF E2E CI、上游 6 套插件测试、G6 合规门禁、G7 实硅 Fuzz/终审脚本与评测工具
+sim/              可选无 EVB 全链路仿真器（Drop-in libcv84x6_sim_bmlib.so：6 拓扑、CUDA 加速核、9 引擎离散事件计时与实硅标定档位 sim/hw_profile.hpp）
+tests/            23 组宿主机/板端 CTest 回归测试（含 G2 离线 ISA 静态审计、G3 开源软件 ISA 仿真器、C2C AllReduce 双/四 Rank 仿真、HC PP=2/4 切分仿真、TDNN/转换器单测与 50-op 奇偶校验）
+tools/            独立 CLI、G4 合成 GGUF E2E CI、上游 6 套插件测试、G6 合规门禁、G7 实硅 Fuzz/终审、无 EVB 仿真自测（run_sim_selftest.sh）与评测工具
 docs/             Release 测试与无实机 CI 流程手册（docs/release-testing.md）及深度性能消融/审计报告
 .github/workflows GitHub Actions 无实机 CI（ci.yml）与发版门禁/ARM64 QEMU 单一 .deb 打包流水线（release-gate.yml）
 VERSION           唯一版本源（SemVer，当前 1.2.1）
