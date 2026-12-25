@@ -19,6 +19,7 @@ option(CV84X6_ENABLE_BMLIB "Build bare libbmlib runtime and EVB tools (aarch64 E
 option(CV84X6_ENABLE_SANITIZERS "Enable ASan + UBSan + LSan for host unit tests" OFF)
 option(CV84X6_BUILD_TESTS "Build unit tests" ON)
 option(CV84X6_BUILD_GGML_BACKEND "Build out-of-tree llama.cpp dynamic backend plugin libggml-cv84x6.so" OFF)
+option(CV84X6_BUILD_SIM "Build CV84X6 full-stack simulator" OFF)
 
 set(CV84X6_SOPHON_DIR "/opt/sophon/libsophon-current" CACHE PATH "Path to libsophon installation on EVB")
 set(CV84X6_LLAMA_CPP_DIR "" CACHE PATH "Path to unmodified upstream llama.cpp source tree (v1.2.0)")
@@ -632,4 +633,8 @@ if(CV84X6_BUILD_GGML_BACKEND)
             endif()
         endforeach()
     endif()
+endif()
+
+if(CV84X6_BUILD_SIM)
+    add_subdirectory(sim)
 endif()
