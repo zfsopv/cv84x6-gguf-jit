@@ -77,7 +77,7 @@
 | 2 | [**Qwen3.5-9B**](#model-qwen35-9b) | LLM (Hybrid) | `llama.cpp` | `qwen35` · 32L (24×GDN+8×FA) · 9B | `Qwen3.5-9B-Q4_K_M.gguf` (`5.29 GiB`) + `mmproj-BF16` | [HF](https://huggingface.co/unsloth/Qwen3.5-9B-GGUF) · [MS](https://www.modelscope.cn/models/unsloth/Qwen3.5-9B-GGUF) | SoC / ViT |
 | 3 | [**Qwen3.8-27B**](#model-qwen38-27b) | LLM (Dense Hybrid) | `llama.cpp` | `qwen35` · 64L (48×GDN+16×FA) · 27B | `Qwen3.8-27B-UD-Q4_K_M.gguf` (`15.43 GiB`) | [HF](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) | SoC / PCIe EP / 双芯 PP=2 / 双芯 TP=2 (C2C) |
 | 4 | [**Qwen3.6-35B-A3B**](#model-qwen36-35b-a3b) | LLM (Sparse MoE) | `llama.cpp` | `qwen35moe` · 40L (30×GDN+10×FA) · E256/k8 · 35B/A3B | `UD-Q4_K_S` (`19.46 GiB`) / `UD-Q4_K_M` (`20.61 GiB`) + `mmproj-BF16` | [HF](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF) · [MS](https://www.modelscope.cn/models/unsloth/Qwen3.6-35B-A3B-GGUF) | SoC / PCIe EP / 双芯 PP=2 / 双芯 TP=2 (C2C) / ViT |
-| 5 | [**Qwen4-35B-A3B**](#model-qwen4-35b-a3b) | LLM (Sparse MoE) | `llama.cpp` | `qwen4exp` · 40L (HC+QSA+Host PLE+30×GDN+10×FA) · 35B/A3B | `Qwen4-35B-A3B-UD-Q4_K_M-0000{1,2}.gguf` (`32.77 GiB`) | [HF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) · [MS](https://www.modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF) | SoC / 双芯 TP=2 (C2C) |
+| 5 | [**Qwen4-35B-A3B**](#model-qwen4-35b-a3b) | LLM (Sparse MoE) | `llama.cpp` | `qwen4exp` · 40L (HC+QSA+Host PLE+30×GDN+10×FA) · 35B/A3B | `Qwen4-35B-A3B-UD-Q4_K_M-0000{1,2}.gguf` (`32.77 GiB`) | [HF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) · [MS](https://www.modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF) | SoC / 双芯 PP=2 / 双芯 TP=2 (C2C) |
 | 6 | [**MiniCPM5-1B**](#model-minicpm5-1b) | LLM (Dense) | `llama.cpp` | Dense + 独立 `attn_gate` · 1B | `MiniCPM5-1B-Q4_K_M.gguf` (`656.2 MiB`, 官方转制) | [HF](https://huggingface.co/openbmb/MiniCPM5-1B) | SoC |
 | 7 | [**MiniCPM5-2B**](#model-minicpm5-2b) | LLM (Dense) | `llama.cpp` | Dense + 独立 `attn_gate` · 2B | `MiniCPM5-2B-Q4_K_M.gguf` (`1.45 GiB`, 官方转制) | [HF](https://huggingface.co/openbmb/MiniCPM5-2B) | SoC |
 | 8 | [**MiniCPM5-15B-A2.5B**](#model-minicpm5-15b-a25b) | LLM (Dense+MoE) | `llama.cpp` | Dense+Sparse MoE 混排 (`E160/k16`) + `attn_gate` · 15B/A2.5B | `MiniCPM5-15B-A2.5B-Q4_K_M.gguf` (`8.49 GiB`) | [HF](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B) | SoC / 切核 |
@@ -85,7 +85,7 @@
 | 10 | [**LFM2-1.2B**](#model-lfm2-12b) | LLM (ShortConv) | `llama.cpp` | 16L (10×Gated `shortconv` + 6×GQA) · 1.2B | `LFM2-1.2B-Q4_K_M.gguf` (`697.0 MiB`) | [HF](https://huggingface.co/LiquidAI/LFM2-1.2B-GGUF) | SoC / 切核 |
 | 11 | [**Llama-3.2-3B-Instruct**](#model-llama-32-3b) | LLM (Dense) | `llama.cpp` | `llama` · Normal RoPE + `rope_freqs` · 3B | `Llama-3.2-3B-Instruct-Q4_K_M.gguf` (`1.87 GiB`) | [HF](https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF) | SoC |
 | 12 | [**Qwen2.5-3B-Instruct**](#model-qwen25-3b) | LLM (Dense) | `llama.cpp` | `qwen2` · QKV F32 Bias + `n_kv_heads=2` · 3B | `Qwen2.5-3B-Instruct-Q4_K_M.gguf` (`1.95 GiB`) | [HF](https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF) | SoC |
-| 13 | [**Qwen3-0.6B**](#model-qwen3-06b) | LLM (Dense) | `llama.cpp` | `qwen3` · NEOX RoPE + QK-Norm · 0.6B | `Qwen3-0.6B-Q4_K_M.gguf` (`373 MiB`) | [HF](https://huggingface.co/unsloth/Qwen3-0.6B-GGUF) | SoC |
+| 13 | [**Qwen3-0.6B**](#model-qwen3-06b) | LLM (Dense) | `llama.cpp` | `qwen3` · NEOX RoPE + QK-Norm · 0.6B | `Qwen3-0.6B-Q4_K_M.gguf` (`373 MiB`) | [HF](https://huggingface.co/unsloth/Qwen3-0.6B-GGUF) | SoC / 双芯 PP=2 / 双芯 TP=2 |
 | 14 | [**Qwen3-8B**](#model-qwen3-8b) | LLM (Dense) | `llama.cpp` | `qwen3` · 36L · NEOX RoPE + QK-Norm · 8.19B | `Qwen3-8B-Q4_K_M.gguf` (`4.68 GiB`) | [HF](https://huggingface.co/Qwen/Qwen3-8B-GGUF) · [MS](https://www.modelscope.cn/models/Qwen/Qwen3-8B-GGUF) | SoC / 切核 |
 | 15 | [**Muse-Glimmer-1.5-30B**](#model-muse-glimmer-15-30b) | LLM (Dense Hybrid) | `llama.cpp` | 52L · 3:1 SWA+NoPE + 4-Norm + `attn_gate` + `softcap=20` · 27.85B | `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` (`14.61 GiB`) | [HF](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) · [MS](https://www.modelscope.cn/models/unsloth/Muse-Glimmer-1.5-30B-GGUF) | SoC / 双芯 PP=2 / 双芯 TP=2 (C2C) / 切核 |
 | 16 | [**NemoChonk-Nano-95B-A7B-Preview**](#model-nemochonk-nano-95b-a7b) | LLM (Sparse MoE) | `llama.cpp` (PR #35028+) | 40L · Linear-HC + 32×GDP + 8×NoPE MQA/Indexer + Latent MoE (`E512/k10`, `MXFP4`, `RELU_SQR`) · 95.2B/A6.7B | `UD-Q4_K_XL-0000{1,2}.gguf` (`49.72 GiB`) | [HF](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF) · [MS](https://www.modelscope.cn/models/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF) | SoC (64GB TPU+VPP 双堆 ION) |
@@ -238,11 +238,11 @@
 #### 条件 C：双芯协同（SoC `dev 0` + PCIe EP `dev 1`，最多 5 条）
 | # | 测试场景与口径 | 性能指标 | 精度与一致性 | 来源版本 |
 |---:|---|---|---|---|
-| 1 | Dual `PP=2`（`UD-Q4_K_S`, `-ub 2048, C=512`, `DirectMmapDma`） | `pp512 1,214.38` / **`pp2048 1,805.61`**（**`1.40×`** vs SoC / **`1.50×`** vs EP）/ `tg128 34.98 t/s` | PPL `7.1095` vs SoC `7.1047` (`0.068%`)；双卡投毒一致 | PR #69 |
-| 2 | Dual `PP=2`（`UD-Q4_K_S`, `FORCE_HOST_XFER=1`, 纯 `2× EP` 模拟） | **`pp2048 1,805.71`**（相对直连 **`+0.00%`**）/ `tg128 34.90 t/s` | 拓扑无关通用路径验证通过 | PR #69 |
+| 1 | **Dual `PP=2` 异步双缓冲 + 跨微批流水线**（`UD-Q4_K_S`, `PpAsyncPipeline` + `.get_tensor_async`, `-fa 1 -lm none`） | `-ub 512`：`pp512 1,247.61` / **`pp2048 1,874.29`**（`+57.3%`）/ **`pp4096 2,028.64`** / **`pp8192 2,043.87`**；`-ub 2048`：`pp4096 2,105.30` / **`pp8192 2,272.50`**（`SPLIT=19,21` 达 **`2,349.45 t/s`**，`1.46×` vs 单芯 / `+18.2%` vs `TP=2`）；`tg128@d=0/2048`: `35.87 / 35.19`；`B=8 S_PP 1,597.31` / `S_TG 82.88 t/s` | 8c PPL `6.2641` vs 单芯 `6.2600`（`+0.065%`）；短/2,197-tok 5-ubatch `1024 MiB` 投毒 3 路 SHA-256 逐字节一致，`fallback=0` | PR #94 |
+| 2 | **Dual `PP=2` `FORCE_HOST_XFER=1`**（`UD-Q4_K_S`, 纯 `2× PCIe EP` 模拟, `-ub 2048`） | `pp2048 1,838.93` / **`pp4096 2,091.04`** / **`pp8192 2,214.55 t/s`**（相对直连衰减 `<0.7%`，跨卡搬运已完全隐藏于双阶段流水） | 1024 MiB 双卡投毒与直连 `PP=2` / 单芯 SHA-256 逐字节一致，`fallback=0` | PR #94 |
 | 3 | Dual `TP=2`（Host `C2C=0`, `UD-Q4_K_S` / `UD-Q4_K_M`） | `Q4_K_S`: `pp512 784.82` / `tg128 23.26 t/s`；`Q4_K_M`: `pp512 680.19` / `tg64 23.17 t/s` | PPL `7.1018` (`0.041%`)；`ar_pct=11.7%`；双卡投毒一致 | PR #69/#84 |
 | 4 | **Dual `TP=2` 硬件 C2C（`UD-Q4_K_M`, `C2C=1`）** | `pp512 709.14` / **`tg64 56.29 t/s`**（**`2.43×`** vs `C2C=0` `23.17 t/s`） | `ar_pct=0.0%`（`dec=18.96 ms`）；Greedy 32 tok vs `C2C=0` **EXACT_MATCH** | PR #84 |
-| 5 | **Dual `TP=2` 硬件 C2C 融合 Prefill & 2K Decode**（`UD-Q4_K_S`, `C2C=1`, 512 KiB×2 乒乓 C2C AR + 3-Wave Shared-JIT） | `-ub 512`：`pp2048 1,552.78`（`2.10×`）；`-ub 2048`：**`pp2048 2,113.93`**（`2.86×`，达物理上限 `92.7%`）/ **`pp4096 2,027.09`** / **`pp8192 1,987.12 t/s`**；**`tg128@d=0 64.14`** / **`tg128@d=2048 64.42 t/s`**（稳态 `~66.3`）；**`B=8 S_TG 111.91 t/s`** | 8c PPL `6.2706`（`+0.185%`）/ 16c `7.1243`（`+0.119%`）；1024 MiB 双卡投毒 5 组逐字节一致，`fallback=0` | PR #93 |
+| 5 | **Dual `TP=2` 硬件 C2C 融合 Prefill & 2K Decode**（`UD-Q4_K_S`, `C2C=1`, 512 KiB×2 乒乓 C2C AR + 3-Wave Shared-JIT） | `-ub 512`：`pp2048 1,552.78`（`2.10×`）；`-ub 2048`：**`pp2048 2,113.93`**（`2.86×`，达物理上限 `92.7%`）/ **`pp4096 2,027.09`** / **`pp8192 1,987.12 t/s`**；**`tg128@d=0 64.14`** / **`tg128@d=2048 64.42 t/s`**（稳态 `~66.3`）；**`B=8 S_TG 111.91 t/s`**（PR #94 复测零回退：`2,116.33 / 2,042.37 / 64.84`） | 8c PPL `6.2706`（`+0.185%`）/ 16c `7.1243`（`+0.119%`）；1024 MiB 双卡投毒 5 组逐字节一致，`fallback=0` | PR #93/#94 |
 
 #### 条件 D：多模态 ViT（最多 5 条）
 | # | 测试场景与口径 | 性能指标 | 精度与一致性 | 来源版本 |
@@ -270,7 +270,13 @@
 |---:|---|---|---|---|
 | 1 | **`TP=2` 硬件 C2C 融合 Prefill & Decode**（`C2C=1`，乒乓 C2C AR + `direct_archive` + 单组 `join_scores`） | `-ub 512`：`pp512 940.87` / `pp2048 864.61`（稳态 `~945`，`2.16×–2.31×`）；`-ub 2048`：**`pp2048 1,261.11`**（`2.57×` vs 基线 / `3.23×` vs PR #90，达物理上限 `91.4%`）/ `pp4096 1,003.17`（稳态 `~1,150`）/ `pp8192 928.34`（稳态 `~1,055`）；**`tg128@d=0 43.12`** / **`tg128@d=2048 36.07 t/s`**（`+6.6%`） | 8c PPL `7.0662`（`+0.103%`）；`d>=2K` Sparse QSA 双卡 1024 MiB 投毒逐字节一致，`fallback=0` | PR #93 |
 | 2 | **`TP=2` 硬件 C2C 连续合批（`B=4 / B=8`）** | **`B=4 S_TG 72.62`**（`1.23×` vs 单芯）/ **`B=8 S_TG 91.92 t/s`**（`1.24×` vs 单芯） | `fallback=0`，`0 OOM` | PR #90 |
-| 3 | **`TP=2` 硬件 C2C 长上下文 Sparse QSA Prefill**（`-ub 2048`, `d=2048`, 零拷贝 `rope_mask_ion`） | `pp512@d=2048 640.48`（稳态 `~882 t/s`） / `pp2048@d=2048 768.86`（稳态 `~1,131 t/s`） | `fallback=0`，`0 mbox timeout` | PR #93 |
+| 3 | **`TP=2` 硬件 C2C 长上下文 Sparse QSA Prefill**（`-ub 2048`, `d=2048`, 零拷贝 `rope_mask_ion`） | `pp512@d=2048 640.48`（稳态 `~882 t/s`） / `pp2048@d=2048 768.86`（稳态 `~1,131 t/s`）；PR #94 惰性缓存扩容后 `pp4096` 进一步升至 **`1,125.32 t/s`**（`+12.2%`），`tg128 43.50 t/s` | `fallback=0`，`0 mbox timeout` | PR #93/#94 |
+
+#### 条件 C：双芯协同 `PP=2`（SoC `dev 0` + PCIe EP `dev 1`，原生 HC+QSA+PLE 4-Stream 异步双缓冲流水线，最多 5 条）
+| # | 测试场景与口径 | 性能指标 | 精度与一致性 | 来源版本 |
+|---:|---|---|---|---|
+| 1 | **Dual `PP=2` 原生 HC+QSA+PLE 异步流水**（默认 `-fa 1 -lm mmap`） | `-ub 512`：`pp512 835.59` / **`pp2048 1,167.94`**（`+35.1%` vs `TP=2`）/ **`pp4096 1,197.61`** / `pp8192 1,129.87`；`-b 8192 -ub 2048`：`pp2048 1,150.93` / **`pp4096 1,214.48`**（`SPLIT=18,22` 达 **`1,244.74 t/s`**，`1.69×` vs 单芯 / `+7.9%` vs `TP=2`，插件内 `exec 1,705 t/s`）/ **`pp8192 1,129.52 t/s`**（`+21.7%` vs `TP=2`）；`tg128@d=0/2048`: `26.63 / 22.73 t/s` | 8c PPL `7.0684`（vs 单芯 `7.0914` / `TP=2 7.0481`）；2,237-tok `d>=2K` Sparse QSA 探针 4 路 `1024 MiB` 投毒 SHA-256 逐字节一致（冷启动 Prompt `946.62 t/s = 2.03× TP=2`） | PR #94 |
+| 2 | **Dual `PP=2` 长上下文、并发合批与 `FORCE_HOST_XFER=1` 对照** | `d=2048`: `pp512 718.01` / `pp2048 947.78 t/s`；`llama-batched-bench B=4/8`: `S_PP 700.70 / 806.84`, `S_TG 54.19 / 68.38 t/s`；`FORCE_HOST_XFER=1` `-ub 2048`: `pp2048/4096/8192 = 1,175.70 / 1,212.64 / 1,124.44 t/s`（几乎零衰减） | `fallback=0`，`0 mbox timeout`，1024 MiB 投毒与直连一致 | PR #94 |
 
 ---
 
@@ -383,6 +389,11 @@
 | # | 测试场景与口径 | 性能指标 | 精度与一致性 | 来源版本 |
 |---:|---|---|---|---|
 | 1 | `llama-bench` 单流 | `pp512 7,372.8` / `tg128 161.05 t/s` | `fallback=0`，1024 MiB 投毒一致 | PR #31 |
+
+#### 条件 B：双芯协同 `PP=2` / `TP=2`（SoC `dev 0` + PCIe EP `dev 1`，最多 5 条）
+| # | 测试场景与口径 | 性能指标 | 精度与一致性 | 来源版本 |
+|---:|---|---|---|---|
+| 1 | **Dual `PP=2` 异步双缓冲流水线**（`-b 2048 -ub 512`） | `pp512 9,776.79` / **`pp2048 10,306.94 t/s`**（**`2.28×`** vs 同机单芯 `4,522.92`，**`+18.9%`** vs `TP=2` `8,669.16`）/ `tg128 140.77 t/s` | `wiki.test.raw` PPL `22.4902` vs 单芯 `22.4909`（`-0.003%`）；1024 MiB 投毒 SHA-256 逐字节一致 | PR #94 |
 
 ---
 

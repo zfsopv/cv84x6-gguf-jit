@@ -243,7 +243,8 @@ python3 tools/convert_campplus_to_gguf.py \
 | `GGML_BACKEND_PATH` | `.deb` 安装后默认 `/opt/sophon/cv84x6-gguf-jit/libexec/llama/lib/libggml-cv84x6.so` | 指向 `libggml-cv84x6.so` 的绝对路径（`.deb` 下 `sd-*` 包装器自动路由至 `libexec/sd/lib/libggml-cv84x6.so`；用户显式指定外部测试 `.so` 时原样透传） |
 | `LLAMA_CACHE` | `.deb` 安装后默认 `/data/llama-data` | `llama.cpp` 使用 `-hf` / `-mu` 自动拉取 GGUF 模型的默认本地缓存目录 |
 | `CV84X6_CORE_LIST` | 未设（4 核 `0,1,2,3`） | 运行时指定物理绑核与核宽，如 `3`（1 核）、`0,1` / `2,3`（2 核）、`0,1,2,3`（4 核）；非法配置强报错不静默回退 CPU |
-| `CV84X6_MULTI_MODE` | `none`（默认关闭） | 多卡协同模式：`tp`（张量并行，支持硬件 C2C 单发射融合）、`pp`（流水线微批并行），用于双芯/多芯推理 |
+| `CV84X6_MULTI_MODE` | `none`（默认关闭） | 多卡协同模式：`tp`（张量并行，支持硬件 C2C 单发射融合）、`pp`（异步双缓冲流水线微批并行，原生支持标准 LLM/MoE 与 HC+QSA+PLE），用于双芯/多芯推理 |
+| `CV84X6_PP_SPLIT` | 自动加权切分 | `PP=2` 自定义各阶段层数分配（如 `19,21` 或 `18:22`），用于微调 SoC + PCIe EP 异构芯片或含 `lm_head` 的末阶段负载均衡 |
 | `CV84X6_C2C_ALLREDUCE` | `auto` | 双芯 `TP=2` 硬件 CDMA C2C AllReduce 开关：`auto`（检测到 C2C 拓扑自动启用，否则无感回退 `DeviceLink`）、`1`（强制开启）、`0`（强制走 Host/DirectMmap 对照） |
 | `CV84X6_POISON_ION_MIB` | `0`（关闭） | 开发/验收期脏显存投毒自检（如设 `1024` 在分配 ION 前写入 NaN 载荷验证零未初始化读取）；生产基准测试保持关闭 |
 | `CV84X6_GDN_FP32_STATE` | `0`（BF16 持久态） | 设为 `1` 将 GDN 持久 DDR 状态强制切回 FP32（用于精度对照排查） |
@@ -257,7 +258,7 @@ python3 tools/convert_campplus_to_gguf.py \
 ```text
 include/cv84x6/   公共头文件（ISA、GGUF、运行时、通用/MoE/MTP/Qwen4/ViT/语音/扩散 JIT、GGML 后端接口）
 src/              纯 C++17 核心实现与模块化后端目录（src/backend/）
-tests/            22 组宿主机/板端 CTest 回归测试（含 G2 离线 ISA 静态审计、G3 开源软件 ISA 仿真器、C2C AllReduce 双 Rank 仿真、TDNN/转换器单测与 50-op 奇偶校验）
+tests/            23 组宿主机/板端 CTest 回归测试（含 G2 离线 ISA 静态审计、G3 开源软件 ISA 仿真器、C2C AllReduce 双 Rank 仿真、HC PP=2 切分仿真、TDNN/转换器单测与 50-op 奇偶校验）
 tools/            独立 CLI、G4 合成 GGUF E2E CI、上游 6 套插件测试、G6 合规门禁、G7 实硅 Fuzz/终审脚本与评测工具
 docs/             Release 测试与无实机 CI 流程手册（docs/release-testing.md）及深度性能消融/审计报告
 .github/workflows GitHub Actions 无实机 CI（ci.yml）与发版门禁/ARM64 QEMU 单一 .deb 打包流水线（release-gate.yml）
