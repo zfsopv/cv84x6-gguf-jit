@@ -5,6 +5,7 @@
 #include "ggml-backend.h"
 
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -51,6 +52,79 @@ struct DeviceContext {
     BareRuntime* ensure_runtime();
     MultiDeviceGroup* ensure_multi_group();
 #endif
+
+    // Optional hooks registered by active virtual multi-chip BackendContexts to drain
+    // in-flight asynchronous PP Stage 1 jobs before buffer reads/writes/clears.
+    std::mutex pp_drain_mu;
+    std::vector<std::pair<const void*, std::function<void()>>> pp_drain_hooks;
+    using PpSyncLogitsFn = std::function<bool(const ggml_tensor*, void*, size_t, size_t)>;
+    std::vector<std::pair<const void*, PpSyncLogitsFn>> pp_sync_logits_hooks;
+
+    void register_pp_drain_hook(const void* owner, std::function<void()> fn) {
+        std::lock_guard<std::mutex> lk(pp_drain_mu);
+        for (auto& kv : pp_drain_hooks) {
+            if (kv.first == owner) {
+                kv.second = std::move(fn);
+                return;
+            }
+        }
+        pp_drain_hooks.emplace_back(owner, std::move(fn));
+    }
+
+    void register_pp_sync_logits_hook(const void* owner, PpSyncLogitsFn fn) {
+        std::lock_guard<std::mutex> lk(pp_drain_mu);
+        for (auto& kv : pp_sync_logits_hooks) {
+            if (kv.first == owner) {
+                kv.second = std::move(fn);
+                return;
+            }
+        }
+        pp_sync_logits_hooks.emplace_back(owner, std::move(fn));
+    }
+
+    void unregister_pp_drain_hook(const void* owner) {
+        std::lock_guard<std::mutex> lk(pp_drain_mu);
+        for (size_t i = 0; i < pp_drain_hooks.size(); ++i) {
+            if (pp_drain_hooks[i].first == owner) {
+                pp_drain_hooks.erase(pp_drain_hooks.begin() + static_cast<ptrdiff_t>(i));
+                break;
+            }
+        }
+        for (size_t i = 0; i < pp_sync_logits_hooks.size(); ++i) {
+            if (pp_sync_logits_hooks[i].first == owner) {
+                pp_sync_logits_hooks.erase(pp_sync_logits_hooks.begin() + static_cast<ptrdiff_t>(i));
+                break;
+            }
+        }
+    }
+
+    void drain_pp_async() {
+        std::vector<std::function<void()>> fns;
+        {
+            std::lock_guard<std::mutex> lk(pp_drain_mu);
+            fns.reserve(pp_drain_hooks.size());
+            for (const auto& kv : pp_drain_hooks) {
+                if (kv.second) fns.push_back(kv.second);
+            }
+        }
+        for (auto& fn : fns) fn();
+    }
+
+    bool try_materialize_pp_sync_logits(const ggml_tensor* tensor, void* dst, size_t offset, size_t size) {
+        std::vector<PpSyncLogitsFn> fns;
+        {
+            std::lock_guard<std::mutex> lk(pp_drain_mu);
+            if (pp_sync_logits_hooks.empty()) return false;
+            fns.reserve(pp_sync_logits_hooks.size());
+            for (const auto& kv : pp_sync_logits_hooks) {
+                if (kv.second) fns.push_back(kv.second);
+            }
+        }
+        for (auto& fn : fns) {
+            if (fn(tensor, dst, offset, size)) return true;
+        }
+        return false;
+    }
 };
 
 } // namespace cv84x6::backend

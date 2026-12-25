@@ -186,10 +186,53 @@ bool try_materialize_pending_logits(BufferContext* bctx, uint64_t base_off, void
 
     auto tp_head0 = ctx.profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
-    // DeferredHead: materialize output_norm + lm_head on NPU on demand!
+    const bool full_direct = aligned && offset == 0 && size == total_f32_bytes;
+    const uint32_t head_chunk_max = 256u;
+    if (!materialize_deferred_head_direct(entry, dst, offset, size)) return false;
+
+    if (ctx.profile) {
+        ctx.prof.pp_head_us += us_since(tp_head0);
+    }
+
+    if (!full_direct) {
+        // Promote once for subsequent slices, including device copies.
+        bctx->write_raw(base_off, ctx.host_f32_out.data(), total_f32_bytes);
+        bctx->record_write(base_off, ctx.host_f32_out.data(), total_f32_bytes, true);
+    } else if (entry.n_outputs <= head_chunk_max) {
+        // Single-chunk logits remain live in logits_ion for any follow-up read
+        std::lock_guard<std::mutex> lk(bctx->mu);
+        auto it = bctx->pending_logits.find(base_off);
+        if (it != bctx->pending_logits.end() && it->second.gen == entry.gen) {
+            it->second.kind = PendingLogitsKind::ReadyIon;
+        }
+    } else {
+        // Only the last chunk remains in logits_ion. Preserve the full
+        // logical tensor before dropping the deferred entry.
+        bctx->write_raw(base_off, dst, total_f32_bytes);
+        bctx->record_write(base_off, dst, total_f32_bytes, false);
+    }
+    return true;
+}
+
+bool materialize_deferred_head_direct(const PendingLogitsEntry& entry, void* dst, size_t offset, size_t size) {
+    if (!entry.backend_ctx) return false;
+    auto& ctx = *entry.backend_ctx;
     BareRuntime* rt = ctx.dev_ctx->ensure_runtime();
     auto* wbuf0 = find_buffer(entry.wbuf_handle);
     if (!rt || !wbuf0) return false;
+
+    const size_t total_elems = static_cast<size_t>(entry.n_outputs) * entry.vocab_size;
+    const size_t total_f32_bytes = total_elems * sizeof(float);
+    if (offset > total_f32_bytes || size > total_f32_bytes - offset) return false;
+    if (size == 0) return true;
+
+    const bool aligned = (offset % sizeof(float)) == 0 && (size % sizeof(float)) == 0 &&
+                         (reinterpret_cast<uintptr_t>(dst) % alignof(float)) == 0;
+    const bool full_direct = aligned && offset == 0 && size == total_f32_bytes;
+    if (!full_direct) {
+        ctx.host_f32_out.resize(total_elems);
+    }
+    float* dst_f32_base = full_direct ? static_cast<float*>(dst) : ctx.host_f32_out.data();
 
     auto ensure_ion = [&](IonBuffer& buf, size_t need) {
         if (!buf.valid() || buf.size() < need) {
@@ -198,12 +241,6 @@ bool try_materialize_pending_logits(BufferContext* bctx, uint64_t base_off, void
             rt->sync_all();
         }
     };
-
-    const bool full_direct = aligned && offset == 0 && size == total_f32_bytes;
-    if (!full_direct) {
-        ctx.host_f32_out.resize(total_elems);
-    }
-    float* dst_f32_base = full_direct ? static_cast<float*>(dst) : ctx.host_f32_out.data();
 
     const uint32_t head_chunk_max = 256u;
     const uint64_t h_hash = entry.structural_hash ^ 0x48454144ULL;
@@ -279,27 +316,8 @@ bool try_materialize_pending_logits(BufferContext* bctx, uint64_t base_off, void
 
     ctx.pending_head_unconsumed = false;
     ctx.stats.lazy_head_materialized++;
-    if (ctx.profile) {
-        ctx.prof.pp_head_us += us_since(tp_head0);
-    }
-
     if (!full_direct) {
         std::memcpy(dst, reinterpret_cast<const uint8_t*>(ctx.host_f32_out.data()) + offset, size);
-        // Promote once for subsequent slices, including device copies.
-        bctx->write_raw(base_off, ctx.host_f32_out.data(), total_f32_bytes);
-        bctx->record_write(base_off, ctx.host_f32_out.data(), total_f32_bytes, true);
-    } else if (entry.n_outputs <= head_chunk_max) {
-        // Single-chunk logits remain live in logits_ion for any follow-up read
-        std::lock_guard<std::mutex> lk(bctx->mu);
-        auto it = bctx->pending_logits.find(base_off);
-        if (it != bctx->pending_logits.end() && it->second.gen == entry.gen) {
-            it->second.kind = PendingLogitsKind::ReadyIon;
-        }
-    } else {
-        // Only the last chunk remains in logits_ion. Preserve the full
-        // logical tensor before dropping the deferred entry.
-        bctx->write_raw(base_off, dst, total_f32_bytes);
-        bctx->record_write(base_off, dst, total_f32_bytes, false);
     }
     return true;
 }

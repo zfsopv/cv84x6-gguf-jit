@@ -138,6 +138,52 @@ void LlmBatch::mirror_attention_from(BackendContext& dst_ctx, const BackendConte
                       max_seq, mask_cols, g.M, kv_rows_slices);
 }
 
+void LlmBatch::mirror_attention_owned(BackendContext& dst_ctx, const LlmBatch& src,
+                                      const MatchedLlmGraph& g) {
+    max_seq = src.max_seq;
+    n_kv_streams = src.n_kv_streams;
+    kv_stream_bytes =
+        static_cast<uint64_t>(first_fa->n_kv_heads) * max_seq * first_fa->head_dim * 2ULL;
+
+    // Register head-major KV layouts once on destination rank's KV buffer.
+    {
+        std::lock_guard<std::mutex> lk(kv_buf->mu);
+        if (kv_buf->kv_layouts.empty()) {
+            const uint64_t total_kv_tensor_bytes = static_cast<uint64_t>(n_kv_streams) * kv_stream_bytes;
+            for (const auto& l : g.layers) {
+                if (l.is_gdn) continue;
+                for (const ggml_tensor* kt : {l.k_cache, l.v_cache}) {
+                    if (!kt) continue;
+                    const uint64_t boff = kv_buf->offset_of(kt);
+                    KvTensorLayout kvl;
+                    kvl.base_off = boff;
+                    kvl.end_off = boff + total_kv_tensor_bytes;
+                    kvl.n_kv_heads = l.n_kv_heads;
+                    kvl.max_seq = max_seq;
+                    kvl.head_dim = l.head_dim;
+                    kvl.n_streams = n_kv_streams;
+                    kv_buf->kv_layouts[boff] = kvl;
+                }
+            }
+        }
+    }
+
+    mrope_used = src.mrope_used;
+    has_kq_mask = src.has_kq_mask;
+    has_kv_rows = src.has_kv_rows;
+    mask_cols = src.mask_cols;
+    kv_rows_slices = src.kv_rows_slices;
+    freq_factors_ptr = (!dst_ctx.host_freq_factors.empty() && src.freq_factors_ptr != nullptr)
+                           ? dst_ctx.host_freq_factors.data()
+                           : nullptr;
+    shifted = n_kv_streams == 1u && !env_flag("CV84X6_NO_KV_CHRONO") &&
+              kv_buf->remember_positions(max_seq, dst_ctx.host_kidxs_buf, dst_ctx.host_pos_buf);
+    mask_view.emplace(dst_ctx.host_kidxs_buf.data(),
+                      has_kq_mask ? dst_ctx.host_mask_f16.data() : nullptr,
+                      has_kv_rows ? dst_ctx.host_kv_rows_buf.data() : nullptr,
+                      max_seq, mask_cols, g.M, kv_rows_slices);
+}
+
 bool LlmEmbeddings::prepare(BackendContext& ctx, const MatchedLlmGraph& g) {
     use_fused_get_rows =
         ctx.opt_fused_get_rows && g.has_fused_get_rows &&

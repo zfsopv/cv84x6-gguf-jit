@@ -1607,6 +1607,61 @@ TEST_CASE(c2c_pingpong_allreduce_and_fused_prefill_resnorm_bit_exact) {
     }
 }
 
+// ============================================================================
+// Unidirectional PP Stage Handoff (emit_c2c_send_recv_2chip): Decode + Multi-Chunk Prefill
+// ============================================================================
+TEST_CASE(c2c_send_recv_2chip_unidirectional_handoff) {
+    // Test sizes covering:
+    //  - 4096 B: 1-tok H=2048 MoE decode (Core 3 single-core fast path, zero GDMA barriers)
+    //  - 16384 B: 1-tok 4*H=8192 HC decode (Core 3 single-core boundary)
+    //  - 65536 B: 16-tok H=2048 small prefill (4-core parallel drain, single L2 tile)
+    //  - 1052672 B (1028 KiB): 257-tok H=2048 prefill (3 tiles: 512K + 512K + 4K uneven tail L2 ping-pong!)
+    const std::vector<uint32_t> test_bytes = {4096u, 16384u, 65536u, 1052672u};
+    for (uint32_t nb : test_bytes) {
+        const uint64_t src_off = 4096ULL;
+        const uint64_t dst_off = 8192ULL; // intentionally distinct from src_off!
+        const size_t region_sz = align_up_sz(static_cast<size_t>(dst_off) + nb + 8192ULL, 4096ULL);
+
+        MultiCoreCmdBuffer cmd0(4, 0), cmd1(4, 0);
+        uint16_t msg0 = 0x18u, msg1 = 0x18u;
+        uint32_t seq0 = 0u, seq1 = 0u;
+        emit_c2c_send_recv_2chip(cmd0, 0u, kTagActNeuron, src_off, kTagActNeuron, dst_off, nb, msg0, seq0, true);
+        emit_c2c_send_recv_2chip(cmd1, 1u, kTagActNeuron, src_off, kTagActNeuron, dst_off, nb, msg1, seq1, true);
+        cmd0.finalize();
+        cmd1.finalize();
+        ASSERT_TRUE(verify_cmd_buffer(cmd0).ok);
+        ASSERT_TRUE(verify_cmd_buffer(cmd1).ok);
+
+        IsaEmulator e0, e1;
+        e0.alloc_region(kTagActNeuron, region_sz);
+        e1.alloc_region(kTagActNeuron, region_sz);
+
+        std::vector<uint8_t> init0(region_sz, 0xA5u);
+        std::vector<uint8_t> init1(region_sz, 0x5Au);
+        std::vector<uint8_t> payload(nb);
+        for (uint32_t i = 0; i < nb; ++i) {
+            payload[i] = static_cast<uint8_t>((i * 37u + (nb & 0xFFu) + 11u) & 0xFFu);
+        }
+        std::memcpy(init0.data() + src_off, payload.data(), nb);
+        e0.write_region(kTagActNeuron, 0, init0.data(), region_sz);
+        e1.write_region(kTagActNeuron, 0, init1.data(), region_sz);
+
+        auto res = IsaEmulator::execute_dual_rank_c2c(e0, e1, cmd0, cmd1);
+        ASSERT_TRUE(res.ok);
+
+        std::vector<uint8_t> got0(region_sz), got1(region_sz);
+        e0.read_region(kTagActNeuron, 0, got0.data(), region_sz);
+        e1.read_region(kTagActNeuron, 0, got1.data(), region_sz);
+
+        // Rank 0 DDR must be completely untouched; Rank 1 receives bit-exact payload at dst_off
+        // with surrounding guard bytes untouched!
+        ASSERT_EQ(std::memcmp(got0.data(), init0.data(), region_sz), 0);
+        ASSERT_EQ(std::memcmp(got1.data() + dst_off, payload.data(), nb), 0);
+        for (size_t i = 0; i < dst_off; ++i) ASSERT_EQ(got1[i], 0x5Au);
+        for (size_t i = dst_off + nb; i < region_sz; ++i) ASSERT_EQ(got1[i], 0x5Au);
+    }
+}
+
 int main() {
     return test_fw::run_all("c2c allreduce");
 }

@@ -1,4 +1,5 @@
 #include "execute.hpp"
+#include "pp_internal.hpp"
 #include "sharding.hpp"
 #include "backend/buffer.hpp"
 #include "backend/dense.hpp"
@@ -10,6 +11,7 @@
 #include "recurrent_move.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -46,7 +48,9 @@ MatchedLlmLayer remap_layer_for_rank(const MatchedLlmLayer& src, size_t rank) {
     R(l.attn_gate_b);
     R(l.k_cache);
     R(l.v_cache);
-    l.k_cache_view = nullptr;
+    if (!l.qsa.active) {
+        l.k_cache_view = nullptr;
+    }
     R(l.wo);
     R(l.wo_b);
     R(l.attn_post_norm_w);
@@ -156,37 +160,9 @@ MatchedLlmLayer remap_layer_for_rank(const MatchedLlmLayer& src, size_t rank) {
     return l;
 }
 
-struct PpChunkSpec {
-    std::vector<uint32_t> tok_list;
-    bool contiguous = false;
-    uint32_t c0 = 0;
-    bool equal_multistream = false;
-    uint32_t streams = 1;
-    uint32_t tps = 0;
-    uint32_t t0 = 0;
-    bool is_first = false;
-    bool is_last = false;
-    uint32_t fixed_kv_bucket = 0; // Shared graph-wide KV bucket avoids per-chunk JIT plan misses!
-};
-
-uint32_t choose_pp_micro_chunk(uint32_t M, bool is_moe) {
-    const int env_c = env_int("CV84X6_PP_CHUNK", 0);
-    if (env_c >= 16) {
-        return std::min<uint32_t>(M, static_cast<uint32_t>(env_c));
-    }
-    if (is_moe) {
-        // Sparse MoE (e.g. 256 experts, top-8): splitting too finely inflates per-expert weight reads
-        // and launch count proportionally. Keep C=512 for M>=1024 (4 chunks at M=2048, 0 extra reads)
-        // and C=256 for M>=512.
-        if (M >= 1024u) return 512u;
-        if (M >= 512u) return 256u;
-        if (M >= 256u) return 128u;
-        return std::max<uint32_t>(32u, M / 2u);
-    }
-    if (M >= 2048u) return 256u;
-    if (M >= 512u) return 128u;
-    if (M >= 256u) return 64u;
-    return std::max<uint32_t>(16u, M / 4u);
+uint32_t choose_pp_micro_chunk(uint32_t M, bool is_moe, bool inter_ubatch_async = false) {
+    return choose_pp_micro_chunk_policy(
+        M, is_moe, /*is_hc=*/false, inter_ubatch_async, env_int("CV84X6_PP_CHUNK", 0));
 }
 
 // Run one micro-chunk through a Dense pipeline stage.
@@ -827,9 +803,12 @@ MatchedLlmGraph remap_matched_graph_for_rank(const MatchedLlmGraph& g,
     MatchedLlmGraph out = g;
     out.layers.clear();
     out.layers.reserve(layer_end - layer_begin);
+    bool any_ple = false;
     for (size_t i = layer_begin; i < layer_end; ++i) {
         out.layers.push_back(remap_layer_for_rank(g.layers[i], rank));
+        any_ple |= out.layers.back().ple.active;
     }
+    out.has_ple = any_ple;
     out.structural_hash = g.structural_hash ^ hash_salt ^ (static_cast<uint64_t>(rank + 1u) * 0x9e3779b97f4a7c15ULL);
     out.final_hidden_tensor = nullptr;
     if (include_head) {
@@ -852,6 +831,7 @@ MatchedLlmGraph remap_matched_graph_for_rank(const MatchedLlmGraph& g,
         out.output_norm_w = nullptr;
         out.lm_head_w = nullptr;
         out.lm_head_b = nullptr;
+        out.hc_head = MatchedHcMix{};
         out.logits_tensor = nullptr;
         out.sampled_rows.clear();
         out.sampling_tail.valid = false;
@@ -875,6 +855,380 @@ void sync_host_batch_to_sub_ctx(const BackendContext& parent, BackendContext& su
     sub.qsa_rope_table = parent.qsa_rope_table;
 }
 
+// ============================================================================
+// PpAsyncPipeline — Double-Buffered Ping-Pong & Inter-Ubatch Async PP=2 Engine
+// ============================================================================
+
+PpAsyncPipeline::PpAsyncPipeline(BackendContext& parent, MultiDeviceGroup& group)
+    : parent_(parent), group_(group) {}
+
+PpAsyncPipeline::~PpAsyncPipeline() {
+    try {
+        drain();
+    } catch (...) {
+    }
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        stop_ = true;
+    }
+    cv_out_free_.notify_all();
+    cv_in_free_.notify_all();
+    cv_xfer_.notify_all();
+    cv_stage1_.notify_all();
+    if (xfer_thr_.joinable()) xfer_thr_.join();
+    if (stage1_thr_.joinable()) stage1_thr_.join();
+}
+
+void PpAsyncPipeline::start_workers_locked() {
+    if (started_) return;
+    started_ = true;
+    xfer_thr_ = std::thread(&PpAsyncPipeline::xfer_loop, this);
+    stage1_thr_ = std::thread(&PpAsyncPipeline::stage1_loop, this);
+}
+
+void PpAsyncPipeline::ensure_handoff_capacity(size_t bytes) {
+    if (bytes == 0u) return;
+    if (bytes <= allocated_cap_) return;
+    // Grow staging buffers only when idle so neither worker thread touches the reallocated IonBuffers.
+    drain();
+    const size_t alloc_sz = std::max<size_t>(bytes, 8ULL * 1024ULL * 1024ULL);
+    auto& sc0 = *parent_.multi_sub_ctxs[0];
+    auto& sc1 = *parent_.multi_sub_ctxs[1];
+    sc0.dev_ctx->ensure_runtime();
+    sc1.dev_ctx->ensure_runtime();
+    sc0.ensure_ion(sc0.stage_out_ion, alloc_sz);
+    sc0.ensure_ion(sc0.stage_out_ion_b, alloc_sz);
+    sc1.ensure_ion(sc1.stage_in_ion, alloc_sz);
+    sc1.ensure_ion(sc1.stage_in_ion_b, alloc_sz);
+    allocated_cap_ = alloc_sz;
+}
+
+uint32_t PpAsyncPipeline::acquire_out_slot() {
+    std::unique_lock<std::mutex> lk(mu_);
+    start_workers_locked();
+    const uint32_t slot = next_slot_;
+    cv_out_free_.wait(lk, [&]() { return !slot_out_busy_[slot] || err_ != nullptr; });
+    if (err_) {
+        std::exception_ptr e = err_;
+        err_ = nullptr;
+        lk.unlock();
+        drain();
+        std::rethrow_exception(e);
+    }
+    next_slot_ ^= 1u;
+    return slot;
+}
+
+void PpAsyncPipeline::submit_handoff(uint32_t slot, size_t bytes, std::function<void()> stage1_fn) {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        start_workers_locked();
+        slot_out_busy_[slot] = true;
+        inflight_tasks_.fetch_add(1u, std::memory_order_release);
+        xfer_q_.push_back(XferItem{slot, bytes, std::move(stage1_fn)});
+    }
+    cv_xfer_.notify_one();
+}
+
+void PpAsyncPipeline::drain() {
+    std::exception_ptr e;
+    {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_drain_.wait(lk, [&]() {
+            return inflight_tasks_.load(std::memory_order_acquire) == 0u &&
+                   xfer_q_.empty() && stage1_q_.empty();
+        });
+        if (err_) {
+            e = err_;
+            err_ = nullptr;
+        }
+    }
+    if (e) std::rethrow_exception(e);
+}
+
+void PpAsyncPipeline::set_pending_async_logits(const ggml_tensor* tensor, AsyncLogitsFn fn) {
+    std::lock_guard<std::mutex> lk(mu_);
+    pending_logits_tensor_ = tensor;
+    pending_logits_fn_ = std::move(fn);
+}
+
+void PpAsyncPipeline::clear_pending_async_logits() {
+    std::lock_guard<std::mutex> lk(mu_);
+    pending_logits_tensor_ = nullptr;
+    pending_logits_fn_ = nullptr;
+}
+
+bool PpAsyncPipeline::try_enqueue_get_tensor_async(const ggml_tensor* tensor,
+                                                   void* data,
+                                                   size_t offset,
+                                                   size_t size) {
+    if (!tensor || !data) return false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (pending_logits_tensor_ != tensor || !pending_logits_fn_) {
+            return false;
+        }
+        start_workers_locked();
+        AsyncLogitsFn fn = std::move(pending_logits_fn_);
+        pending_logits_tensor_ = nullptr;
+        pending_logits_fn_ = nullptr;
+        inflight_tasks_.fetch_add(1u, std::memory_order_release);
+        xfer_q_.push_back(XferItem{
+            kTailSlot, 0u,
+            [fn = std::move(fn), data, offset, size]() {
+                fn(data, offset, size);
+            }});
+    }
+    cv_xfer_.notify_one();
+    return true;
+}
+
+bool PpAsyncPipeline::try_materialize_sync_logits(const ggml_tensor* tensor,
+                                                  void* data,
+                                                  size_t offset,
+                                                  size_t size) {
+    if (!tensor || !data) return false;
+    AsyncLogitsFn fn;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (pending_logits_tensor_ != tensor || !pending_logits_fn_) {
+            return false;
+        }
+        fn = std::move(pending_logits_fn_);
+        pending_logits_tensor_ = nullptr;
+        pending_logits_fn_ = nullptr;
+    }
+    drain();
+    fn(data, offset, size);
+    return true;
+}
+
+void PpAsyncPipeline::xfer_loop() {
+    for (;;) {
+        XferItem item;
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_xfer_.wait(lk, [&]() { return stop_ || !xfer_q_.empty(); });
+            if (stop_ && xfer_q_.empty()) return;
+            item = std::move(xfer_q_.front());
+            xfer_q_.pop_front();
+            if (item.slot == kTailSlot) {
+                if (err_) {
+                    if (inflight_tasks_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+                        cv_drain_.notify_all();
+                    }
+                    continue;
+                }
+                stage1_q_.push_back(Stage1Item{kTailSlot, std::move(item.stage1_fn)});
+                lk.unlock();
+                cv_stage1_.notify_one();
+                continue;
+            }
+            // Wait until Stage 1 has consumed stage_in[item.slot] before overwriting it.
+            cv_in_free_.wait(lk, [&]() { return stop_ || !slot_in_busy_[item.slot] || err_ != nullptr; });
+            if (err_) {
+                slot_out_busy_[item.slot] = false;
+                if (inflight_tasks_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+                    cv_drain_.notify_all();
+                }
+                cv_out_free_.notify_all();
+                continue;
+            }
+            if (stop_) {
+                slot_out_busy_[item.slot] = false;
+                if (inflight_tasks_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+                    cv_drain_.notify_all();
+                }
+                cv_out_free_.notify_all();
+                return;
+            }
+            slot_in_busy_[item.slot] = true;
+        }
+
+        std::exception_ptr xfer_err;
+        const auto t0 = std::chrono::steady_clock::now();
+        try {
+            auto& sc0 = *parent_.multi_sub_ctxs[0];
+            auto& sc1 = *parent_.multi_sub_ctxs[1];
+            IonBuffer& src = (item.slot == 1u) ? sc0.stage_out_ion_b : sc0.stage_out_ion;
+            IonBuffer& dst = (item.slot == 1u) ? sc1.stage_in_ion_b : sc1.stage_in_ion;
+            parent_.multi_link.copy_d2d(dst, 0, src, 0, item.bytes);
+        } catch (...) {
+            xfer_err = std::current_exception();
+        }
+        const uint64_t dt_us = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+        xfer_us_total.fetch_add(dt_us, std::memory_order_relaxed);
+        xfer_count.fetch_add(1u, std::memory_order_relaxed);
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            slot_out_busy_[item.slot] = false;
+            if (xfer_err) {
+                if (!err_) err_ = xfer_err;
+                slot_in_busy_[item.slot] = false;
+                if (inflight_tasks_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+                    cv_drain_.notify_all();
+                }
+                cv_out_free_.notify_all();
+                cv_in_free_.notify_all();
+                continue;
+            }
+            stage1_q_.push_back(Stage1Item{item.slot, std::move(item.stage1_fn)});
+        }
+        cv_out_free_.notify_all();
+        cv_stage1_.notify_one();
+    }
+}
+
+void PpAsyncPipeline::stage1_loop() {
+    for (;;) {
+        Stage1Item item;
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_stage1_.wait(lk, [&]() { return stop_ || !stage1_q_.empty(); });
+            if (stop_ && stage1_q_.empty()) return;
+            item = std::move(stage1_q_.front());
+            stage1_q_.pop_front();
+        }
+
+        bool released_in = (item.slot == kTailSlot);
+        auto release_in = [&]() {
+            if (released_in) return;
+            released_in = true;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                slot_in_busy_[item.slot] = false;
+            }
+            cv_in_free_.notify_all();
+        };
+
+        std::exception_ptr s1_err;
+        const auto t0 = std::chrono::steady_clock::now();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (err_) s1_err = err_;
+        }
+        if (!s1_err) {
+            auto& sc1 = *parent_.multi_sub_ctxs[1];
+            if (item.slot == kTailSlot) {
+                try {
+                    item.stage1_fn();
+                } catch (...) {
+                    s1_err = std::current_exception();
+                }
+            } else {
+                sc1.stage_in_slot = item.slot;
+                sc1.on_stage_in_consumed = release_in;
+                try {
+                    item.stage1_fn();
+                } catch (...) {
+                    s1_err = std::current_exception();
+                }
+                sc1.on_stage_in_consumed = nullptr;
+                sc1.stage_in_slot = 0u;
+            }
+        }
+        release_in();
+
+        if (item.slot != kTailSlot) {
+            const uint64_t dt_us = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+            stage1_us_total.fetch_add(dt_us, std::memory_order_relaxed);
+            stage1_count.fetch_add(1u, std::memory_order_relaxed);
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (s1_err && !err_) err_ = s1_err;
+            if (inflight_tasks_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+                cv_drain_.notify_all();
+            }
+        }
+    }
+}
+
+bool PpAsyncPipeline::try_c2c_handoff(IonBuffer& dst, size_t dst_off,
+                                      const IonBuffer& src, size_t src_off,
+                                      size_t bytes) {
+    if (bytes == 0u || (bytes & 1u) != 0u) return false;
+    if (group_.size() != 2u || !group_.c2c_allreduce_ready()) return false;
+    if ((src_off & 255u) != 0u || (dst_off & 255u) != 0u) return false;
+    if (bytes > UINT32_MAX) return false;
+
+    const uint64_t key = static_cast<uint64_t>(bytes);
+    PpC2cTransferEntry* entry = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(c2c_mu_);
+        auto it = c2c_cache_.find(key);
+        if (it == c2c_cache_.end()) {
+            PpC2cTransferEntry built;
+            for (uint32_t r = 0; r < 2u; ++r) {
+                BareRuntime* rt = group_.runtime(r);
+                if (!rt || rt->num_cores() != kCoreNum || rt->core_start() != 0u) return false;
+                MultiCoreCmdBuffer cmd(rt->topology());
+                uint16_t msg = 0x18u;
+                uint32_t c2c_seq = 0u;
+                emit_c2c_send_recv_2chip(cmd, r, kTagActNeuron, 0ULL, kTagActNeuron, 0ULL,
+                                         static_cast<uint32_t>(bytes), msg, c2c_seq,
+                                         /*skip_start_barrier=*/true);
+                cmd.finalize();
+                built.prog[r] = detail::StaticProgram::upload(
+                    *rt, cmd, parent_.multi_sub_ctxs[r]->opt_mmap_ion);
+            }
+            auto ins = c2c_cache_.emplace(key, std::move(built));
+            entry = &ins.first->second;
+        } else {
+            entry = &it->second;
+        }
+    }
+
+    const uint64_t addrs[2] = {src.device_addr() + src_off, dst.device_addr() + dst_off};
+    group_.parallel_run([&](size_t r) {
+        MultiFullnetRequest req;
+        entry->prog[r].fill_request(req);
+        req.inputs.push_back({addrs[r], make_tagged_addr(kTagActNeuron, 0), 0});
+        req.sccl = group_.sccl_info(r);
+        group_.runtime(r)->launch_sync(req);
+    });
+    return true;
+}
+
+PpAsyncPipeline& ensure_pp_async_pipeline(BackendContext& ctx, MultiDeviceGroup& group) {
+    if (!ctx.pp_async_state) {
+        auto pipe = std::make_shared<PpAsyncPipeline>(ctx, group);
+        ctx.pp_async_state = pipe;
+        if (ctx.dev_ctx) {
+            std::weak_ptr<PpAsyncPipeline> wp = pipe;
+            ctx.dev_ctx->register_pp_drain_hook(&ctx, [wp]() {
+                if (auto sp = wp.lock()) sp->drain();
+            });
+            ctx.dev_ctx->register_pp_sync_logits_hook(
+                &ctx, [wp](const ggml_tensor* t, void* dst, size_t off, size_t sz) -> bool {
+                    if (auto sp = wp.lock()) return sp->try_materialize_sync_logits(t, dst, off, sz);
+                    return false;
+                });
+        }
+    }
+    return *static_cast<PpAsyncPipeline*>(ctx.pp_async_state.get());
+}
+
+void drain_multi_pp_async(BackendContext& ctx) {
+    if (ctx.pp_async_state) {
+        static_cast<PpAsyncPipeline*>(ctx.pp_async_state.get())->drain();
+    }
+}
+
+bool try_enqueue_multi_pp_get_tensor_async(BackendContext& ctx,
+                                           const ggml_tensor* tensor,
+                                           void* data,
+                                           size_t offset,
+                                           size_t size) {
+    if (!ctx.pp_async_state) return false;
+    return static_cast<PpAsyncPipeline*>(ctx.pp_async_state.get())
+        ->try_enqueue_get_tensor_async(tensor, data, offset, size);
+}
+
 ggml_status execute_multi_llm_graph(BackendContext& ctx, const MatchedLlmGraph& g) {
     if (!ctx.dev_ctx || !ctx.dev_ctx->is_multi_virtual || g.layers.empty()) {
         return GGML_STATUS_FAILED;
@@ -883,9 +1237,6 @@ ggml_status execute_multi_llm_graph(BackendContext& ctx, const MatchedLlmGraph& 
     BufferContext* wbuf_virt = find_buffer(g.layers[0].attn_norm_w->buffer);
     if (!wbuf_virt || !wbuf_virt->multi) return GGML_STATUS_FAILED;
     wbuf_virt->multi->finalize_layout();
-    if (g.has_hc && wbuf_virt->multi->mode != MultiChipMode::Tp) {
-        return GGML_STATUS_FAILED;
-    }
 
     for (const auto& l : g.layers) {
         if (!l.is_gdn && l.k_cache && l.k_cache->buffer) {
@@ -914,6 +1265,7 @@ ggml_status execute_multi_llm_graph(BackendContext& ctx, const MatchedLlmGraph& 
 
     const MultiChipMode mode = wbuf_virt->multi->mode;
     if (mode == MultiChipMode::Tp) {
+        if (ctx.pp_async_state) ctx.drain_pp_async();
         return execute_multi_tp_graph(ctx, g);
     }
     return execute_multi_pp_graph(ctx, g);
@@ -942,22 +1294,41 @@ ggml_status execute_multi_pp_graph(BackendContext& ctx, const MatchedLlmGraph& g
             g, r, lb, le, /*include_head=*/(r + 1u == n_ranks), 0x50504558ULL);
     }
 
+    if (g.has_hc) {
+        return execute_multi_pp_hc(ctx, *group, g, stage_g);
+    }
+
     const bool is_multidomain = !g.has_moe && !g.has_hc && is_multidomain_llm(g);
+    const bool use_c2c = env_flag("CV84X6_PP_C2C") && n_ranks == 2u && group->c2c_allreduce_ready() &&
+                         !ctx.multi_link.force_host_xfer();
+    const bool use_split_pool = !env_flag("CV84X6_NO_PP_SPLIT_POOL");
 
     // Small-batch Decode / Verify (M <= 8): sequential pipeline reusing full Dense/MoE/MultiDomain decode engines!
     if (g.M <= GqaAttentionConfig::kMaxTagStreams) {
+        auto& pipe = ensure_pp_async_pipeline(ctx, *group);
+        pipe.clear_pending_async_logits();
+        pipe.drain();
         const size_t handoff_bytes = static_cast<size_t>(g.M) * g.hidden_size * sizeof(uint16_t);
         for (size_t r = 0; r < n_ranks; ++r) {
             auto& sc = *ctx.multi_sub_ctxs[r];
             sc.use_stage_in_ion = (r > 0u);
             sc.stage_output_keep_in_ion = (r + 1u < n_ranks);
+            sc.stage_in_slot = 0u;
+            sc.on_stage_in_consumed = nullptr;
             if (r > 0u) {
                 auto& prev = *ctx.multi_sub_ctxs[r - 1u];
                 sc.dev_ctx->ensure_runtime();
                 sc.ensure_ion(sc.stage_in_ion, handoff_bytes);
-                ctx.multi_link.copy_d2d(sc.stage_in_ion, 0,
-                                        prev.neuron_ion, prev.stage_out_hidden_off,
-                                        handoff_bytes);
+                if (!use_c2c || !pipe.try_c2c_handoff(sc.stage_in_ion, 0,
+                                                      prev.neuron_ion, prev.stage_out_hidden_off,
+                                                      handoff_bytes)) {
+                    ctx.multi_link.copy_d2d(sc.stage_in_ion, 0,
+                                            prev.neuron_ion, prev.stage_out_hidden_off,
+                                            handoff_bytes);
+                }
+            }
+            if (r > 0u && !ctx.host_outids_buf.empty()) {
+                sc.host_outids_buf = ctx.host_outids_buf;
             }
             ggml_status st = stage_g[r].has_moe
                                  ? execute_matched_moe_llm_graph(sc, stage_g[r])
@@ -974,6 +1345,7 @@ ggml_status execute_multi_pp_graph(BackendContext& ctx, const MatchedLlmGraph& g
 
     // Multi-Domain Prefill (M > 8): Micro-Batched Overlapped Ping-Pong Pipeline across N chips!
     if (is_multidomain) {
+        if (ctx.pp_async_state) ctx.drain_pp_async();
         if (g.has_gated_ple || g.prune_ids != nullptr || g.inp_prune_keep != nullptr) {
             return GGML_STATUS_FAILED;
         }
@@ -1109,11 +1481,26 @@ ggml_status execute_multi_pp_graph(BackendContext& ctx, const MatchedLlmGraph& g
         return GGML_STATUS_SUCCESS;
     }
 
-    // Prefill (M > 8): Micro-Batched Overlapped Ping-Pong Pipeline across N chips!
+    // Prefill (M > 8): Micro-Batched Overlapped Ping-Pong + Inter-Ubatch Async Pipeline!
     const bool is_moe = g.has_moe;
-    const uint32_t chunk_cap = choose_pp_micro_chunk(g.M, is_moe);
+    const bool do_prof = env_flag("CV84X6_PP_PROFILE");
+    auto& pipe = ensure_pp_async_pipeline(ctx, *group);
+    pipe.clear_pending_async_logits();
 
-    // Prepare per-stage runtime state (LlmBatch, RecurrentBatch, aux weights) in parallel
+    const bool has_outputs = (g.n_outputs > 0u) || (g.inp_out_ids == nullptr) ||
+                             (g.h_nextn_dev != nullptr) || g.embedding_output ||
+                             g.sampling_tail.valid || !g.sampled_rows.empty();
+    const bool async_enabled =
+        (n_ranks == 2u) && ctx.pp_inter_ubatch_allowed &&
+        !env_flag("CV84X6_NO_PP_ASYNC") && !env_flag("CV84X6_NO_PP_INTER_UBATCH");
+    const bool can_inter_ubatch_zero_out = async_enabled && !has_outputs;
+    const bool can_inter_ubatch_async_logits =
+        async_enabled && (g.n_outputs > 0u) && (g.logits_tensor != nullptr) &&
+        g.has_output_norm && g.has_lm_head && (g.h_nextn_dev == nullptr) &&
+        !g.embedding_output && !g.sampling_tail.valid && g.sampled_rows.empty();
+    const bool stage1_already_busy = pipe.has_inflight();
+    const bool use_async = (n_ranks == 2u) && !env_flag("CV84X6_NO_PP_ASYNC");
+
     struct StageDenseState {
         std::unique_ptr<DenseRequest> req;
     };
@@ -1126,12 +1513,459 @@ ggml_status execute_multi_pp_graph(BackendContext& ctx, const MatchedLlmGraph& g
         MoeRequest::PrefillConfig cfg{};
     };
 
+    auto build_chunks_for_stage0 = [&](const BackendContext& ref_ctx,
+                                       const LlmBatch& ref_batch,
+                                       const RecurrentBatch& ref_state,
+                                       uint32_t chunk_cap,
+                                       std::vector<PpChunkSpec>& chunks,
+                                       uint32_t& effective_chunk_cap) -> bool {
+        chunks.clear();
+        effective_chunk_cap = chunk_cap;
+        if (ref_batch.equal_streams(ref_ctx) &&
+            (ref_batch.n_gdn_layers == 0 || ref_state.gdn_n_seqs == ref_batch.graph_fa_streams)) {
+            const uint32_t streams = ref_batch.graph_fa_streams;
+            const uint32_t tps_total = ref_batch.graph_fa_tps;
+            const uint32_t tps_cap = std::max<uint32_t>(1u, chunk_cap / std::max<uint32_t>(1u, streams));
+            effective_chunk_cap = streams * tps_cap;
+            for (uint32_t t0 = 0; t0 < tps_total; t0 += tps_cap) {
+                const uint32_t cur_tps = std::min(tps_cap, tps_total - t0);
+                PpChunkSpec ck;
+                ck.equal_multistream = true;
+                ck.streams = streams;
+                ck.tps = cur_tps;
+                ck.t0 = t0;
+                ck.is_first = (t0 == 0u);
+                ck.is_last = (t0 + cur_tps >= tps_total);
+                ck.tok_list.reserve(static_cast<size_t>(streams) * cur_tps);
+                for (uint32_t s = 0; s < streams; ++s) {
+                    for (uint32_t ii = 0; ii < cur_tps; ++ii) {
+                        ck.tok_list.push_back(s * tps_total + t0 + ii);
+                    }
+                }
+                chunks.push_back(std::move(ck));
+            }
+            return true;
+        }
+        if (ref_batch.n_kv_streams == 1u) {
+            const uint32_t nseq = ref_batch.n_gdn_layers ? ref_state.gdn_n_seqs : ref_batch.kv_rows_slices;
+            if (nseq > 1u && (g.M % nseq) == 0u) {
+                const uint32_t tps = g.M / nseq;
+                const uint32_t step = std::max<uint32_t>(1u, chunk_cap / nseq);
+                effective_chunk_cap = nseq * step;
+                for (uint32_t t0 = 0; t0 < tps; t0 += step) {
+                    const uint32_t cur_tps = std::min(step, tps - t0);
+                    PpChunkSpec ck;
+                    ck.contiguous = false;
+                    ck.is_first = (t0 == 0u);
+                    ck.is_last = (t0 + cur_tps >= tps);
+                    ck.tok_list.reserve(static_cast<size_t>(nseq) * cur_tps);
+                    for (uint32_t s = 0; s < nseq; ++s) {
+                        for (uint32_t ii = 0; ii < cur_tps; ++ii) {
+                            ck.tok_list.push_back(s * tps + t0 + ii);
+                        }
+                    }
+                    chunks.push_back(std::move(ck));
+                }
+                return true;
+            }
+            effective_chunk_cap = chunk_cap;
+            std::vector<uint32_t> all_toks(g.M);
+            for (uint32_t i = 0; i < g.M; ++i) all_toks[i] = i;
+            const uint32_t graph_need = ref_batch.last_active_kv(all_toks) + 1u;
+            const uint32_t shared_kv_bucket =
+                choose_kv_bucket(graph_need, ref_batch.max_seq, !ref_batch.has_kv_rows && ref_state.gdn_n_seqs == 1u);
+            for (uint32_t c0 = 0; c0 < g.M; c0 += chunk_cap) {
+                const uint32_t cur_M = std::min(chunk_cap, g.M - c0);
+                PpChunkSpec ck;
+                ck.contiguous = true;
+                ck.c0 = c0;
+                ck.is_first = (c0 == 0u);
+                ck.is_last = (c0 + cur_M >= g.M);
+                ck.fixed_kv_bucket = shared_kv_bucket;
+                ck.tok_list.resize(cur_M);
+                for (uint32_t i = 0; i < cur_M; ++i) ck.tok_list[i] = c0 + i;
+                chunks.push_back(std::move(ck));
+            }
+            return true;
+        }
+        return false;
+    };
+
+    // ------------------------------------------------------------------------
+    // Async 2-chip Ping-Pong + Inter-Ubatch Async Pipeline Path
+    // ------------------------------------------------------------------------
+    if (use_async && !use_c2c) {
+        auto& sc0 = *ctx.multi_sub_ctxs[0];
+        auto& sg0 = stage_g[0];
+        BareRuntime* rt0 = sc0.dev_ctx->ensure_runtime();
+        if (!rt0) return GGML_STATUS_FAILED;
+        BufferContext* wbuf0 = find_buffer(sg0.layers[0].attn_norm_w->buffer);
+        if (!wbuf0) return GGML_STATUS_FAILED;
+
+        sc0.use_stage_in_ion = false;
+        sc0.stage_output_keep_in_ion = true;
+        sc0.last_mask_kv_bucket = 0;
+
+        StageDenseState d0;
+        StageMoeState m0;
+        uint32_t rotary_dim = 128u;
+        bool s0_ok = false;
+
+        if (!is_moe) {
+            auto req = std::make_unique<DenseRequest>(DenseRequest{sc0, sg0, rt0, wbuf0, sc0.profile, false});
+            for (const auto& l : sg0.layers) req->batch.observe(l);
+            if (req->batch.prepare_attention(sc0, sg0) &&
+                req->state.prepare(sc0, rt0, req->batch.rec_buf, sg0, req->batch.first_gdn,
+                                   req->batch.n_gdn_layers, req->batch.gdn_conv_dim)) {
+                req->pack_conv_weights();
+                if (req->batch.input.prepare(sc0, sg0) && req->batch.prepare_outputs(sc0, sg0)) {
+                    rotary_dim = (req->batch.first_fa && req->batch.first_fa->rope.n_dims > 0)
+                                     ? static_cast<uint32_t>(req->batch.first_fa->rope.n_dims)
+                                     : (req->batch.first_fa ? req->batch.first_fa->head_dim : 128u);
+                    req->batch.prepare_rope(sc0, rotary_dim);
+                    d0.req = std::move(req);
+                    s0_ok = true;
+                }
+            }
+        } else {
+            if (m0.layers.resolve(sc0, sg0, wbuf0, m0.batch) &&
+                m0.batch.prepare_attention(sc0, sg0)) {
+                m0.aux = &ensure_moe_aux_pack(wbuf0, *rt0, sg0);
+                if (m0.state.prepare(sc0, rt0, m0.batch.rec_buf, sg0, m0.batch.first_gdn,
+                                     m0.batch.n_gdn_layers, m0.batch.gdn_conv_dim) &&
+                    m0.batch.input.prepare(sc0, sg0) && m0.batch.prepare_outputs(sc0, sg0)) {
+                    rotary_dim = m0.layers.rotary_dim;
+                    m0.batch.prepare_rope(sc0, rotary_dim);
+                    m0.req = std::make_unique<MoeRequest>(
+                        MoeRequest{sc0, sg0, rt0, wbuf0, m0.layers, m0.batch, m0.state, *m0.aux});
+                    m0.req->gdn_conv4_layer_offs.resize(sg0.layers.size());
+                    for (size_t i = 0, gi = 0; i < sg0.layers.size(); ++i) {
+                        if (sg0.layers[i].is_gdn) m0.req->gdn_conv4_layer_offs[i] = m0.state.gdn_conv4_layer_offs[gi++];
+                    }
+                    m0.req->gdn_conv4_run_base =
+                        m0.state.gdn_conv4_base + static_cast<uint64_t>(m0.state.gdn_rs_head) * m0.state.gdn_conv4_slot_bytes;
+                    m0.req->gdn_rec_run_base =
+                        (m0.batch.rec_buf ? m0.batch.rec_buf->base_addr : 0ULL) +
+                        static_cast<uint64_t>(m0.state.gdn_rs_head) * m0.state.gdn_rec_slot_bytes;
+                    m0.cfg.want_all_outputs = false;
+                    m0.cfg.gdn_fp32 = env_flag("CV84X6_GDN_FP32_STATE");
+                    m0.cfg.static_shexp = !env_flag("CV84X6_MOE_NO_STATIC_SHEXP");
+                    m0.cfg.wave_split_en = !env_flag("CV84X6_MOE_NO_WAVE_SPLIT");
+                    m0.cfg.wave_div = static_cast<size_t>(std::clamp(env_int("CV84X6_MOE_WAVE_DIV", 4), 2, 16));
+                    m0.cfg.vec_s4 = !env_flag("CV84X6_MOE_NO_VEC_SCATTER");
+                    m0.cfg.cb_zb = !env_flag("CV84X6_MOE_NO_CB_ZEROBUBBLE");
+                    s0_ok = true;
+                }
+            }
+        }
+        if (!s0_ok) {
+            sc0.stage_output_keep_in_ion = false;
+            return GGML_STATUS_FAILED;
+        }
+
+        const LlmBatch& ref_batch = is_moe ? m0.batch : d0.req->batch;
+        const RecurrentBatch& ref_state = is_moe ? m0.state : d0.req->state;
+        const bool has_scopy =
+            (ref_batch.n_gdn_layers > 0 && !ref_batch.first_gdn->gdn_rs_in_place &&
+             ref_batch.first_gdn->gdn_s_copy != nullptr);
+        const bool need_sync_rs = (ref_batch.n_gdn_layers > 0 && ref_batch.first_gdn->gdn_is_replay);
+        const bool allow_inter_ubatch = can_inter_ubatch_zero_out && !need_sync_rs;
+        BufferContext* head_hb = nullptr;
+        RepackedTensorInfo head_meta{};
+        const bool allow_async_logits =
+            can_inter_ubatch_async_logits && !need_sync_rs && !ref_state.gdn_is_replay &&
+            resolve_weight_meta(stage_g[1].lm_head_w, head_hb, head_meta);
+        const bool leave_inflight = allow_inter_ubatch || allow_async_logits;
+
+        const uint32_t chunk_cap = choose_pp_micro_chunk(
+            g.M, is_moe, /*inter_ubatch_async=*/(allow_inter_ubatch || (stage1_already_busy && g.M <= 1024u)));
+        std::vector<PpChunkSpec> chunks;
+        uint32_t effective_chunk_cap = chunk_cap;
+        if (!build_chunks_for_stage0(sc0, ref_batch, ref_state, chunk_cap, chunks, effective_chunk_cap)) {
+            sc0.stage_output_keep_in_ion = false;
+            return GGML_STATUS_FAILED;
+        }
+
+        uint32_t max_ck_M = 0;
+        for (const auto& ck : chunks) max_ck_M = std::max(max_ck_M, static_cast<uint32_t>(ck.tok_list.size()));
+        const size_t max_handoff_bytes = static_cast<size_t>(max_ck_M) * g.hidden_size * sizeof(uint16_t);
+        pipe.ensure_handoff_capacity(max_handoff_bytes);
+
+        // Owned packet for Stage 1 (zero pointers into transient cgraph tensors when inter-ubatch async!)
+        struct Stage1Packet {
+            MatchedLlmGraph sg1;
+            BufferContext* wbuf1 = nullptr;
+            LlmBatch src_batch_meta;
+            std::vector<int64_t> kidxs;
+            std::vector<int32_t> pos;
+            std::vector<uint16_t> mask_f16;
+            std::vector<int32_t> kv_rows;
+            std::vector<float> freq_factors;
+            std::vector<int32_t> outids;
+            std::vector<int32_t> scopy;
+            bool has_prestaged_scopy = false;
+            RopeFreqTable llm_rope;
+            uint32_t rotary_dim = 128u;
+            uint32_t effective_chunk_cap = 512u;
+            bool has_outputs = false;
+            bool need_h_nextn_all = false;
+            bool want_all_outputs = false;
+            MoeRequest::PrefillConfig moe_cfg{};
+            bool prepared = false;
+            StageDenseState d1;
+            StageMoeState m1;
+        };
+        auto pkt = std::make_shared<Stage1Packet>();
+        pkt->sg1 = stage_g[1];
+        pkt->wbuf1 = find_buffer(pkt->sg1.layers[0].attn_norm_w->buffer);
+        if (!pkt->wbuf1) {
+            sc0.stage_output_keep_in_ion = false;
+            return GGML_STATUS_FAILED;
+        }
+        pkt->src_batch_meta = ref_batch;
+        pkt->kidxs = sc0.host_kidxs_buf;
+        pkt->pos = sc0.host_pos_buf;
+        if (ref_batch.has_kq_mask) pkt->mask_f16 = sc0.host_mask_f16;
+        if (ref_batch.has_kv_rows) pkt->kv_rows = sc0.host_kv_rows_buf;
+        if (ref_batch.freq_factors_ptr) pkt->freq_factors = sc0.host_freq_factors;
+        if (has_outputs) pkt->outids = sc0.host_outids_buf;
+        if (has_scopy) {
+            pkt->scopy = sc0.host_scopy_buf;
+            pkt->has_prestaged_scopy = true;
+        }
+        pkt->llm_rope = sc0.llm_rope_table;
+        pkt->rotary_dim = rotary_dim;
+        pkt->effective_chunk_cap = effective_chunk_cap;
+        pkt->has_outputs = has_outputs;
+        pkt->need_h_nextn_all =
+            pkt->sg1.h_nextn_dev != nullptr || (ref_state.gdn_is_replay && pkt->sg1.h_nextn_tensor != nullptr);
+        pkt->want_all_outputs = has_outputs && (!pkt->sg1.inp_out_ids || pkt->need_h_nextn_all);
+        if (is_moe) {
+            pkt->moe_cfg = m0.cfg;
+            pkt->moe_cfg.want_all_outputs = pkt->want_all_outputs;
+        }
+        if (leave_inflight) {
+            for (auto& l : pkt->sg1.layers) {
+                l.k_cache_view = nullptr;
+                l.gdn_s_copy = nullptr;
+                l.gdn_rep_n = nullptr;
+            }
+        }
+        if (need_sync_rs) pipe.drain();
+
+        const auto t_start = do_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        double s0_ms = 0.0;
+
+        try {
+            for (size_t k = 0; k < chunks.size(); ++k) {
+                const auto& ck = chunks[k];
+                const size_t handoff_bytes = ck.tok_list.size() * g.hidden_size * sizeof(uint16_t);
+
+                const auto ts0 = do_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                {
+                    MoeWorkerPoolSlotGuard pool_guard(0u, use_split_pool);
+                    if (!is_moe) {
+                        run_dense_pp_stage_chunk(*d0.req, ck, effective_chunk_cap);
+                    } else {
+                        run_moe_pp_stage_chunk(*m0.req, m0.cfg, ck, effective_chunk_cap);
+                    }
+                }
+                if (do_prof) {
+                    s0_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+                }
+
+                // Copy Stage 0 output [cur_M, H] -> ping-pong stage_out_ion[slot]
+                const uint32_t slot = pipe.acquire_out_slot();
+                IonBuffer& out_buf = (slot == 1u) ? sc0.stage_out_ion_b : sc0.stage_out_ion;
+                out_buf.copy_from(sc0.neuron_ion, 0, static_cast<size_t>(sc0.stage_out_hidden_off), handoff_bytes);
+                rt0->sync_all();
+
+                const PpChunkSpec ck_copy = ck;
+                pipe.submit_handoff(slot, handoff_bytes, [&, pkt, ck_copy, is_moe, use_split_pool]() {
+                    auto& sc1 = *ctx.multi_sub_ctxs[1];
+                    BareRuntime* rt1 = sc1.dev_ctx->ensure_runtime();
+                    if (!rt1) throw std::runtime_error("cv84x6-pp: missing rank 1 runtime");
+                    MoeWorkerPoolSlotGuard pool_guard(1u, use_split_pool);
+
+                    if (!pkt->prepared) {
+                        sc1.host_kidxs_buf = pkt->kidxs;
+                        sc1.host_pos_buf = pkt->pos;
+                        sc1.host_mask_f16 = pkt->mask_f16;
+                        sc1.host_kv_rows_buf = pkt->kv_rows;
+                        sc1.host_freq_factors = pkt->freq_factors;
+                        sc1.host_outids_buf = pkt->outids;
+                        if (pkt->has_prestaged_scopy) {
+                            sc1.host_scopy_buf = pkt->scopy;
+                            sc1.has_prestaged_scopy = true;
+                        } else {
+                            sc1.has_prestaged_scopy = false;
+                        }
+                        sc1.llm_rope_table = pkt->llm_rope;
+                        sc1.last_mask_kv_bucket = 0;
+
+                        if (!is_moe) {
+                            auto req = std::make_unique<DenseRequest>(
+                                DenseRequest{sc1, pkt->sg1, rt1, pkt->wbuf1, sc1.profile, false});
+                            for (const auto& l : pkt->sg1.layers) req->batch.observe(l);
+                            req->batch.mirror_attention_owned(sc1, pkt->src_batch_meta, pkt->sg1);
+                            if (!req->state.prepare(sc1, rt1, req->batch.rec_buf, pkt->sg1,
+                                                    req->batch.first_gdn, req->batch.n_gdn_layers,
+                                                    req->batch.gdn_conv_dim)) {
+                                throw std::runtime_error("cv84x6-pp: rank 1 dense recurrent prepare failed");
+                            }
+                            req->pack_conv_weights();
+                            req->batch.graph_fa_streams = pkt->src_batch_meta.graph_fa_streams;
+                            req->batch.graph_fa_tps = pkt->src_batch_meta.graph_fa_tps;
+                            req->batch.outids_identity = pkt->src_batch_meta.outids_identity;
+                            req->batch.half_R = pkt->rotary_dim / 2u;
+                            if (pkt->has_outputs) {
+                                sc1.begin_logits_generation();
+                                const uint32_t collect_rows = pkt->want_all_outputs ? pkt->sg1.M : pkt->sg1.n_outputs;
+                                sc1.pending_hidden_bf16.assign(
+                                    static_cast<size_t>(collect_rows) * pkt->sg1.hidden_size, 0);
+                            } else {
+                                sc1.pending_hidden_bf16.clear();
+                            }
+                            pkt->d1.req = std::move(req);
+                        } else {
+                            auto& ms = pkt->m1;
+                            if (!ms.layers.resolve(sc1, pkt->sg1, pkt->wbuf1, ms.batch)) {
+                                throw std::runtime_error("cv84x6-pp: rank 1 moe layers resolve failed");
+                            }
+                            ms.batch.mirror_attention_owned(sc1, pkt->src_batch_meta, pkt->sg1);
+                            ms.aux = &ensure_moe_aux_pack(pkt->wbuf1, *rt1, pkt->sg1);
+                            if (!ms.state.prepare(sc1, rt1, ms.batch.rec_buf, pkt->sg1,
+                                                  ms.batch.first_gdn, ms.batch.n_gdn_layers,
+                                                  ms.batch.gdn_conv_dim)) {
+                                throw std::runtime_error("cv84x6-pp: rank 1 moe recurrent prepare failed");
+                            }
+                            ms.batch.graph_fa_streams = pkt->src_batch_meta.graph_fa_streams;
+                            ms.batch.graph_fa_tps = pkt->src_batch_meta.graph_fa_tps;
+                            ms.batch.outids_identity = pkt->src_batch_meta.outids_identity;
+                            ms.batch.half_R = ms.layers.rotary_dim / 2u;
+                            ms.req = std::make_unique<MoeRequest>(
+                                MoeRequest{sc1, pkt->sg1, rt1, pkt->wbuf1, ms.layers, ms.batch, ms.state, *ms.aux});
+                            ms.req->gdn_conv4_layer_offs.resize(pkt->sg1.layers.size());
+                            for (size_t i = 0, gi = 0; i < pkt->sg1.layers.size(); ++i) {
+                                if (pkt->sg1.layers[i].is_gdn) {
+                                    ms.req->gdn_conv4_layer_offs[i] = ms.state.gdn_conv4_layer_offs[gi++];
+                                }
+                            }
+                            ms.req->gdn_conv4_run_base =
+                                ms.state.gdn_conv4_base +
+                                static_cast<uint64_t>(ms.state.gdn_rs_head) * ms.state.gdn_conv4_slot_bytes;
+                            ms.req->gdn_rec_run_base =
+                                (ms.batch.rec_buf ? ms.batch.rec_buf->base_addr : 0ULL) +
+                                static_cast<uint64_t>(ms.state.gdn_rs_head) * ms.state.gdn_rec_slot_bytes;
+                            ms.cfg = pkt->moe_cfg;
+                            if (pkt->has_outputs) {
+                                sc1.begin_logits_generation();
+                                const size_t rows = pkt->want_all_outputs ? pkt->sg1.M : pkt->sg1.n_outputs;
+                                sc1.pending_hidden_bf16.assign(rows * pkt->sg1.hidden_size, 0);
+                            } else {
+                                sc1.pending_hidden_bf16.clear();
+                            }
+                        }
+                        pkt->prepared = true;
+                    }
+
+                    struct StageInFlagGuard {
+                        BackendContext& c;
+                        StageInFlagGuard(BackendContext& bc) : c(bc) {
+                            c.use_stage_in_ion = true;
+                            c.stage_output_keep_in_ion = false;
+                        }
+                        ~StageInFlagGuard() {
+                            c.use_stage_in_ion = false;
+                            c.stage_output_keep_in_ion = false;
+                        }
+                    } s1_guard(sc1);
+
+                    if (!is_moe) {
+                        run_dense_pp_stage_chunk(*pkt->d1.req, ck_copy, pkt->effective_chunk_cap);
+                    } else {
+                        run_moe_pp_stage_chunk(*pkt->m1.req, pkt->m1.cfg, ck_copy, pkt->effective_chunk_cap);
+                    }
+                });
+            }
+        } catch (...) {
+            sc0.stage_output_keep_in_ion = false;
+            pipe.drain();
+            throw;
+        }
+        sc0.stage_output_keep_in_ion = false;
+
+        if (allow_async_logits) {
+            PendingLogitsEntry pe;
+            pe.kind = PendingLogitsKind::DeferredHead;
+            pe.backend_ctx = ctx.multi_sub_ctxs[1].get();
+            pe.n_outputs = pkt->sg1.n_outputs;
+            pe.hidden_size = pkt->sg1.hidden_size;
+            pe.vocab_size = pkt->sg1.vocab_size;
+            pe.structural_hash = pkt->sg1.structural_hash;
+            pe.wbuf_handle = pkt->sg1.layers[0].attn_norm_w->buffer;
+            pe.output_norm_w_off = pkt->wbuf1->offset_of(pkt->sg1.output_norm_w);
+            pe.output_norm_eps = pkt->sg1.output_norm_eps;
+            pe.lm_head_w_off = head_meta.w_offset;
+            pe.lm_head_q_off = head_meta.q_offset;
+            pe.lm_head_bits = head_meta.weight_bits;
+            pe.lm_head_gs = head_meta.group_size;
+            pe.lm_head_sym_zp = head_meta.sym_zp_bf16;
+            pe.has_output_bias = (pkt->sg1.lm_head_b != nullptr);
+            if (pkt->sg1.lm_head_b) pe.output_b_off = pkt->wbuf1->offset_of(pkt->sg1.lm_head_b);
+            pe.logit_scale = pkt->sg1.logit_scale;
+            pe.logit_softcap = pkt->sg1.logit_softcap;
+            pipe.set_pending_async_logits(
+                g.logits_tensor,
+                [pkt, pe, use_split_pool](void* dst, size_t offset, size_t size) {
+                    MoeWorkerPoolSlotGuard pool_guard(1u, use_split_pool);
+                    if (!materialize_deferred_head_direct(pe, dst, offset, size)) {
+                        throw std::runtime_error("cv84x6-pp: async deferred head materialization failed");
+                    }
+                });
+        } else if (!allow_inter_ubatch) {
+            pipe.drain();
+            if (has_outputs) {
+                ggml_status head_st = GGML_STATUS_SUCCESS;
+                if (!is_moe) {
+                    auto& last_req = *pkt->d1.req;
+                    last_req.nextn.prefill(last_req.need_h_nextn_all);
+                    head_st = last_req.nextn.finish_prefill(*last_req.rt, NextTokenRows::HeadPolicy::Dense);
+                } else {
+                    auto& last_ms = pkt->m1;
+                    last_ms.req->nextn.prefill(pkt->need_h_nextn_all);
+                    head_st = last_ms.req->nextn.finish_prefill(*last_ms.req->rt, NextTokenRows::HeadPolicy::MoE);
+                }
+                if (head_st != GGML_STATUS_SUCCESS) return head_st;
+            }
+        }
+        if (do_prof) {
+            const double wall_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+            std::fprintf(stderr,
+                         "[cv84x6-pp-prof] %s M=%u chunks=%zu inter_async=%d async_logits=%d s0=%.2fms wall=%.2fms "
+                         "s1_cum=%.2fms(%llu) xfer_cum=%.2fms(%llu)\n",
+                         is_moe ? "moe" : "dense", g.M, chunks.size(),
+                         leave_inflight ? 1 : 0, allow_async_logits ? 1 : 0, s0_ms, wall_ms,
+                         pipe.stage1_us_total.load() / 1000.0,
+                         (unsigned long long)pipe.stage1_count.load(),
+                         pipe.xfer_us_total.load() / 1000.0,
+                         (unsigned long long)pipe.xfer_count.load());
+        }
+        ctx.stats.llm_fused_calls++;
+        return GGML_STATUS_SUCCESS;
+    }
+
+    // ------------------------------------------------------------------------
+    // Synchronous Lockstep Fallback (CV84X6_NO_PP_ASYNC=1, CV84X6_PP_C2C=1, or N > 2)
+    // ------------------------------------------------------------------------
+    if (ctx.pp_async_state) ctx.drain_pp_async();
+    const uint32_t chunk_cap = choose_pp_micro_chunk(g.M, is_moe);
+
     std::vector<StageDenseState> d_stages(is_moe ? 0 : n_ranks);
     std::vector<StageMoeState> m_stages(is_moe ? n_ranks : 0);
     std::vector<bool> stage_ok(n_ranks, false);
 
-    // Prepare host-side attention/input/output metadata sequentially (avoids concurrent reads on
-    // rank-0 virtual compute buffer), while running heavy per-rank ION work safely per stage.
     for (size_t r = 0; r < n_ranks; ++r) {
         auto& sc = *ctx.multi_sub_ctxs[r];
         auto& sg = stage_g[r];
@@ -1142,6 +1976,8 @@ ggml_status execute_multi_pp_graph(BackendContext& ctx, const MatchedLlmGraph& g
 
         sc.use_stage_in_ion = (r > 0u);
         sc.stage_output_keep_in_ion = (r + 1u < n_ranks);
+        sc.stage_in_slot = 0u;
+        sc.on_stage_in_consumed = nullptr;
         sc.last_mask_kv_bucket = 0;
 
         if (!is_moe) {
@@ -1220,82 +2056,16 @@ ggml_status execute_multi_pp_graph(BackendContext& ctx, const MatchedLlmGraph& g
         }
     }
 
-    // Build micro-chunk schedule using stage 0's batch metadata
     const auto& ref_ctx = *ctx.multi_sub_ctxs[0];
     const LlmBatch& ref_batch = is_moe ? m_stages[0].batch : d_stages[0].req->batch;
     const RecurrentBatch& ref_state = is_moe ? m_stages[0].state : d_stages[0].req->state;
-
     std::vector<PpChunkSpec> chunks;
     uint32_t effective_chunk_cap = chunk_cap;
-    if (ref_batch.equal_streams(ref_ctx) &&
-        (ref_batch.n_gdn_layers == 0 || ref_state.gdn_n_seqs == ref_batch.graph_fa_streams)) {
-        const uint32_t streams = ref_batch.graph_fa_streams;
-        const uint32_t tps_total = ref_batch.graph_fa_tps;
-        const uint32_t tps_cap = std::max<uint32_t>(1u, chunk_cap / std::max<uint32_t>(1u, streams));
-        effective_chunk_cap = streams * tps_cap;
-        for (uint32_t t0 = 0; t0 < tps_total; t0 += tps_cap) {
-            const uint32_t cur_tps = std::min(tps_cap, tps_total - t0);
-            PpChunkSpec ck;
-            ck.equal_multistream = true;
-            ck.streams = streams;
-            ck.tps = cur_tps;
-            ck.t0 = t0;
-            ck.is_first = (t0 == 0u);
-            ck.is_last = (t0 + cur_tps >= tps_total);
-            ck.tok_list.reserve(static_cast<size_t>(streams) * cur_tps);
-            for (uint32_t s = 0; s < streams; ++s) {
-                for (uint32_t ii = 0; ii < cur_tps; ++ii) {
-                    ck.tok_list.push_back(s * tps_total + t0 + ii);
-                }
-            }
-            chunks.push_back(std::move(ck));
-        }
-    } else if (ref_batch.n_kv_streams == 1u) {
-        const uint32_t nseq = ref_batch.n_gdn_layers ? ref_state.gdn_n_seqs : ref_batch.kv_rows_slices;
-        if (nseq > 1u && (g.M % nseq) == 0u) {
-            const uint32_t tps = g.M / nseq;
-            const uint32_t step = std::max<uint32_t>(1u, chunk_cap / nseq);
-            effective_chunk_cap = nseq * step;
-            for (uint32_t t0 = 0; t0 < tps; t0 += step) {
-                const uint32_t cur_tps = std::min(step, tps - t0);
-                PpChunkSpec ck;
-                ck.contiguous = false;
-                ck.is_first = (t0 == 0u);
-                ck.is_last = (t0 + cur_tps >= tps);
-                ck.tok_list.reserve(static_cast<size_t>(nseq) * cur_tps);
-                for (uint32_t s = 0; s < nseq; ++s) {
-                    for (uint32_t ii = 0; ii < cur_tps; ++ii) {
-                        ck.tok_list.push_back(s * tps + t0 + ii);
-                    }
-                }
-                chunks.push_back(std::move(ck));
-            }
-        } else {
-            effective_chunk_cap = chunk_cap;
-            std::vector<uint32_t> all_toks(g.M);
-            for (uint32_t i = 0; i < g.M; ++i) all_toks[i] = i;
-            const uint32_t graph_need = ref_batch.last_active_kv(all_toks) + 1u;
-            const uint32_t shared_kv_bucket =
-                choose_kv_bucket(graph_need, ref_batch.max_seq, !ref_batch.has_kv_rows && ref_state.gdn_n_seqs == 1u);
-            for (uint32_t c0 = 0; c0 < g.M; c0 += chunk_cap) {
-                const uint32_t cur_M = std::min(chunk_cap, g.M - c0);
-                PpChunkSpec ck;
-                ck.contiguous = true;
-                ck.c0 = c0;
-                ck.is_first = (c0 == 0u);
-                ck.is_last = (c0 + cur_M >= g.M);
-                ck.fixed_kv_bucket = shared_kv_bucket;
-                ck.tok_list.resize(cur_M);
-                for (uint32_t i = 0; i < cur_M; ++i) ck.tok_list[i] = c0 + i;
-                chunks.push_back(std::move(ck));
-            }
-        }
-    } else {
+    if (!build_chunks_for_stage0(ref_ctx, ref_batch, ref_state, chunk_cap, chunks, effective_chunk_cap)) {
         clear_stage_flags();
         return GGML_STATUS_FAILED;
     }
 
-    // Pre-allocate stage_in_ion for ranks 1..N-1 to the max micro-chunk size
     uint32_t max_ck_M = 0;
     for (const auto& ck : chunks) max_ck_M = std::max(max_ck_M, static_cast<uint32_t>(ck.tok_list.size()));
     const size_t max_handoff_bytes = static_cast<size_t>(max_ck_M) * g.hidden_size * sizeof(uint16_t);
@@ -1303,13 +2073,14 @@ ggml_status execute_multi_pp_graph(BackendContext& ctx, const MatchedLlmGraph& g
         ctx.multi_sub_ctxs[r]->ensure_ion(ctx.multi_sub_ctxs[r]->stage_in_ion, max_handoff_bytes);
     }
 
-    // Overlapped micro-batch pipeline: step = 0 .. K + N - 2
-    // At each step, all active stages run concurrently across N physical chips!
     const size_t K = chunks.size();
+    const auto t_sync0 = do_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    double xfer_ms = 0.0;
     try {
         for (size_t step = 0; step < K + n_ranks - 1u; ++step) {
             group->parallel_run([&](size_t r) {
                 if (step < r || step - r >= K) return;
+                MoeWorkerPoolSlotGuard pool_guard(static_cast<uint32_t>(r & 1u), use_split_pool);
                 const auto& ck = chunks[step - r];
                 if (!is_moe) {
                     run_dense_pp_stage_chunk(*d_stages[r].req, ck, effective_chunk_cap);
@@ -1318,16 +2089,23 @@ ggml_status execute_multi_pp_graph(BackendContext& ctx, const MatchedLlmGraph& g
                 }
             });
 
-            // Inter-stage DeviceLink handoff from right to left (zero clobber)
+            const auto tx0 = do_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             for (size_t r = n_ranks - 1u; r >= 1u; --r) {
                 if (step < (r - 1u) || step - (r - 1u) >= K) continue;
                 const auto& ck = chunks[step - (r - 1u)];
                 const size_t bytes = ck.tok_list.size() * g.hidden_size * sizeof(uint16_t);
                 auto& src_sc = *ctx.multi_sub_ctxs[r - 1u];
                 auto& dst_sc = *ctx.multi_sub_ctxs[r];
-                ctx.multi_link.copy_d2d(dst_sc.stage_in_ion, 0,
-                                        src_sc.neuron_ion, src_sc.stage_out_hidden_off,
-                                        bytes);
+                if (!use_c2c || !pipe.try_c2c_handoff(dst_sc.stage_in_ion, 0,
+                                                      src_sc.neuron_ion, src_sc.stage_out_hidden_off,
+                                                      bytes)) {
+                    ctx.multi_link.copy_d2d(dst_sc.stage_in_ion, 0,
+                                            src_sc.neuron_ion, src_sc.stage_out_hidden_off,
+                                            bytes);
+                }
+            }
+            if (do_prof) {
+                xfer_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tx0).count();
             }
         }
     } catch (...) {
@@ -1336,6 +2114,13 @@ ggml_status execute_multi_pp_graph(BackendContext& ctx, const MatchedLlmGraph& g
     }
 
     clear_stage_flags();
+    if (do_prof) {
+        const double wall_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_sync0).count();
+        std::fprintf(stderr,
+                     "[cv84x6-pp-prof] %s-sync M=%u chunks=%zu c2c=%d wall=%.2fms xfer=%.2fms\n",
+                     is_moe ? "moe" : "dense", g.M, chunks.size(), use_c2c ? 1 : 0, wall_ms, xfer_ms);
+    }
 
     // Final stage output head (lazy DeferredHead or direct sampling / greedy)
     ggml_status head_st = GGML_STATUS_SUCCESS;

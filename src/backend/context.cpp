@@ -2,12 +2,24 @@
 #include "buffer.hpp"
 #include "workers.hpp"
 #include "sd.hpp"
+#ifdef CV84X6_ENABLE_BMLIB
+#include "multi/execute.hpp"
+#endif
 
 #include <cstdio>
 
 namespace cv84x6::backend {
 
 detail::WorkerPool& g_thread_pool() {
+    const int slot = current_worker_pool_slot();
+    if (slot == 0) {
+        static detail::WorkerPool pp_pool0;
+        return pp_pool0;
+    }
+    if (slot == 1) {
+        static detail::WorkerPool pp_pool1;
+        return pp_pool1;
+    }
     static detail::WorkerPool pool;
     return pool;
 }
@@ -69,9 +81,18 @@ void BackendContext::ensure_ion(IonBuffer& buf, size_t need, ScratchPolicy polic
     }
 }
 
+void BackendContext::drain_pp_async() {
+    drain_multi_pp_async(*this);
+}
+
 // A shared expert may still be in flight if routing, assembly or a
 // subsequent launch fails. Leave the original exception in charge.
 void BackendContext::drain_after_error() noexcept {
+    try {
+        drain_pp_async();
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[cv84x6-ggml] pp async drain failed: %s\n", e.what());
+    }
     if (dev_ctx->multi_group) {
         try {
             dev_ctx->multi_group->sync_all();
@@ -90,6 +111,14 @@ void BackendContext::drain_after_error() noexcept {
 #endif
 
 BackendContext::~BackendContext() {
+#ifdef CV84X6_ENABLE_BMLIB
+    if (dev_ctx) dev_ctx->unregister_pp_drain_hook(this);
+    try {
+        drain_pp_async();
+    } catch (...) {
+    }
+    pp_async_state.reset();
+#endif
     // Aggregate sub-context execution counters before tearing them down.
     for (const auto& sc : multi_sub_ctxs) {
         if (!sc) continue;

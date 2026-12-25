@@ -220,7 +220,9 @@ void MultiBufferState::finalize_layout() {
             if (rec.layer_idx.has_value()) {
                 pl.owner_rank = stage_owner_for_layer(*rec.layer_idx);
             } else if (rec.name == "output.weight" || rec.name == "output.bias" ||
-                       rec.name == "output_norm.weight") {
+                       rec.name == "output_norm.weight" ||
+                       rec.name.compare(0, 7, "output.") == 0 ||
+                       rec.name.compare(0, 7, "output_") == 0) {
                 pl.owner_rank = static_cast<uint32_t>(n_ranks - 1u);
             } else if (rec.name == "token_embd.weight") {
                 pl.owner_rank = has_separate_output ? 0u : static_cast<uint32_t>(n_ranks - 1u);
@@ -422,6 +424,7 @@ bool MultiBufferState::set_tensor(const ggml_tensor* t,
                                   size_t offset,
                                   size_t size) {
     if (size == 0) return true;
+    if (vdev) vdev->drain_pp_async();
     finalize_layout();
 
     uint64_t rel_base = 0;
@@ -756,6 +759,7 @@ bool MultiBufferState::get_tensor(const ggml_tensor* t,
                                   size_t size) {
     (void)t;
     if (size == 0) return true;
+    if (vdev) vdev->drain_pp_async();
     finalize_layout();
     uint64_t rel_base = 0;
     const MultiTensorPlacement* pl = find_placement_containing(virt_off, rel_base);
@@ -808,6 +812,7 @@ void MultiBufferState::memset_tensor(const ggml_tensor* t,
                                      size_t size) {
     (void)t;
     if (size == 0) return;
+    if (vdev) vdev->drain_pp_async();
     finalize_layout();
     const MultiTensorPlacement* pl = find_placement(virt_off);
     if (!pl) {
@@ -849,6 +854,7 @@ void MultiBufferState::memset_tensor(const ggml_tensor* t,
 }
 
 void MultiBufferState::clear(uint8_t value) {
+    if (vdev) vdev->drain_pp_async();
     finalize_layout();
     for (auto& rbuf : rank_bufs) {
 #ifdef CV84X6_ENABLE_BMLIB
@@ -885,6 +891,7 @@ void MultiBufferState::clear(uint8_t value) {
 }
 
 void MultiBufferState::reset() {
+    if (vdev) vdev->drain_pp_async();
     for (auto& rbuf : rank_bufs) {
         std::lock_guard<std::mutex> blk(rbuf->mu);
         rbuf->host_shadows.clear();

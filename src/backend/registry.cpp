@@ -4,6 +4,9 @@
 #include "context.hpp"
 #include "dispatch.hpp"
 #include "ggml-backend-impl.h"
+#ifdef CV84X6_ENABLE_BMLIB
+#include "multi/execute.hpp"
+#endif
 
 #include <atomic>
 #include <cstdio>
@@ -31,6 +34,7 @@ void cv84x6_backend_synchronize(ggml_backend_t backend) {
 #ifdef CV84X6_ENABLE_BMLIB
     if (backend && backend->context) {
         auto* bctx = static_cast<BackendContext*>(backend->context);
+        bctx->drain_pp_async();
         if (bctx->dev_ctx) {
             if (bctx->dev_ctx->multi_group) {
                 bctx->dev_ctx->multi_group->sync_all();
@@ -115,11 +119,31 @@ void cv84x6_backend_event_wait(ggml_backend_t backend, ggml_backend_event_t even
 #endif
 }
 
+void cv84x6_backend_get_tensor_async(ggml_backend_t backend,
+                                     const ggml_tensor* tensor,
+                                     void* data,
+                                     size_t offset,
+                                     size_t size) {
+#ifdef CV84X6_ENABLE_BMLIB
+    if (backend && backend->context) {
+        auto* bctx = static_cast<BackendContext*>(backend->context);
+        if (bctx->pp_async_state &&
+            try_enqueue_multi_pp_get_tensor_async(*bctx, tensor, data, offset, size)) {
+            return;
+        }
+        bctx->drain_pp_async();
+    }
+#else
+    (void)backend;
+#endif
+    ggml_backend_tensor_get(tensor, data, offset, size);
+}
+
 const ggml_backend_i g_cv84x6_backend_i = {
     /* .get_name            = */ cv84x6_backend_get_name,
     /* .free                = */ cv84x6_backend_free,
     /* .set_tensor_async    = */ nullptr,
-    /* .get_tensor_async    = */ nullptr,
+    /* .get_tensor_async    = */ cv84x6_backend_get_tensor_async,
     /* .set_tensor_2d_async = */ nullptr,
     /* .get_tensor_2d_async = */ nullptr,
     /* .cpy_tensor_async    = */ nullptr,

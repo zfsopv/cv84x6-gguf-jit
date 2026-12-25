@@ -314,7 +314,7 @@ void HcRequest::build_step(const HcDecodeConfig& opts, HcStages& parts, CachedMo
         cc.offset_block_out = scratch.neuron.hidden;
         cc.offset_inject = scratch.q4_base + scratch.hc.hc_inj;
         cc.offset_res_out = scratch.q4_base + scratch.hc.hc_res;
-        if (!next_has_ple) {
+        if (!next_has_ple && (has_next || !ctx.stage_output_keep_in_ion)) {
             cc.fuse_next_rmsnorm = true;
             cc.next_rms_eps = has_next ? g.layers[step].hc_attn.rms_eps : g.hc_head.rms_eps;
             cc.tag_next_norm_w = kTagLayerWeights;
@@ -443,6 +443,8 @@ void HcRequest::build_step(const HcDecodeConfig& opts, HcStages& parts, CachedMo
                                                  scratch.gather ? &parts.routes[step] : nullptr, defer_router);
             pcmd.finalize();
         }
+    } else if (ctx.stage_output_keep_in_ion) {
+        merged.finalize();
     } else {
         // Final HC head mixer (skip_grouped_rmsnorm = true!) + LM Head
         HcMixConfig hmc;

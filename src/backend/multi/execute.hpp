@@ -24,6 +24,17 @@ void sync_host_batch_to_sub_ctx(const BackendContext& parent, BackendContext& su
 // Top-level dispatcher for a virtual multi-chip cooperative device (PP or TP).
 ggml_status execute_multi_llm_graph(BackendContext& ctx, const MatchedLlmGraph& g);
 
+// Drain any in-flight asynchronous inter-ubatch PP Stage 1 job (safe no-op if idle).
+void drain_multi_pp_async(BackendContext& ctx);
+
+// Attempt to enqueue an asynchronous logits read onto an in-flight PP Stage 1 worker.
+// Returns true if handled asynchronously (caller must not block); false to fall back to sync read.
+bool try_enqueue_multi_pp_get_tensor_async(BackendContext& ctx,
+                                           const ggml_tensor* tensor,
+                                           void* data,
+                                           size_t offset,
+                                           size_t size);
+
 // Route B: Weighted Micro-Batched Overlapped Pipeline Parallelism (PP=N).
 ggml_status execute_multi_pp_graph(BackendContext& ctx, const MatchedLlmGraph& g);
 

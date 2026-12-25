@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -165,23 +166,34 @@ struct BackendContext {
 
     // Sparse prefill changes physical indices every group, but not the operation shape.
     using SparseKey = std::array<uint64_t, 12>;
-    detail::BoundedCache<SparseKey, detail::StaticProgram, ShapeHash> sparse_gdn_plans{64, 128u << 20};
-    detail::BoundedCache<SparseKey, detail::StaticProgram, ShapeHash> sparse_shexp_plans{128, 64u << 20};
-    detail::BoundedCache<SparseKey, detail::StaticProgram, ShapeHash> sparse_stage_plans{128, 128u << 20};
-    detail::BoundedCache<SparseKey, detail::StaticProgram, ShapeHash> sparse_fa_plans{96, 96u << 20};
+    detail::BoundedCache<SparseKey, detail::StaticProgram, ShapeHash> sparse_gdn_plans{128, 384u << 20};
+    detail::BoundedCache<SparseKey, detail::StaticProgram, ShapeHash> sparse_shexp_plans{192, 128u << 20};
+    detail::BoundedCache<SparseKey, detail::StaticProgram, ShapeHash> sparse_stage_plans{192, 384u << 20};
+    detail::BoundedCache<SparseKey, detail::StaticProgram, ShapeHash> sparse_fa_plans{128, 128u << 20};
 
     // Reusable scratch ION buffers (grown on demand, mmap'd when opt_mmap_ion is ON)
     IonBuffer neuron_ion;
     IonBuffer neuron_ion_b;     // Second activation slot for TP A/B prefill overlap
     IonBuffer rope_mask_ion;
     IonBuffer rope_mask_ion_b;  // Second RoPE/mask slot for TP A/B prefill overlap
-    IonBuffer stage_in_ion;     // Inter-stage handoff activation buffer for PP stage r > 0
+    IonBuffer stage_in_ion;     // Inter-stage handoff activation buffer slot 0 for PP stage r > 0
+    IonBuffer stage_in_ion_b;   // Inter-stage handoff activation buffer slot 1 (double-buffered ping-pong)
+    IonBuffer stage_out_ion;    // Inter-stage handoff output staging slot 0 for PP stage r < N-1
+    IonBuffer stage_out_ion_b;  // Inter-stage handoff output staging slot 1 (double-buffered ping-pong)
+    uint32_t stage_in_slot = 0;
+    std::function<void()> on_stage_in_consumed;
     bool use_stage_in_ion = false;
     bool stage_output_keep_in_ion = false;
     uint64_t stage_out_hidden_off = 0;
+    bool pp_inter_ubatch_allowed = false;
     DeviceLink multi_link;
     std::shared_ptr<MultiTpCache> tp_cache;
     std::shared_ptr<void> tp_hc_cache;
+    std::shared_ptr<void> pp_async_state;
+    void drain_pp_async();
+    IonBuffer& active_stage_in_buf() noexcept {
+        return (stage_in_slot == 1u && stage_in_ion_b.valid()) ? stage_in_ion_b : stage_in_ion;
+    }
     IonBuffer logits_ion;
     IonBuffer router_ion;
     IonBuffer qsa_kpool_ion;
@@ -208,7 +220,7 @@ struct BackendContext {
 
     // Bounded LRU caches for compiled MULTI_FULLNET plans
     static constexpr size_t kMaxDecodePlans = 32;
-    static constexpr size_t kMaxPrefillPlans = 16;
+    static constexpr size_t kMaxPrefillPlans = 48;
     static constexpr size_t kMaxVitPlans = 4;
     std::unordered_map<uint64_t, CachedLlmPlan> decode_plans;
     std::deque<uint64_t> decode_lru;
@@ -270,6 +282,7 @@ struct BackendContext {
     std::vector<uint16_t> host_mask_f16;
     std::vector<int32_t> host_kv_rows_buf;
     std::vector<int32_t> host_scopy_buf;
+    bool has_prestaged_scopy = false;
     std::vector<uint8_t> host_cmd_pack_buf;
 };
 

@@ -1159,6 +1159,35 @@ void emit_c2c_broadcast_2chip(MultiCoreCmdBuffer& cmd,
                               uint32_t& c2c_seq,
                               bool skip_start_barrier = false);
 
+// Emit a bit-exact unidirectional 2-chip hardware C2C transfer (Rank 0 src_tag:src_off ->
+// Rank 1 dst_tag:dst_off, n_bytes must be even). Uses 512 KiB x 2 L2 SRAM ping-pong for
+// n_bytes > 512 KiB and single-core Core 3 L2->DDR drain for <= 16 KiB decode handoffs.
+void emit_c2c_send_recv_2chip(MultiCoreCmdBuffer& cmd,
+                              uint32_t rank,
+                              uint8_t src_tag,
+                              uint64_t src_off,
+                              uint8_t dst_tag,
+                              uint64_t dst_off,
+                              uint32_t n_bytes,
+                              uint16_t& msg,
+                              uint32_t& c2c_seq,
+                              bool skip_start_barrier = false);
+
+// Scoped selector for MoE worker pool slot (allows concurrent PP stages on multi-chip hosts
+// to compile and route MoE layers on disjoint 4-thread pools without mutex contention).
+class MoeWorkerPoolSlotGuard {
+public:
+    explicit MoeWorkerPoolSlotGuard(uint32_t slot, bool enable_split = true) noexcept;
+    ~MoeWorkerPoolSlotGuard() noexcept;
+    MoeWorkerPoolSlotGuard(const MoeWorkerPoolSlotGuard&) = delete;
+    MoeWorkerPoolSlotGuard& operator=(const MoeWorkerPoolSlotGuard&) = delete;
+private:
+    uint32_t prev_slot_ = 0;
+    bool prev_split_ = false;
+};
+
+int current_worker_pool_slot() noexcept;
+
 // Emit a bit-exact 2-chip hardware C2C half-exchange for a contiguous [2 * half_elems] FP32 vector:
 //   Rank 0 sends [base_off, half_elems] -> Rank 1 stores at [base_off, half_elems]
 //   Rank 1 sends [base_off + half_elems*4, half_elems] -> Rank 0 stores at [base_off + half_elems*4, half_elems]

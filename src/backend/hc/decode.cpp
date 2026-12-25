@@ -87,7 +87,9 @@ ggml_status HcRequest::decode() {
                         (static_cast<uint64_t>(use_qsa_sparse ? 1u : 0u) << 58) ^
                         (static_cast<uint64_t>(graph.max_seq) * 0x94d049bb133111ebULL) ^
                         (static_cast<uint64_t>(scratch.gather) << 59) ^ (uint64_t(direct_archive) << 60) ^
-                        (static_cast<uint64_t>(is_batched ? 1u : 0u) << 61) ^ 0x51573444ULL;
+                        (static_cast<uint64_t>(is_batched ? 1u : 0u) << 61) ^
+                        (static_cast<uint64_t>(ctx.use_stage_in_ion ? 1u : 0u) << 62) ^
+                        (static_cast<uint64_t>(ctx.stage_output_keep_in_ion ? 1u : 0u) << 63) ^ 0x51573444ULL;
 
     if (join_scores) plan_key ^= uint64_t(score_width) * 0xb4c2839be125e89bULL;
     const uint8_t sparse_tag = scratch.gather ? 17u : 12u;
@@ -112,7 +114,8 @@ ggml_status HcRequest::decode() {
             if (scratch.one_launch ? step == 0 : boundary(step)) {
                 const size_t end = scratch.one_launch ? n_layers : step;
                 auto req = plan->q4_stages[end].request;
-                req.inputs = make_base_inputs(!is_batched, true, false, false, end == n_layers, kv_w_shift);
+                req.inputs = make_base_inputs(!is_batched, true, false, false,
+                                              !ctx.stage_output_keep_in_ion && end == n_layers, kv_w_shift);
                 if (is_batched) {
                     for (uint32_t s = 0; s < M; ++s) {
                         const uint64_t cell_s = static_cast<uint64_t>(ctx.host_kidxs_buf[s]);
@@ -165,7 +168,7 @@ ggml_status HcRequest::decode() {
                     req.inputs.push_back({graph.kv_buf->base_addr + kv_stream_off0 + kv_w_shift, make_tagged_addr(kTagKvKWrite, 0), 0});
                     req.inputs.push_back({graph.kv_buf->base_addr + kv_stream_off0 + kv_w_shift, make_tagged_addr(kTagKvVWrite, 0), 0});
                 }
-            } else {
+            } else if (!ctx.stage_output_keep_in_ion) {
                 req.inputs.push_back({ctx.logits_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
             }
 

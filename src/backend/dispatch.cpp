@@ -138,8 +138,11 @@ bool prepare_llm_rows(BackendContext& ctx, const MatchedLlmGraph& g, LlmExecutor
         if (!ctx.ensure_multi_sub_ctxs()) return false;
         auto& first = *ctx.multi_sub_ctxs.front();
         if (!stage_output_ids(first, g)) return false;
-        for (size_t i = 1; i < ctx.multi_sub_ctxs.size(); ++i) {
-            ctx.multi_sub_ctxs[i]->host_outids_buf = first.host_outids_buf;
+        ctx.host_outids_buf = first.host_outids_buf;
+        if (!ctx.pp_async_state) {
+            for (size_t i = 1; i < ctx.multi_sub_ctxs.size(); ++i) {
+                ctx.multi_sub_ctxs[i]->host_outids_buf = first.host_outids_buf;
+            }
         }
         return true;
     }
@@ -297,7 +300,9 @@ Result GraphDispatch::try_llm(const CachedCgraphLlmEntry* cached) const {
             const bool log_gc = env_flag("CV84X6_MOE_PROFILE") && llm.M >= 64u;
             const auto gc_t0 = log_gc ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             const auto launches = ctx.stats.multi_fullnet_launches;
+            ctx.pp_inter_ubatch_allowed = (llm.last_node_idx + 1 >= n_nodes && cached->prefix_end == 0);
             auto st = execute(ctx, llm);
+            ctx.pp_inter_ubatch_allowed = false;
             const auto gc_t1 = log_gc ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             if (st == GGML_STATUS_SUCCESS) {
                 int tail_start = llm.last_node_idx + 1;
@@ -571,6 +576,7 @@ ggml_status GraphDispatch::run() const {
         if (auto status = try_mtp(mcached)) return *status;
     }
     if (auto status = try_llm(cached)) return *status;
+    if (ctx.pp_async_state) ctx.drain_pp_async();
     if (auto status = try_bidir()) return *status;
     if (auto status = try_audio_encoder()) return *status;
     if (auto status = try_tdnn_encoder()) return *status;

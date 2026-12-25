@@ -786,12 +786,37 @@ void emit_selected_rows(CoreCmdStream& st, const MoeRouterConfig& cfg, uint32_t 
                        PatchRole::None, PatchRole::Output, cfg.patch_slot_id);
 }
 
+thread_local uint32_t tl_moe_pool_slot = 0u;
+thread_local bool tl_moe_pool_split = false;
+
 detail::WorkerPool& get_moe_4core_pool() {
-    static detail::WorkerPool pool;
-    return pool;
+    static std::array<detail::WorkerPool, 2> pools;
+    return pools[tl_moe_pool_slot & 1u];
+}
+
+uint32_t get_moe_route_workers() noexcept {
+    if (tl_moe_pool_split) return kCoreNum;
+    return detail::WorkerPool::host_workers();
 }
 
 } // namespace
+
+MoeWorkerPoolSlotGuard::MoeWorkerPoolSlotGuard(uint32_t slot, bool enable_split) noexcept
+    : prev_slot_(tl_moe_pool_slot), prev_split_(tl_moe_pool_split) {
+    if (enable_split) {
+        tl_moe_pool_slot = slot & 1u;
+        tl_moe_pool_split = true;
+    }
+}
+
+MoeWorkerPoolSlotGuard::~MoeWorkerPoolSlotGuard() noexcept {
+    tl_moe_pool_slot = prev_slot_;
+    tl_moe_pool_split = prev_split_;
+}
+
+int current_worker_pool_slot() noexcept {
+    return tl_moe_pool_split ? static_cast<int>(tl_moe_pool_slot & 1u) : -1;
+}
 
 // ============================================================================
 // Exact GGML-Compatible Top-K Routing + Bucketing
@@ -1049,7 +1074,7 @@ MoeRouteResult moe_route_tokens(const float* scores_f32,
     if (M >= 64u) {
         get_moe_4core_pool().parallel_for(M, 32u, [&](size_t b, size_t e) {
             process_range(static_cast<uint32_t>(b), static_cast<uint32_t>(e));
-        }, detail::WorkerPool::host_workers());
+        }, get_moe_route_workers());
     } else {
         process_range(0u, M);
     }
