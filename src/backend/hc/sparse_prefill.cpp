@@ -10,22 +10,23 @@ namespace cv84x6::backend {
 bool HcRequest::sparse_prefill(HcPrefill& opts) {
     // Sparse prefill or scattered multi-sequence KV writes.
     // Cache HcInit, PLE, LastCombine, and SharedExp across chunks and chain on TPU coprocessor FIFO.
-    const BackendContext::SparseKey hc_init_key{
-        g.structural_hash, 0x50000000ULL, M, scratch.neuron.hidden, scratch.q4_base + scratch.hc.hc_res};
-    auto hc_init_prog = get_cached_aux(hc_init_key, [&](MultiCoreCmdBuffer& cmd) {
-        HcInitConfig ic;
-        ic.M = M;
-        ic.hidden_size = g.hidden_size;
-        ic.hc_mult = g.hc_mult;
-        ic.tag_input = kTagActNeuron;
-        ic.offset_input = scratch.neuron.hidden;
-        ic.tag_output = kTagActNeuron;
-        ic.offset_output = scratch.q4_base + scratch.hc.hc_res;
-        ic.emit_end_barrier = true;
-        ic.barrier_msg_id = 0x18;
-        emit_hc_init_4core(cmd, ic);
-    });
-    {
+    ProgramPtr hc_init_prog;
+    if (!ctx.use_stage_in_ion) {
+        const BackendContext::SparseKey hc_init_key{
+            g.structural_hash, 0x50000000ULL, M, scratch.neuron.hidden, scratch.q4_base + scratch.hc.hc_res};
+        hc_init_prog = get_cached_aux(hc_init_key, [&](MultiCoreCmdBuffer& cmd) {
+            HcInitConfig ic;
+            ic.M = M;
+            ic.hidden_size = g.hidden_size;
+            ic.hc_mult = g.hc_mult;
+            ic.tag_input = kTagActNeuron;
+            ic.offset_input = scratch.neuron.hidden;
+            ic.tag_output = kTagActNeuron;
+            ic.offset_output = scratch.q4_base + scratch.hc.hc_res;
+            ic.emit_end_barrier = true;
+            ic.barrier_msg_id = 0x18;
+            emit_hc_init_4core(cmd, ic);
+        });
         auto req = hc_init_prog->request;
         req.inputs = make_base_inputs(false, false, false, false, false);
         // Safe to chain async when layer 0 uses cached/static commands (not ephemeral pool_slot 0).

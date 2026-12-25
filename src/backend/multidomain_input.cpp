@@ -50,7 +50,9 @@ void MultiDomainRequest::upload_hidden_rows(const NeuronLayout& nl, const std::v
     const uint32_t cur_M = static_cast<uint32_t>(tok_list.size());
     const size_t total_bytes = static_cast<size_t>(cur_M) * g.hidden_size * sizeof(uint16_t);
     if (ctx.use_stage_in_ion) {
-        ctx.neuron_ion.copy_from(ctx.stage_in_ion, nl.hidden, 0, total_bytes);
+        ctx.neuron_ion.copy_from(ctx.active_stage_in_buf(), nl.hidden, 0, total_bytes);
+        rt->sync_all();
+        if (ctx.on_stage_in_consumed) ctx.on_stage_in_consumed();
         return;
     }
     std::vector<int32_t> ids;

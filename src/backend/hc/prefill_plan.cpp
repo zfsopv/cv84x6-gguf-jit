@@ -18,6 +18,7 @@ CachedMoePrefillAttnPlan* HcRequest::prefill_plan(const HcPrefill& opts) {
                           (static_cast<uint64_t>(opts.equal_multistream_write ? 1u : 0u) << 59) ^
                           (static_cast<uint64_t>(opts.prefill_iota_off != 0 ? 1u : 0u) << 60) ^
                           (static_cast<uint64_t>(scratch.rope.diagonal_mask ? 1u : 0u) << 61) ^
+                          (static_cast<uint64_t>(ctx.use_stage_in_ion ? 1u : 0u) << 62) ^
                           0x51573450ULL;
     CachedMoePrefillAttnPlan* pplan = nullptr;
     auto pit = ctx.moe_prefill_plans.find(pkey);
@@ -42,8 +43,8 @@ CachedMoePrefillAttnPlan* HcRequest::prefill_plan(const HcPrefill& opts) {
         built.attn_router_cmds.resize(n_layers);
         built.shexp_cmds.resize(n_layers);
 
-        // 1. HcInit cmd
-        {
+        // 1. HcInit cmd (omitted on PP stage r > 0 where stage_in_ion already holds 4-stream hc_res)
+        if (!ctx.use_stage_in_ion) {
             MultiCoreCmdBuffer cmd(rt->topology());
             HcInitConfig ic;
             ic.M = M;

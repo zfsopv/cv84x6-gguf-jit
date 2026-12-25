@@ -68,7 +68,11 @@ bool sync_recurrent_states(BackendContext& ctx, BareRuntime& rt, BufferContext& 
                            const MatchedLlmLayer& first, uint32_t rows, uint64_t conv_pitch, bool replay,
                            uint64_t ple_pitch) {
     uint32_t count = 0;
-    if (!first.gdn_rs_in_place && first.gdn_s_copy) {
+    if (!first.gdn_rs_in_place && ctx.has_prestaged_scopy) {
+        count = static_cast<uint32_t>(ctx.host_scopy_buf.size());
+        ctx.has_prestaged_scopy = false;
+        if (count > rows) return false;
+    } else if (!first.gdn_rs_in_place && first.gdn_s_copy) {
         if (first.gdn_s_copy->ne[0] < 0 || first.gdn_s_copy->ne[0] > rows) return false;
         count = static_cast<uint32_t>(first.gdn_s_copy->ne[0]);
         ctx.host_scopy_buf.resize(count);

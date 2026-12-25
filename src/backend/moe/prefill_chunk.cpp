@@ -32,8 +32,9 @@ void MoeRequest::run_moe_prefill_chunk(const PrefillConfig& config, const std::v
         if (tok_list[i] != tok_list[0] + i) { contiguous_toks = false; break; }
     }
     if (ctx.use_stage_in_ion) {
-        ctx.neuron_ion.copy_from(ctx.stage_in_ion, plan->neuron_layout.hidden, 0, chunk_bytes);
+        ctx.neuron_ion.copy_from(ctx.active_stage_in_buf(), plan->neuron_layout.hidden, 0, chunk_bytes);
         rt->sync_all();
+        if (ctx.on_stage_in_consumed) ctx.on_stage_in_consumed();
     } else {
         uint8_t* mapped_neuron = ctx.opt_mmap_ion ? static_cast<uint8_t*>(ctx.neuron_ion.map()) : nullptr;
         if (mapped_neuron) {

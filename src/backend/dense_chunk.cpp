@@ -9,8 +9,9 @@ namespace cv84x6::backend {
 void DenseRequest::write_chunk_hidden_contiguous(const CachedLlmPlan* plan, uint32_t c0, uint32_t cur_M) {
     const size_t chunk_bytes = static_cast<size_t>(cur_M) * g.hidden_size * sizeof(uint16_t);
     if (ctx.use_stage_in_ion) {
-        ctx.neuron_ion.copy_from(ctx.stage_in_ion, plan->neuron_layout.hidden, 0, chunk_bytes);
+        ctx.neuron_ion.copy_from(ctx.active_stage_in_buf(), plan->neuron_layout.hidden, 0, chunk_bytes);
         rt->sync_all();
+        if (ctx.on_stage_in_consumed) ctx.on_stage_in_consumed();
         return;
     }
     uint8_t* mapped_neuron = ctx.opt_mmap_ion ? static_cast<uint8_t*>(ctx.neuron_ion.map()) : nullptr;
@@ -41,8 +42,9 @@ void DenseRequest::write_chunk_hidden_gathered(const CachedLlmPlan* plan, const 
     const uint32_t cur_M = static_cast<uint32_t>(tok_list.size());
     const size_t chunk_bytes = static_cast<size_t>(cur_M) * g.hidden_size * sizeof(uint16_t);
     if (ctx.use_stage_in_ion) {
-        ctx.neuron_ion.copy_from(ctx.stage_in_ion, plan->neuron_layout.hidden, 0, chunk_bytes);
+        ctx.neuron_ion.copy_from(ctx.active_stage_in_buf(), plan->neuron_layout.hidden, 0, chunk_bytes);
         rt->sync_all();
+        if (ctx.on_stage_in_consumed) ctx.on_stage_in_consumed();
         return;
     }
     std::vector<int32_t> gathered_ids;

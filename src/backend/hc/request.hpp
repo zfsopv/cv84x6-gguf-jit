@@ -25,6 +25,7 @@ struct HcInputs {
     bool all_fast_tag_shift = true;
     std::vector<ResolvedMoeWeights> moe_w{};
     uint32_t max_seq = 0, n_kv_streams = 0;
+    uint32_t qsa_n_kv_override = 0;
     uint64_t kv_stream_bytes = 0;
     uint32_t n_pool = 0;
     uint32_t n_new_pools = 0;
@@ -158,6 +159,9 @@ struct HcRequest {
 
     ggml_status publish_decode(std::vector<float>& host_router_scores);
     ggml_status publish_prefill();
+    ggml_status publish_prefill_hc_rows(const uint16_t* hc_res_rows, uint32_t n_out);
+    bool publish_prefill_hc_rows_to_host(const uint16_t* hc_res_rows, uint32_t n_out,
+                                         void* dst, size_t offset, size_t size);
 
     void prepare_pool(BackendContext::QsaIdxMirror& st);
     ggml_status decode();

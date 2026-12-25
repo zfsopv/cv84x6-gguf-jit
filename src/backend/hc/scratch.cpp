@@ -35,11 +35,13 @@ void HcRequest::prepare_scratch() {
             }
         }
     }
-    const bool fast_decode_m1 = M == 1u && g.hc_head.active && g.has_lm_head && g.n_outputs == 1u && graph.all_fast_tag_shift;
+    const bool has_output_stage = (g.hc_head.active && g.has_lm_head) || ctx.stage_output_keep_in_ion;
+    const bool fast_decode_m1 = M == 1u && has_output_stage &&
+                                (g.n_outputs == 1u || ctx.stage_output_keep_in_ion) && graph.all_fast_tag_shift;
     const bool batched_cb_decode =
         M >= 2u && M <= GqaAttentionConfig::kMaxTagStreams &&
         !use_qsa_sparse && history.gdn_n_seqs == M &&
-        g.hc_head.active && g.has_lm_head && identity_out_ids &&
+        has_output_stage && (identity_out_ids || ctx.stage_output_keep_in_ion) &&
         graph.all_fast_tag_shift && !env_flag("CV84X6_NO_BATCHED_1LAUNCH");
 
     // Retain the input layout for fallback and prefill. When sliced
@@ -148,8 +150,25 @@ void HcRequest::prepare_scratch() {
             });
     }
 
-    // Upload input embeddings [M, hidden] BF16 -> nlayout.hidden, and PLE emb [M, ple_emb_dim] BF16 -> q4.ple_emb
-    {
+    // Upload input embeddings [M, hidden] BF16 -> nlayout.hidden (or copy 4-stream HC state from
+    // stage_in_ion on PP stage r > 0), and PLE emb [M, ple_emb_dim] BF16 -> q4.ple_emb
+    if (ctx.use_stage_in_ion) {
+        const size_t hc_in_bytes = static_cast<size_t>(M) * g.hc_mult * g.hidden_size * sizeof(uint16_t);
+        ctx.neuron_ion.copy_from(ctx.active_stage_in_buf(), scratch.q4_base + scratch.hc.hc_res, 0, hc_in_bytes);
+        rt->sync_all();
+        if (ctx.on_stage_in_consumed) ctx.on_stage_in_consumed();
+        if (!host_ple_bf16.empty()) {
+            const size_t pb = host_ple_bf16.size() * sizeof(uint16_t);
+            if (ctx.opt_mmap_ion && ctx.neuron_ion.is_mapped()) {
+                uint8_t* np = static_cast<uint8_t*>(ctx.neuron_ion.map());
+                std::memcpy(np + scratch.q4_base + scratch.hc.ple_emb, host_ple_bf16.data(), pb);
+                ctx.neuron_ion.flush(static_cast<size_t>(scratch.q4_base + scratch.hc.ple_emb), pb);
+            } else {
+                ctx.neuron_ion.upload(host_ple_bf16.data(), pb,
+                                      static_cast<size_t>(scratch.q4_base + scratch.hc.ple_emb));
+            }
+        }
+    } else {
         const size_t in_bytes = static_cast<size_t>(M) * g.hidden_size * sizeof(uint16_t);
         if (ctx.opt_mmap_ion && ctx.neuron_ion.is_mapped()) {
             uint8_t* np = static_cast<uint8_t*>(ctx.neuron_ion.map());

@@ -35,12 +35,14 @@ void HcRequest::run_cached(HcPrefill& opts, CachedMoePrefillAttnPlan* pplan) {
 
     // Kick off HcInit (+ optional PLE if layer 0) + Layer 0 Attn+Router on TPU coprocessor FIFO!
     {
-        MultiFullnetRequest hreq;
-        hreq.num_cores = nc;
-        pplan->q4_hc_init_cmd.fill_request(hreq);
-        hreq.inputs = make_base_inputs(false, false, false, false, false);
-        rt->launch_async(hreq);
-        ctx.stats.multi_fullnet_launches++;
+        if (!ctx.use_stage_in_ion && pplan->q4_hc_init_cmd.storage.valid()) {
+            MultiFullnetRequest hreq;
+            hreq.num_cores = nc;
+            pplan->q4_hc_init_cmd.fill_request(hreq);
+            hreq.inputs = make_base_inputs(false, false, false, false, false);
+            rt->launch_async(hreq);
+            ctx.stats.multi_fullnet_launches++;
+        }
         if (g.layers[0].ple.active && pplan->q4_ple_cmd.storage.valid()) {
             MultiFullnetRequest preq;
             preq.num_cores = nc;

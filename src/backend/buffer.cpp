@@ -643,6 +643,12 @@ void cv84x6_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor* t
     }
     const uint64_t base_off = ctx->offset_of(tensor);
 #ifdef CV84X6_ENABLE_BMLIB
+    if (ctx->dev_ctx && ctx->dev_ctx->is_multi_virtual) {
+        if (ctx->dev_ctx->try_materialize_pp_sync_logits(tensor, data, offset, size)) {
+            return;
+        }
+        ctx->dev_ctx->drain_pp_async();
+    }
     if (ctx->dev_ctx && ctx->dev_ctx->rt) {
         ctx->dev_ctx->rt->sync_if_inflight();
     }

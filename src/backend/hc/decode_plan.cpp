@@ -72,17 +72,71 @@ CachedMoeDecodePlan* HcRequest::decode_plan(uint64_t plan_key, const HcDecodeCon
         {
             auto& cmd = first_stage;
             uint16_t msg = 0x18;
-            HcInitConfig ic;
-            ic.M = M;
-            ic.hidden_size = g.hidden_size;
-            ic.hc_mult = g.hc_mult;
-            ic.tag_input = kTagActNeuron;
-            ic.offset_input = scratch.neuron.hidden;
-            ic.tag_output = kTagActNeuron;
-            ic.offset_output = scratch.q4_base + scratch.hc.hc_res;
-            ic.emit_end_barrier = true;
-            ic.barrier_msg_id = msg++;
-            emit_hc_init_4core(cmd, ic);
+            if (!ctx.use_stage_in_ion) {
+                HcInitConfig ic;
+                ic.M = M;
+                ic.hidden_size = g.hidden_size;
+                ic.hc_mult = g.hc_mult;
+                ic.tag_input = kTagActNeuron;
+                ic.offset_input = scratch.neuron.hidden;
+                ic.tag_output = kTagActNeuron;
+                ic.offset_output = scratch.q4_base + scratch.hc.hc_res;
+                ic.emit_end_barrier = true;
+                ic.barrier_msg_id = msg++;
+                emit_hc_init_4core(cmd, ic);
+            }
+            if (g.layers[0].ple.active) {
+                const auto& ple = g.layers[0].ple;
+                PleLayerConfig pc;
+                pc.M = M;
+                pc.hidden_size = g.hidden_size;
+                pc.hc_mult = g.hc_mult;
+                pc.ple_emb_dim = ple_emb_dim;
+                pc.conv_kernel = ple.conv_kernel;
+                pc.conv_dilation = ple.conv_dilation;
+                pc.rms_eps = ple.rms_eps;
+                pc.n_seqs = history.gdn_n_seqs;
+                pc.conv_state_slot_stride = history.ple_conv_slot_bytes;
+                pc.kv_weights_are_bf16 = (ple.ple_key->type == GGML_TYPE_BF16);
+                pc.tag_act = kTagActNeuron;
+                pc.offset_ple_emb = scratch.q4_base + scratch.hc.ple_emb;
+                pc.offset_res_hc = scratch.q4_base + scratch.hc.hc_res;
+                pc.offset_key = scratch.q4_base + scratch.hc.hc_gate;
+                pc.offset_value = scratch.neuron.norm;
+                pc.offset_conv_buf = scratch.q4_base + scratch.hc.ple_cbuf;
+                pc.tag_weights = kTagLayerWeights;
+                if (pc.kv_weights_are_bf16) {
+                    pc.offset_w_key = wbuf0->offset_of(ple.ple_key);
+                    pc.offset_w_value = wbuf0->offset_of(ple.ple_value);
+                } else {
+                    BufferContext* tb = nullptr;
+                    RepackedTensorInfo mk, mv;
+                    if (!resolve_weight_meta(ple.ple_key, tb, mk) ||
+                        !resolve_weight_meta(ple.ple_value, tb, mv)) {
+                        throw std::runtime_error("cv84x6-qwen4: missing ple_key/ple_value meta");
+                    }
+                    pc.key_bits = mk.weight_bits;
+                    pc.key_sym_zp = mk.sym_zp_bf16;
+                    pc.val_bits = mv.weight_bits;
+                    pc.val_sym_zp = mv.sym_zp_bf16;
+                    pc.group_size = mk.group_size;
+                    pc.offset_w_key = mk.w_offset;
+                    pc.offset_q_key = mk.q_offset;
+                    pc.offset_w_value = mv.w_offset;
+                    pc.offset_q_value = mv.q_offset;
+                }
+                pc.offset_norm_key = wbuf0->offset_of(ple.ple_norm_key);
+                pc.offset_norm_query = wbuf0->offset_of(ple.ple_norm_query);
+                pc.offset_norm_conv = wbuf0->offset_of(ple.ple_norm_conv);
+                pc.tag_conv_w = 13u;
+                pc.offset_conv_w = aux.layers[0].ple_conv_w_off;
+                pc.tag_conv_state = opts.ple_conv_tag;
+                pc.offset_conv_state = 0;
+                pc.emit_end_barrier = true;
+                pc.base_msg_id = msg;
+                emit_ple_layer_4core(cmd, pc);
+                msg = static_cast<uint16_t>(0x18u + ((msg - 0x18u + 4u) & 0x3Fu));
+            }
             emit_layer_attn_stage(opts, parts.routes, cmd, 0u, /*skip_attn_norm=*/false, msg);
             cmd.finalize();
             if (!scratch.gather) built.q4_stages[0] = upload_program(cmd);

@@ -1,6 +1,9 @@
+#include "backend/multi/pp_policy.hpp"
 #include "backend/multi/sharding.hpp"
+#include "cv84x6/runtime.hpp"
 #include "test_framework.hpp"
 
+#include <cmath>
 #include <cstring>
 #include <vector>
 
@@ -159,6 +162,120 @@ TEST_CASE(extract_row_k_slice_dense_and_quantized) {
         unaligned_threw = true;
     }
     ASSERT_TRUE(unaligned_threw);
+}
+
+TEST_CASE(pp_layer_split_parse_and_policy) {
+    // 1. parse_pp_layer_split_str valid & invalid inputs
+    auto s1 = cv84x6::parse_pp_layer_split_str("21,19", 40u, 2u);
+    ASSERT_EQ(s1.size(), 2u);
+    ASSERT_EQ(s1[0], 21u);
+    ASSERT_EQ(s1[1], 19u);
+
+    auto s2 = cv84x6::parse_pp_layer_split_str("22:18", 40u, 2u);
+    ASSERT_EQ(s2.size(), 2u);
+    ASSERT_EQ(s2[0], 22u);
+    ASSERT_EQ(s2[1], 18u);
+
+    auto s3 = cv84x6::parse_pp_layer_split_str("10,15,15", 40u, 3u);
+    ASSERT_EQ(s3.size(), 3u);
+    ASSERT_EQ(s3[0], 10u);
+    ASSERT_EQ(s3[1], 15u);
+    ASSERT_EQ(s3[2], 15u);
+
+    // Invalid: sum mismatch, rank count mismatch, zero stage, bad syntax
+    ASSERT_TRUE(cv84x6::parse_pp_layer_split_str("20,19", 40u, 2u).empty());
+    ASSERT_TRUE(cv84x6::parse_pp_layer_split_str("20,10,10", 40u, 2u).empty());
+    ASSERT_TRUE(cv84x6::parse_pp_layer_split_str("0,40", 40u, 2u).empty());
+    ASSERT_TRUE(cv84x6::parse_pp_layer_split_str("abc,20", 40u, 2u).empty());
+    ASSERT_TRUE(cv84x6::parse_pp_layer_split_str("", 40u, 2u).empty());
+
+    // 2. choose_pp_micro_chunk_policy (sync vs inter-ubatch async, MoE/HC vs Dense, env override)
+    ASSERT_EQ(choose_pp_micro_chunk_policy(4096u, true, false, false, 0), 1024u);
+    ASSERT_EQ(choose_pp_micro_chunk_policy(2048u, true, true, false, 0), 1024u);
+    ASSERT_EQ(choose_pp_micro_chunk_policy(1024u, true, true, false, 0), 512u);
+    ASSERT_EQ(choose_pp_micro_chunk_policy(512u, true, true, false, 0), 256u);
+    ASSERT_EQ(choose_pp_micro_chunk_policy(256u, true, false, false, 0), 128u);
+
+    // Inter-ubatch async avoids sub-chunking M <= 2048 on MoE/HC so 256-expert weights scan once
+    ASSERT_EQ(choose_pp_micro_chunk_policy(512u, true, false, true, 0), 512u);
+    ASSERT_EQ(choose_pp_micro_chunk_policy(2048u, true, true, true, 0), 2048u);
+    ASSERT_EQ(choose_pp_micro_chunk_policy(4096u, true, true, true, 0), 1024u);
+
+    // Dense sync & inter-ubatch async
+    ASSERT_EQ(choose_pp_micro_chunk_policy(2048u, false, false, false, 0), 256u);
+    ASSERT_EQ(choose_pp_micro_chunk_policy(512u, false, false, true, 0), 512u);
+    ASSERT_EQ(choose_pp_micro_chunk_policy(2048u, false, false, true, 0), 256u);
+
+    // Env override clamping
+    ASSERT_EQ(choose_pp_micro_chunk_policy(2048u, true, false, false, 768), 768u);
+    ASSERT_EQ(choose_pp_micro_chunk_policy(256u, true, false, false, 768), 256u);
+
+    // 3. build_pp_pingpong_schedule
+    auto sched = build_pp_pingpong_schedule(4u, 2u);
+    ASSERT_EQ(sched.n_steps, 5u);
+    ASSERT_EQ(sched.chunk_slots.size(), 4u);
+    ASSERT_EQ(sched.chunk_slots[0], 0u);
+    ASSERT_EQ(sched.chunk_slots[1], 1u);
+    ASSERT_EQ(sched.chunk_slots[2], 0u);
+    ASSERT_EQ(sched.chunk_slots[3], 1u);
+    ASSERT_TRUE(std::fabs(sched.bubble_fraction - 0.2) < 1e-9);
+    ASSERT_TRUE(std::fabs(sched.theoretical_speedup - 1.6) < 1e-9);
+}
+
+TEST_CASE(pp_qsa_new_pool_chunk_partition) {
+    // M = 10 tokens split into 2 chunks: [0..4] (cells 100..104) and [5..9] (cells 105..109)
+    std::vector<std::vector<uint32_t>> chunks = {
+        {0u, 1u, 2u, 3u, 4u},
+        {5u, 6u, 7u, 8u, 9u},
+    };
+    const int64_t idx_k_idxs[10] = {100, 101, 102, 103, 104, 105, 106, 107, 108, 109};
+    const uint32_t kpool = 4u;
+    // 4 new pools:
+    //   p0: [98, 99, 100, 101] -> prior batch + chunk 0 -> chunk 0
+    //   p1: [102, 103, 104, 105] -> crosses chunk 0 & chunk 1 -> chunk 1!
+    //   p2: [106, 107, 108, 109] -> all chunk 1 -> chunk 1
+    //   p3: [94, 95, 96, 97] -> all prior batch -> chunk 0
+    const int32_t pool_idxs[16] = {
+        98, 99, 100, 101,
+        102, 103, 104, 105,
+        106, 107, 108, 109,
+        94, 95, 96, 97,
+    };
+    const int64_t pool_rep[4] = {10, 11, 12, 9};
+    // GGML MRoPE/IMRoPE new_pool_pos is SoA [4, n_new_pools]: axis ax at [ax * 4 + p].
+    const int32_t pool_pos[16] = {
+        10,  11,  12,  9,    // axis 0 (T)
+        110, 111, 112, 109,  // axis 1 (H)
+        210, 211, 212, 209,  // axis 2 (W)
+        310, 311, 312, 309,  // axis 3 (E)
+    };
+
+    auto slices = partition_qsa_new_pools_for_chunks(
+        chunks, idx_k_idxs, 10u, kpool, pool_idxs, pool_rep, pool_pos, 4u, true);
+    ASSERT_EQ(slices.size(), 2u);
+    ASSERT_EQ(slices[0].n_new_pools, 2u);
+    ASSERT_EQ(slices[1].n_new_pools, 2u);
+    ASSERT_EQ(slices[0].new_pool_rep[0], 10);
+    ASSERT_EQ(slices[0].new_pool_rep[1], 9);
+    ASSERT_EQ(slices[1].new_pool_rep[0], 11);
+    ASSERT_EQ(slices[1].new_pool_rep[1], 12);
+    ASSERT_EQ(slices[1].new_pool_idxs.size(), 8u);
+    ASSERT_EQ(slices[1].new_pool_idxs[0], 102);
+    ASSERT_EQ(slices[1].new_pool_idxs[3], 105);
+    ASSERT_EQ(slices[0].new_pool_pos.size(), 8u);
+    ASSERT_EQ(slices[0].new_pool_pos[0], 10);   // ax 0, p0
+    ASSERT_EQ(slices[0].new_pool_pos[1], 9);    // ax 0, p3
+    ASSERT_EQ(slices[0].new_pool_pos[2], 110);  // ax 1, p0
+    ASSERT_EQ(slices[0].new_pool_pos[3], 109);  // ax 1, p3
+    ASSERT_EQ(slices[0].new_pool_pos[6], 310);  // ax 3, p0
+    ASSERT_EQ(slices[0].new_pool_pos[7], 309);  // ax 3, p3
+    ASSERT_EQ(slices[1].new_pool_pos.size(), 8u);
+    ASSERT_EQ(slices[1].new_pool_pos[0], 11);   // ax 0, p1
+    ASSERT_EQ(slices[1].new_pool_pos[1], 12);   // ax 0, p2
+    ASSERT_EQ(slices[1].new_pool_pos[2], 111);  // ax 1, p1
+    ASSERT_EQ(slices[1].new_pool_pos[3], 112);  // ax 1, p2
+    ASSERT_EQ(slices[1].new_pool_pos[4], 211);  // ax 2, p1
+    ASSERT_EQ(slices[1].new_pool_pos[7], 312);  // ax 3, p2
 }
 
 int main() { return test_fw::run_all("multi-chip sharding"); }

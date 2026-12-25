@@ -61,6 +61,10 @@ bool HcInputs::resolve(const MatchedLlmGraph& g, BufferContext* wbuf0) {
 bool HcInputs::stage(BackendContext& ctx, const MatchedLlmGraph& g) {
     max_seq = static_cast<uint32_t>(first_fa->k_cache->ne[1]);
     n_kv_streams = static_cast<uint32_t>(std::max<int64_t>(1, first_fa->k_cache->ne[2]));
+    qsa_n_kv_override =
+        (first_fa->k_cache_view != nullptr && first_fa->k_cache_view->ne[1] > 0)
+            ? std::min<uint32_t>(static_cast<uint32_t>(first_fa->k_cache_view->ne[1]), max_seq)
+            : max_seq;
     kv_stream_bytes =
         static_cast<uint64_t>(first_fa->n_kv_heads) * max_seq * first_fa->head_dim * 2ULL;
 
@@ -243,42 +247,44 @@ bool HcRequest::prepare_history() {
 }
 
 bool HcRequest::prepare_embeddings() {
-    // 1. Input token embedding lookup (direct-to-BF16 on host tok_embd)
-    GgmlType embd_gt{};
-    const bool use_fused_get_rows =
-        ctx.opt_fused_get_rows && g.has_fused_get_rows &&
-        g.tok_embd_weight != nullptr && g.tok_embd_ids != nullptr &&
-        (g.tok_embd_weight->buffer == nullptr || ggml_backend_buffer_is_host(g.tok_embd_weight->buffer)) &&
-        g.tok_embd_weight->data != nullptr && ggml_is_contiguous(g.tok_embd_weight) &&
-        map_ggml_embd_type(g.tok_embd_weight->type, embd_gt);
+    // 1. Input token embedding lookup (direct-to-BF16 on host tok_embd; skipped on PP stage r > 0)
+    if (!ctx.use_stage_in_ion) {
+        GgmlType embd_gt{};
+        const bool use_fused_get_rows =
+            ctx.opt_fused_get_rows && g.has_fused_get_rows &&
+            g.tok_embd_weight != nullptr && g.tok_embd_ids != nullptr &&
+            (g.tok_embd_weight->buffer == nullptr || ggml_backend_buffer_is_host(g.tok_embd_weight->buffer)) &&
+            g.tok_embd_weight->data != nullptr && ggml_is_contiguous(g.tok_embd_weight) &&
+            map_ggml_embd_type(g.tok_embd_weight->type, embd_gt);
 
-    ctx.host_bf16_in.resize(static_cast<size_t>(g.M) * g.hidden_size);
-    if (use_fused_get_rows) {
-        const int32_t* tok_ids_ptr = nullptr;
-        if ((g.tok_embd_ids->buffer == nullptr || ggml_backend_buffer_is_host(g.tok_embd_ids->buffer)) &&
-            g.tok_embd_ids->data != nullptr) {
-            tok_ids_ptr = static_cast<const int32_t*>(g.tok_embd_ids->data);
-        } else {
-            ctx.host_tok_ids_buf.resize(g.M);
-            if (!read_tensor_to_host(g.tok_embd_ids, ctx.host_tok_ids_buf.data(), g.M * sizeof(int32_t))) {
-                return false;
+        ctx.host_bf16_in.resize(static_cast<size_t>(g.M) * g.hidden_size);
+        if (use_fused_get_rows) {
+            const int32_t* tok_ids_ptr = nullptr;
+            if ((g.tok_embd_ids->buffer == nullptr || ggml_backend_buffer_is_host(g.tok_embd_ids->buffer)) &&
+                g.tok_embd_ids->data != nullptr) {
+                tok_ids_ptr = static_cast<const int32_t*>(g.tok_embd_ids->data);
+            } else {
+                ctx.host_tok_ids_buf.resize(g.M);
+                if (!read_tensor_to_host(g.tok_embd_ids, ctx.host_tok_ids_buf.data(), g.M * sizeof(int32_t))) {
+                    return false;
+                }
+                tok_ids_ptr = ctx.host_tok_ids_buf.data();
             }
-            tok_ids_ptr = ctx.host_tok_ids_buf.data();
-        }
-        dequant_embd_rows_to_bf16(g.tok_embd_weight, embd_gt, tok_ids_ptr, g.M,
-                                  g.hidden_size, g.tok_embd_scale, ctx.host_bf16_in.data());
-        ctx.stats.fused_get_rows_hits++;
-    } else {
-        const size_t inp_elems = static_cast<size_t>(g.M) * g.hidden_size;
-        if ((g.input_embd->buffer == nullptr || ggml_backend_buffer_is_host(g.input_embd->buffer)) &&
-            g.input_embd->data != nullptr) {
-            f32_to_bf16_vec(static_cast<const float*>(g.input_embd->data), ctx.host_bf16_in.data(), inp_elems);
+            dequant_embd_rows_to_bf16(g.tok_embd_weight, embd_gt, tok_ids_ptr, g.M,
+                                      g.hidden_size, g.tok_embd_scale, ctx.host_bf16_in.data());
+            ctx.stats.fused_get_rows_hits++;
         } else {
-            ctx.host_f32_in.resize(inp_elems);
-            if (!read_tensor_to_host(g.input_embd, ctx.host_f32_in.data(), inp_elems * sizeof(float))) {
-                return false;
+            const size_t inp_elems = static_cast<size_t>(g.M) * g.hidden_size;
+            if ((g.input_embd->buffer == nullptr || ggml_backend_buffer_is_host(g.input_embd->buffer)) &&
+                g.input_embd->data != nullptr) {
+                f32_to_bf16_vec(static_cast<const float*>(g.input_embd->data), ctx.host_bf16_in.data(), inp_elems);
+            } else {
+                ctx.host_f32_in.resize(inp_elems);
+                if (!read_tensor_to_host(g.input_embd, ctx.host_f32_in.data(), inp_elems * sizeof(float))) {
+                    return false;
+                }
+                f32_to_bf16_vec(ctx.host_f32_in.data(), ctx.host_bf16_in.data(), inp_elems);
             }
-            f32_to_bf16_vec(ctx.host_f32_in.data(), ctx.host_bf16_in.data(), inp_elems);
         }
     }
 
@@ -325,9 +331,11 @@ bool HcRequest::prepare_visibility() {
     // llama_memory_hybrid_idx writes stream-local cells in [0, n_kv) into pool_idxs/tail_idxs
     // and marks padded/absent slots with sentinel == n_kv (k_cache_view->ne[1]).
     qsa_n_kv =
-        (graph.first_fa->k_cache_view != nullptr && graph.first_fa->k_cache_view->ne[1] > 0)
-            ? std::min<uint32_t>(static_cast<uint32_t>(graph.first_fa->k_cache_view->ne[1]), graph.max_seq)
-            : graph.max_seq;
+        (graph.qsa_n_kv_override > 0u)
+            ? std::min<uint32_t>(graph.qsa_n_kv_override, graph.max_seq)
+            : ((graph.first_fa->k_cache_view != nullptr && graph.first_fa->k_cache_view->ne[1] > 0)
+                   ? std::min<uint32_t>(static_cast<uint32_t>(graph.first_fa->k_cache_view->ne[1]), graph.max_seq)
+                   : graph.max_seq);
     const uint32_t strm0 = static_cast<uint32_t>(static_cast<uint64_t>(ctx.host_kidxs_buf[0]) / graph.max_seq);
     kv_stream_off0 = static_cast<uint64_t>(strm0) * graph.kv_stream_bytes;
     uint32_t max_active_col = 0;

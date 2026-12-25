@@ -517,14 +517,54 @@ inline std::vector<int> select_multi_device_indices(int total_devices,
     return ids;
 }
 
+// Parse optional CV84X6_PP_SPLIT override (comma-separated positive integers summing to n_layers,
+// e.g. "21,19" for 40 layers on 2 chips). Returns empty vector if unset or invalid.
+inline std::vector<size_t> parse_pp_layer_split_str(const std::string& raw,
+                                                    size_t n_layers,
+                                                    size_t n_devs) {
+    if (raw.empty() || n_devs == 0 || n_layers == 0) return {};
+    std::vector<size_t> counts;
+    size_t pos = 0;
+    size_t sum = 0;
+    while (pos < raw.size()) {
+        size_t comma = raw.find_first_of(",:", pos);
+        if (comma == std::string::npos) comma = raw.size();
+        size_t b = pos, e = comma;
+        while (b < e && (raw[b] == ' ' || raw[b] == '\t')) ++b;
+        while (e > b && (raw[e - 1] == ' ' || raw[e - 1] == '\t')) --e;
+        if (b >= e) return {};
+        size_t val = 0;
+        for (size_t i = b; i < e; ++i) {
+            if (raw[i] < '0' || raw[i] > '9') return {};
+            val = val * 10u + static_cast<size_t>(raw[i] - '0');
+            if (val > n_layers) return {};
+        }
+        if (val == 0u) return {};
+        counts.push_back(val);
+        sum += val;
+        pos = (comma < raw.size()) ? (comma + 1u) : raw.size();
+    }
+    if (counts.size() != n_devs || sum != n_layers) return {};
+    return counts;
+}
+
+inline std::vector<size_t> parse_pp_layer_split_env(size_t n_layers, size_t n_devs) {
+    const char* raw = std::getenv("CV84X6_PP_SPLIT");
+    if (!raw || raw[0] == '\0') return {};
+    return parse_pp_layer_split_str(raw, n_layers, n_devs);
+}
+
 // Compute balanced layer counts per pipeline stage for N devices.
-// Heterogeneous SoC + PCIe EP slightly favors SoC (~1.035x throughput weight) to eliminate
-// straggler bubbles; homogeneous Nx PCIe EP splits layers symmetrically.
+// Honors optional CV84X6_PP_SPLIT override when valid; otherwise heterogeneous SoC + PCIe EP
+// slightly favors SoC to eliminate straggler bubbles while homogeneous Nx PCIe EP splits evenly.
 inline std::vector<size_t> compute_weighted_layer_split(size_t n_layers,
                                                         const std::vector<DeviceMode>& modes) {
     const size_t n_devs = modes.size();
     if (n_devs == 0) return {};
     if (n_devs == 1) return {n_layers};
+    if (auto override_counts = parse_pp_layer_split_env(n_layers, n_devs); !override_counts.empty()) {
+        return override_counts;
+    }
 
     bool has_soc = false;
     bool has_ep = false;
