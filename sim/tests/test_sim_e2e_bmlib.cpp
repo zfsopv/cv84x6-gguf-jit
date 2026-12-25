@@ -1,0 +1,276 @@
+#include "cv84x6/isa.hpp"
+#include "cv84x6/runtime.hpp"
+#include "cv84x6/types.hpp"
+#include "sim_timing.hpp"
+#include "test_framework.hpp"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <vector>
+
+extern "C" {
+int cv84x6_sim_reset_from_env();
+size_t cv84x6_sim_get_report_json(char* buf, size_t cap);
+}
+
+using namespace cv84x6;
+using namespace cv84x6::sim;
+
+static std::string g_report_cli;
+
+namespace {
+
+void reset_sim(const char* topo, const char* exec_mode, const char* poison = "1") {
+    ::setenv("CV84X6_SIM_TOPO", topo, 1);
+    ::setenv("CV84X6_SIM_EXEC_MODE", exec_mode, 1);
+    ::setenv("CV84X6_SIM_CUDA", "auto", 1);
+    ::setenv("CV84X6_SIM_CUDA_THRESHOLD", "0", 1);
+    ::setenv("CV84X6_SIM_POISON", poison, 1);
+    ::unsetenv("TPU_C2C_INI_DIR");
+    ASSERT_EQ(cv84x6_sim_reset_from_env(), 0);
+}
+
+// Build a 4-core BF16 matrix multiply + DDR round-trip program (C[16, 32] = A[16, 32] * B[32, 32]^T)
+MultiCoreCmdBuffer build_4core_mm2_cmd() {
+    MultiCoreCmdBuffer cmd(kCoreNum, 0u);
+    constexpr uint32_t M = 16;
+    constexpr uint32_t K = 32;
+    constexpr uint32_t N_per_core = 8; // 4 cores * 8 = 32 total N
+    for (uint32_t c = 0; c < kCoreNum; ++c) {
+        auto& s = cmd.core(c);
+        // Load A[16, 32] from Tag 4 into LMEM @ 0
+        DmaTensorDesc load_a{};
+        load_a.src_data_format = DmaFormat::Bf16;
+        load_a.stride_enable = 1;
+        load_a.src_nsize = 1; load_a.src_csize = M; load_a.src_hsize = 1; load_a.src_wsize = K;
+        load_a.dst_nsize = 1; load_a.dst_csize = M; load_a.dst_hsize = 1; load_a.dst_wsize = K;
+        load_a.src_nstride = M * K; load_a.src_cstride = K; load_a.src_hstride = K; load_a.src_wstride = 1;
+        load_a.dst_nstride = 32; load_a.dst_cstride = 32; load_a.dst_hstride = 32; load_a.dst_wstride = 1;
+        load_a.src_addr = make_tagged_addr(4u, 0ULL);
+        load_a.dst_addr = make_lmem_dma_addr(0u);
+        s.emit_dma_tensor(load_a);
+
+        // Load B_slice[8, 32] from Tag 5 offset c*8*32*2 into LMEM @ 1024
+        DmaTensorDesc load_b{};
+        load_b.src_data_format = DmaFormat::Bf16;
+        load_b.stride_enable = 1;
+        load_b.src_nsize = 1; load_b.src_csize = N_per_core; load_b.src_hsize = 1; load_b.src_wsize = K;
+        load_b.dst_nsize = 1; load_b.dst_csize = N_per_core; load_b.dst_hsize = 1; load_b.dst_wsize = K;
+        load_b.src_nstride = N_per_core * K; load_b.src_cstride = K; load_b.src_hstride = K; load_b.src_wstride = 1;
+        load_b.dst_nstride = 32; load_b.dst_cstride = 32; load_b.dst_hstride = 32; load_b.dst_wstride = 1;
+        load_b.src_addr = make_tagged_addr(5u, static_cast<uint64_t>(c) * N_per_core * K * 2ULL);
+        load_b.dst_addr = make_lmem_dma_addr(1024u);
+        s.emit_dma_tensor(load_b);
+
+        // sMM2 NT: C_slice[16, 8] = A[16, 32] * B_slice[8, 32]^T -> LMEM @ 2048
+        Mm2Desc mm{};
+        mm.tsk_eu_typ = Mm2EuType::NT;
+        mm.opt_opd0_prec = TiuPrec::Bf16;
+        mm.opt_opd1_prec = TiuPrec::Bf16;
+        mm.opt_res0_prec = TiuPrec::Bf16;
+        mm.opt_opd2_const = 1;
+        mm.res0_c = M; mm.res0_w = N_per_core;
+        mm.opd1_c = N_per_core; mm.opd1_w = K;
+        mm.opd0_addr = 0u;
+        mm.opd1_addr = 1024u;
+        mm.res0_addr = 2048u;
+        s.emit_mm2(mm);
+
+        // Store C_slice[16, 8] to Tag 6 offset c * 8 * 2 with row stride 32
+        DmaTensorDesc store_c{};
+        store_c.src_data_format = DmaFormat::Bf16;
+        store_c.stride_enable = 1;
+        store_c.src_nsize = 1; store_c.src_csize = M; store_c.src_hsize = 1; store_c.src_wsize = N_per_core;
+        store_c.dst_nsize = 1; store_c.dst_csize = M; store_c.dst_hsize = 1; store_c.dst_wsize = N_per_core;
+        store_c.src_nstride = 16; store_c.src_cstride = 16; store_c.src_hstride = 16; store_c.src_wstride = 1;
+        store_c.dst_nstride = M * 32; store_c.dst_cstride = 32; store_c.dst_hstride = 32; store_c.dst_wstride = 1;
+        store_c.src_addr = make_lmem_dma_addr(2048u);
+        store_c.dst_addr = make_tagged_addr(6u, static_cast<uint64_t>(c) * N_per_core * 2ULL);
+        s.emit_dma_tensor(store_c);
+    }
+    cmd.emit_all_cores_barrier(0);
+    cmd.finalize();
+    return cmd;
+}
+
+TEST_CASE(e2e_single_soc_bare_runtime_full_cuda_and_report_cli) {
+    reset_sim("single_soc", "full_cuda", "1");
+
+    BareRuntime rt(0);
+    ASSERT_EQ(rt.num_cores(), 4u);
+    ASSERT_TRUE(rt.device_mode() == DeviceMode::Soc);
+
+    constexpr uint32_t M = 16, K = 32, N = 32;
+    std::vector<uint16_t> A(M * K), B(N * K), C_out(M * N, 0u);
+    for (uint32_t i = 0; i < M * K; ++i) A[i] = f32_to_bf16(0.1f * static_cast<float>((i % 7) + 1));
+    for (uint32_t i = 0; i < N * K; ++i) B[i] = f32_to_bf16(0.05f * static_cast<float>((i % 5) + 1));
+
+    IonBuffer buf_a = rt.alloc_ion(A.size() * 2);
+    IonBuffer buf_b = rt.alloc_ion(B.size() * 2);
+    IonBuffer buf_c = rt.alloc_ion(C_out.size() * 2);
+    buf_a.upload(A.data(), A.size() * 2);
+    buf_b.upload(B.data(), B.size() * 2);
+
+    const auto cmd = build_4core_mm2_cmd();
+    auto up = rt.upload_cmd_buffer(cmd);
+
+    MultiFullnetRequest req;
+    up.fill_request(req);
+    req.inputs.push_back({buf_a.device_addr(), make_tagged_addr(4u, 0), static_cast<uint32_t>(A.size() * 2)});
+    req.inputs.push_back({buf_b.device_addr(), make_tagged_addr(5u, 0), static_cast<uint32_t>(B.size() * 2)});
+    req.outputs.push_back({buf_c.device_addr(), make_tagged_addr(6u, 0), static_cast<uint32_t>(C_out.size() * 2)});
+
+    rt.launch_sync(req);
+    buf_c.download(C_out.data(), C_out.size() * 2);
+
+    // Compare against CPU golden
+    for (uint32_t i = 0; i < M; ++i) {
+        for (uint32_t j = 0; j < N; ++j) {
+            float acc = 0.0f;
+            for (uint32_t k = 0; k < K; ++k) {
+                acc += bf16_to_f32(A[i * K + k]) * bf16_to_f32(B[j * K + k]);
+            }
+            const float got = bf16_to_f32(C_out[i * N + j]);
+            ASSERT_NEAR(got, acc, 0.05f);
+        }
+    }
+
+    // Verify structured JSON report and CLI cv84x6-sim-report
+    char jbuf[8192] = {};
+    const size_t jlen = cv84x6_sim_get_report_json(jbuf, sizeof(jbuf));
+    ASSERT_TRUE(jlen > 100u);
+    SimTimingSummary sum;
+    std::string perr;
+    ASSERT_TRUE(SimTimingEngine::from_json(jbuf, sum, &perr));
+    ASSERT_EQ(sum.total_launches, 1u);
+    ASSERT_TRUE(sum.total_tiu_flops > 0u);
+
+    if (!g_report_cli.empty()) {
+        const std::string tmp_json = "/tmp/cv84x6_sim_e2e_report_test.json";
+        {
+            std::ofstream ofs(tmp_json);
+            ofs << jbuf;
+        }
+        const std::string cli_cmd = "\"" + g_report_cli + "\" --json \"" + tmp_json + "\" --lang en > /dev/null";
+        ASSERT_EQ(std::system(cli_cmd.c_str()), 0);
+        std::remove(tmp_json.c_str());
+    }
+}
+
+TEST_CASE(e2e_dual_c2c_hardware_cdma_allreduce) {
+    reset_sim("dual_c2c", "full_cuda", "1");
+
+    BareRuntime rt0(0);
+    BareRuntime rt1(1);
+    MultiDeviceGroup grp({&rt0, &rt1}, /*force_host_xfer=*/false);
+    ASSERT_TRUE(grp.c2c_allreduce_ready());
+
+    constexpr uint32_t N = 2048; // BF16 elements
+    std::vector<uint16_t> in0(N), in1(N), out0(N, 0), out1(N, 0);
+    for (uint32_t i = 0; i < N; ++i) {
+        in0[i] = f32_to_bf16(static_cast<float>(i % 17) * 0.25f);
+        in1[i] = f32_to_bf16(static_cast<float>((i + 5) % 13) * 0.5f);
+    }
+
+    IonBuffer d0 = rt0.alloc_ion(N * 2);
+    IonBuffer d1 = rt1.alloc_ion(N * 2);
+    d0.upload(in0.data(), N * 2);
+    d1.upload(in1.data(), N * 2);
+
+    // Emit real CV84X6 hardware C2C BF16 AllReduce stream via src/jit_c2c.cpp
+    MultiCoreCmdBuffer cmd0(kCoreNum, 0u), cmd1(kCoreNum, 0u);
+    uint16_t msg0 = 0, msg1 = 0;
+    uint32_t seq0 = 0, seq1 = 0;
+    emit_c2c_allreduce_bf16_2chip(cmd0, 4u, 0ULL, 0ULL, N, msg0, seq0);
+    emit_c2c_allreduce_bf16_2chip(cmd1, 4u, 0ULL, 0ULL, N, msg1, seq1);
+    cmd0.finalize();
+    cmd1.finalize();
+
+    auto up0 = rt0.upload_cmd_buffer(cmd0);
+    auto up1 = rt1.upload_cmd_buffer(cmd1);
+    IonBuffer cdma0 = rt0.alloc_ion(cmd0.cdma().size());
+    IonBuffer cdma1 = rt1.alloc_ion(cmd1.cdma().size());
+    cdma0.upload(cmd0.cdma().data(), cmd0.cdma().size());
+    cdma1.upload(cmd1.cdma().data(), cmd1.cdma().size());
+
+    MultiFullnetRequest req0, req1;
+    up0.fill_request(req0);
+    up1.fill_request(req1);
+    req0.inputs.push_back({d0.device_addr(), make_tagged_addr(4u, 0), N * 2});
+    req1.inputs.push_back({d1.device_addr(), make_tagged_addr(4u, 0), N * 2});
+    req0.sccl = ScclInitInfo{2u, 0u, 0u, 0u};
+    req1.sccl = ScclInitInfo{2u, 1u, 0u, 0u};
+    req0.cdma_cmd_addrs[0] = cdma0.device_addr();
+    req0.cdma_cmd_nums[0] = cmd0.cdma().cmd_count();
+    req1.cdma_cmd_addrs[0] = cdma1.device_addr();
+    req1.cdma_cmd_nums[0] = cmd1.cdma().cmd_count();
+
+    grp.parallel_run([&](size_t r) {
+        if (r == 0) rt0.launch_sync(req0);
+        else rt1.launch_sync(req1);
+    });
+
+    d0.download(out0.data(), N * 2);
+    d1.download(out1.data(), N * 2);
+    for (uint32_t i = 0; i < N; ++i) {
+        const uint16_t exp = f32_to_bf16(bf16_to_f32(in0[i]) + bf16_to_f32(in1[i]));
+        ASSERT_EQ(out0[i], exp);
+        ASSERT_EQ(out1[i], exp);
+    }
+}
+
+TEST_CASE(e2e_quad_pcie_sw_and_cascade_device_link_and_timing_only) {
+    for (const char* topo : {"quad_pcie_sw", "quad_pcie_cascade"}) {
+        reset_sim(topo, "timing_only", "0");
+        auto devs = enumerate_devices();
+        ASSERT_EQ(devs.size(), 4u);
+
+        BareRuntime rt0(0), rt1(1), rt2(2), rt3(3);
+        MultiDeviceGroup grp({&rt0, &rt1, &rt2, &rt3}, /*force_host_xfer=*/true);
+
+        constexpr size_t kElems = 4096;
+        std::vector<uint16_t> init_v(kElems, f32_to_bf16(1.5f));
+        IonBuffer b0 = rt0.alloc_ion(kElems * 2);
+        IonBuffer b1 = rt1.alloc_ion(kElems * 2);
+        IonBuffer b2 = rt2.alloc_ion(kElems * 2);
+        IonBuffer b3 = rt3.alloc_ion(kElems * 2);
+        b0.upload(init_v.data(), kElems * 2);
+        b1.upload(init_v.data(), kElems * 2);
+        b2.upload(init_v.data(), kElems * 2);
+        b3.upload(init_v.data(), kElems * 2);
+
+        IonBuffer* bufs[4] = {&b0, &b1, &b2, &b3};
+        size_t offs[4] = {0, 0, 0, 0};
+        const auto path = grp.link().allreduce_bf16_sum(bufs, offs, 4u, kElems);
+        ASSERT_TRUE(path == TransferPath::HostStaging);
+
+        std::vector<uint16_t> out(kElems, 0);
+        b3.download(out.data(), kElems * 2);
+        ASSERT_EQ(out[0], f32_to_bf16(6.0f));
+        ASSERT_EQ(out[kElems - 1], f32_to_bf16(6.0f));
+
+        // Verify timing_only launch completes cleanly
+        const auto cmd = build_4core_mm2_cmd();
+        auto up = rt0.upload_cmd_buffer(cmd);
+        IonBuffer ba = rt0.alloc_ion(16 * 32 * 2);
+        IonBuffer bb = rt0.alloc_ion(32 * 32 * 2);
+        IonBuffer bc = rt0.alloc_ion(16 * 32 * 2);
+        MultiFullnetRequest req;
+        up.fill_request(req);
+        req.inputs.push_back({ba.device_addr(), make_tagged_addr(4u, 0), 1024});
+        req.inputs.push_back({bb.device_addr(), make_tagged_addr(5u, 0), 2048});
+        req.outputs.push_back({bc.device_addr(), make_tagged_addr(6u, 0), 1024});
+        rt0.launch_sync(req);
+    }
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc > 1 && argv[1] && argv[1][0] != '\0') {
+        g_report_cli = argv[1];
+    }
+    return test_fw::run_all("test_sim_e2e_bmlib");
+}
