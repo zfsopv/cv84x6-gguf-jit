@@ -1,6 +1,7 @@
-#include "cv84x6/isa.hpp"
+#include "cv84x6/jit_c2c.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
@@ -765,6 +766,272 @@ uint32_t choose_c2c_prefill_token_cap(uint32_t M,
         bounded = std::min<uint32_t>(M, tps * s);
     }
     return std::max<uint32_t>(1u, bounded);
+}
+
+void emit_c2c_allreduce_4chip(MultiCoreCmdBuffer& cmd,
+                              uint32_t rank,
+                              C2cAllReduceAlgo algo,
+                              uint8_t ddr_tag,
+                              uint64_t src_off,
+                              uint64_t dst_off,
+                              uint32_t n_elems,
+                              uint16_t& msg,
+                              uint32_t& c2c_seq,
+                              bool skip_start_barrier) {
+    if (n_elems == 0u) return;
+    if (rank >= 4u) {
+        throw std::invalid_argument("emit_c2c_allreduce_4chip requires rank in [0..3]");
+    }
+    if (cmd.num_cores() != kCoreNum || cmd.core_start() != 0u) {
+        throw std::invalid_argument(
+            "emit_c2c_allreduce_4chip requires 4-core full-chip topology (core_start=0, num_cores=4)");
+    }
+    if (ddr_tag < kTagCoeff || ddr_tag > kTagUserEnd) {
+        throw std::invalid_argument(
+            "emit_c2c_allreduce_4chip invalid DDR tag: " + std::to_string(ddr_tag));
+    }
+
+    constexpr uint32_t kMaxChunkElems = static_cast<uint32_t>(kL2SramSizeBytes / 4u); // 262144 BF16 = 512 KiB
+    constexpr uint32_t kSingleCoreCopyMaxElems = 4096u;
+    const uint16_t gdma_pre = kC2cGdmaBarrierBase;
+    const uint16_t gdma_post = static_cast<uint16_t>(kC2cGdmaBarrierBase + 1u);
+
+    auto next_barrier_msg = [&]() -> uint16_t {
+        uint16_t m = (msg >= 0x18u && msg < kC2cGdmaBarrierBase) ? msg : uint16_t{0x18u};
+        msg = static_cast<uint16_t>(0x18u + ((m - 0x18u + 1u) % (kC2cGdmaBarrierBase - 0x18u)));
+        return m;
+    };
+
+    if (!skip_start_barrier) {
+        cmd.emit_all_cores_barrier(next_barrier_msg());
+    }
+
+    auto emit_ddr_to_l2 = [&](uint64_t ddr_byte_off, uint32_t cnt) {
+        if (cnt <= kSingleCoreCopyMaxElems) {
+            DmaGeneralDesc dg;
+            dg.src_data_format = DmaFormat::Bf16;
+            dg.src_wsize = cnt;
+            dg.src_addr = make_tagged_addr(ddr_tag, ddr_byte_off);
+            dg.dst_addr = kL2SramBaseAddr;
+            cmd.core(kCoreNum - 1u).emit_dma_general(dg);
+        } else {
+            const uint32_t q = cnt / kCoreNum;
+            const uint32_t rem = cnt % kCoreNum;
+            for (uint32_t c = 0; c < kCoreNum; ++c) {
+                const uint32_t lc = q + (c < rem ? 1u : 0u);
+                if (lc == 0u) continue;
+                const uint32_t local_elem = c * q + std::min(c, rem);
+                DmaGeneralDesc dg;
+                dg.src_data_format = DmaFormat::Bf16;
+                dg.src_wsize = lc;
+                dg.src_addr = make_tagged_addr(ddr_tag, ddr_byte_off + static_cast<uint64_t>(local_elem) * 2ULL);
+                dg.dst_addr = kL2SramBaseAddr + static_cast<uint64_t>(local_elem) * 2ULL;
+                cmd.core(c).emit_dma_general(dg);
+            }
+            cmd.emit_gdma_only_barrier(gdma_pre);
+        }
+    };
+
+    auto emit_l2_to_ddr = [&](uint64_t ddr_byte_off, uint32_t cnt) {
+        if (cnt <= kSingleCoreCopyMaxElems) {
+            DmaGeneralDesc dg;
+            dg.src_data_format = DmaFormat::Bf16;
+            dg.src_wsize = cnt;
+            dg.src_addr = kL2SramBaseAddr;
+            dg.dst_addr = make_tagged_addr(ddr_tag, ddr_byte_off);
+            cmd.core(kCoreNum - 1u).emit_dma_general(dg);
+        } else {
+            cmd.emit_gdma_only_barrier(gdma_post);
+            const uint32_t q = cnt / kCoreNum;
+            const uint32_t rem = cnt % kCoreNum;
+            for (uint32_t c = 0; c < kCoreNum; ++c) {
+                const uint32_t lc = q + (c < rem ? 1u : 0u);
+                if (lc == 0u) continue;
+                const uint32_t local_elem = c * q + std::min(c, rem);
+                DmaGeneralDesc dg;
+                dg.src_data_format = DmaFormat::Bf16;
+                dg.src_wsize = lc;
+                dg.src_addr = kL2SramBaseAddr + static_cast<uint64_t>(local_elem) * 2ULL;
+                dg.dst_addr = make_tagged_addr(ddr_tag, ddr_byte_off + static_cast<uint64_t>(local_elem) * 2ULL);
+                cmd.core(c).emit_dma_general(dg);
+            }
+        }
+    };
+
+    // If out-of-place, copy src_off -> dst_off once via L2 SRAM so all multi-step exchanges operate in-place on dst_off.
+    if (src_off != dst_off) {
+        for (uint32_t elem_off = 0; elem_off < n_elems; elem_off += kMaxChunkElems) {
+            const uint32_t chunk = std::min(kMaxChunkElems, n_elems - elem_off);
+            emit_ddr_to_l2(src_off + static_cast<uint64_t>(elem_off) * 2ULL, chunk);
+            emit_l2_to_ddr(dst_off + static_cast<uint64_t>(elem_off) * 2ULL, chunk);
+            cmd.emit_all_cores_barrier(next_barrier_msg());
+        }
+    }
+
+    auto& cdma = cmd.cdma();
+    auto emit_cdma_round = [&](uint64_t send_ddr_off, uint32_t send_elems, uint8_t psum_op,
+                               uint64_t recv_ddr_off, uint32_t recv_elems,
+                               bool stage_local_l2, CdmaReduceOp reduce_op, bool drain_l2) {
+        if (stage_local_l2) {
+            emit_ddr_to_l2(recv_ddr_off, recv_elems);
+        }
+        const uint8_t ccl_pre = static_cast<uint8_t>(kC2cCdmaSyncBase + ((c2c_seq & 1u) ? 2u : 0u));
+        const uint8_t ccl_post = static_cast<uint8_t>(ccl_pre + 1u);
+
+        cmd.core(kCoreNum - 1u).emit_gdma_msg_sync(ccl_pre, 2u);
+        cdma.emit_nop();
+        cdma.emit_tx_send_msg(ccl_pre, 2u);
+        cdma.emit_tx_wait_msg(ccl_pre, 2u);
+        cdma.emit_nop();
+
+        CdmaSendDesc sd;
+        sd.intr_en = 1;
+        sd.stride_enable = 1;
+        sd.nchw_copy = 1;
+        sd.src_data_format = DmaFormat::Bf16;
+        sd.psum_op = psum_op;
+        sd.n_elems = send_elems;
+        sd.src_addr = make_tagged_addr(ddr_tag, send_ddr_off);
+        cdma.emit_send(sd);
+
+        CdmaRecvDesc rd;
+        rd.intr_en = 0;
+        rd.stride_enable = 1;
+        rd.nchw_copy = 0;
+        rd.dst_data_format = DmaFormat::Bf16;
+        rd.reduce_op = reduce_op;
+        rd.n_elems = recv_elems;
+        rd.dst_addr = kL2SramBaseAddr;
+        cdma.emit_recv(rd);
+
+        cdma.emit_nop();
+        cdma.emit_tx_send_msg(ccl_post, 2u);
+        cdma.emit_tx_wait_msg(ccl_post, 2u);
+        cdma.emit_nop();
+        cmd.core(kCoreNum - 1u).emit_gdma_msg_sync(ccl_post, 2u);
+
+        if (drain_l2) {
+            emit_l2_to_ddr(recv_ddr_off, recv_elems);
+        }
+        cmd.emit_all_cores_barrier(next_barrier_msg());
+        ++c2c_seq;
+    };
+
+    // Use Cascade 3-stage Meet-in-the-Middle when explicitly requested OR for tiny n_elems < 4.
+    if (algo == C2cAllReduceAlgo::Cascade || n_elems < 4u) {
+        for (uint32_t elem_off = 0; elem_off < n_elems; elem_off += kMaxChunkElems) {
+            const uint32_t chunk = std::min(kMaxChunkElems, n_elems - elem_off);
+            const uint64_t off_b = dst_off + static_cast<uint64_t>(elem_off) * 2ULL;
+
+            // Stage 0 (Edge -> Inner): 0 -> 1 (Rank 1 Add: x0+x1) and 3 -> 2 (Rank 2 Add: x3+x2)
+            const bool is_inner = (rank == 1u || rank == 2u);
+            emit_cdma_round(off_b, chunk, is_inner ? 0u : 1u,
+                            off_b, chunk,
+                            /*stage_local_l2=*/is_inner,
+                            is_inner ? CdmaReduceOp::Add : CdmaReduceOp::Nop,
+                            /*drain_l2=*/is_inner);
+
+            // Stage 1 (Inner <-> Inner): 1 <-> 2 bidirectional Add -> S = (x0+x1) + (x2+x3)
+            if (is_inner) {
+                emit_cdma_round(off_b, chunk, 1u,
+                                off_b, chunk,
+                                /*stage_local_l2=*/true,
+                                CdmaReduceOp::Add,
+                                /*drain_l2=*/true);
+            }
+
+            // Stage 2 (Inner -> Edge): 1 -> 0 (Nop) and 2 -> 3 (Nop)
+            emit_cdma_round(off_b, chunk, 0u,
+                            off_b, chunk,
+                            /*stage_local_l2=*/false,
+                            CdmaReduceOp::Nop,
+                            /*drain_l2=*/!is_inner);
+        }
+        return;
+    }
+
+    // Ring mode (4-chip PCIe Switch / Ring): 3-step Reduce-Scatter + 3-step AllGather.
+    // Every step transmits slice s along 1-hop clockwise edge rank -> (rank + 1) % 4.
+    std::array<uint32_t, 4> slice_off{};
+    std::array<uint32_t, 4> slice_cnt{};
+    const uint32_t q4 = n_elems / 4u;
+    const uint32_t r4 = n_elems % 4u;
+    for (uint32_t s = 0; s < 4u; ++s) {
+        slice_cnt[s] = q4 + (s < r4 ? 1u : 0u);
+        slice_off[s] = s * q4 + std::min(s, r4);
+    }
+
+    // Phase 1: 3 Reduce-Scatter steps
+    for (uint32_t step = 0; step < 3u; ++step) {
+        const uint32_t send_s = (rank + 4u - step) & 3u;
+        const uint32_t recv_s = (rank + 3u - step) & 3u;
+        const uint32_t send_total = slice_cnt[send_s];
+        const uint32_t recv_total = slice_cnt[recv_s];
+        const uint32_t max_total = std::max(send_total, recv_total);
+        const uint32_t n_tiles = div_up(max_total, kMaxChunkElems);
+        for (uint32_t t = 0; t < n_tiles; ++t) {
+            const uint32_t t_off = t * kMaxChunkElems;
+            const uint32_t s_cnt = (t_off < send_total) ? std::min(kMaxChunkElems, send_total - t_off) : 0u;
+            const uint32_t r_cnt = (t_off < recv_total) ? std::min(kMaxChunkElems, recv_total - t_off) : 0u;
+            const uint64_t s_addr = dst_off + static_cast<uint64_t>(slice_off[send_s] + t_off) * 2ULL;
+            const uint64_t r_addr = dst_off + static_cast<uint64_t>(slice_off[recv_s] + t_off) * 2ULL;
+            emit_cdma_round(s_addr, s_cnt, 1u,
+                            r_addr, r_cnt,
+                            /*stage_local_l2=*/(r_cnt > 0u),
+                            CdmaReduceOp::Add,
+                            /*drain_l2=*/(r_cnt > 0u));
+        }
+    }
+
+    // Phase 2: 3 AllGather steps
+    for (uint32_t step = 0; step < 3u; ++step) {
+        const uint32_t send_s = (rank + 5u - step) & 3u;
+        const uint32_t recv_s = (rank + 4u - step) & 3u;
+        const uint32_t send_total = slice_cnt[send_s];
+        const uint32_t recv_total = slice_cnt[recv_s];
+        const uint32_t max_total = std::max(send_total, recv_total);
+        const uint32_t n_tiles = div_up(max_total, kMaxChunkElems);
+        for (uint32_t t = 0; t < n_tiles; ++t) {
+            const uint32_t t_off = t * kMaxChunkElems;
+            const uint32_t s_cnt = (t_off < send_total) ? std::min(kMaxChunkElems, send_total - t_off) : 0u;
+            const uint32_t r_cnt = (t_off < recv_total) ? std::min(kMaxChunkElems, recv_total - t_off) : 0u;
+            const uint64_t s_addr = dst_off + static_cast<uint64_t>(slice_off[send_s] + t_off) * 2ULL;
+            const uint64_t r_addr = dst_off + static_cast<uint64_t>(slice_off[recv_s] + t_off) * 2ULL;
+            emit_cdma_round(s_addr, s_cnt, 0u,
+                            r_addr, r_cnt,
+                            /*stage_local_l2=*/false,
+                            CdmaReduceOp::Nop,
+                            /*drain_l2=*/(r_cnt > 0u));
+        }
+    }
+}
+
+void emit_c2c_allreduce_bf16_nchip(MultiCoreCmdBuffer& cmd,
+                                   size_t n_ranks,
+                                   uint32_t rank,
+                                   C2cTopologyKind topo_kind,
+                                   uint8_t ddr_tag,
+                                   uint64_t src_off,
+                                   uint64_t dst_off,
+                                   uint32_t n_elems,
+                                   uint16_t& msg,
+                                   uint32_t& c2c_seq,
+                                   bool skip_start_barrier) {
+    if (n_ranks == 2u) {
+        emit_c2c_allreduce_bf16_2chip(cmd, ddr_tag, src_off, dst_off, n_elems,
+                                      msg, c2c_seq, skip_start_barrier);
+        return;
+    }
+    if (n_ranks == 4u) {
+        const C2cAllReduceAlgo algo = (topo_kind == C2cTopologyKind::QuadCascade)
+                                          ? C2cAllReduceAlgo::Cascade
+                                          : C2cAllReduceAlgo::Ring;
+        emit_c2c_allreduce_4chip(cmd, rank, algo, ddr_tag, src_off, dst_off, n_elems,
+                                 msg, c2c_seq, skip_start_barrier);
+        return;
+    }
+    throw std::invalid_argument("emit_c2c_allreduce_bf16_nchip unsupported n_ranks: " +
+                                std::to_string(n_ranks));
 }
 
 } // namespace cv84x6

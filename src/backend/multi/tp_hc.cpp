@@ -10,6 +10,7 @@
 #include "backend/tensor.hpp"
 #include "backend/workers.hpp"
 #include "cv84x6/isa.hpp"
+#include "cv84x6/jit_c2c.hpp"
 #include "embedding_rows.hpp"
 #include "expert_gather.hpp"
 #include "qsa_pool.hpp"
@@ -1369,9 +1370,11 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                         emit_fa_wo_proj(cmd, l, M, rg.hidden_size, pl.neuron, msg);
                     }
 
-                    // 3. Hardware C2C AllReduce after Attention (exact full attn output on both ranks!)
+                    // 3. Hardware C2C AllReduce after Attention (exact full attn output on all ranks!)
                     if (!ffn_only) {
-                        emit_c2c_allreduce_bf16_2chip(cmd, kTagActNeuron, pl.neuron.hidden, pl.neuron.hidden,
+                        emit_c2c_allreduce_bf16_nchip(cmd, n_ranks, static_cast<uint32_t>(r),
+                                                      group.c2c_status().topology_kind, kTagActNeuron,
+                                                      pl.neuron.hidden, pl.neuron.hidden,
                                                       ar_elems, msg, c2c_seq, /*skip_start_barrier=*/true);
                         msg = 0x18;
                     }
@@ -1436,8 +1439,10 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                         }
                     }
 
-                    // 6. Hardware C2C AllReduce after MoE FFN (exact full FFN output on both ranks!)
-                    emit_c2c_allreduce_bf16_2chip(cmd, kTagActNeuron, pl.neuron.hidden, pl.neuron.hidden,
+                    // 6. Hardware C2C AllReduce after MoE FFN (exact full FFN output on all ranks!)
+                    emit_c2c_allreduce_bf16_nchip(cmd, n_ranks, static_cast<uint32_t>(r),
+                                                  group.c2c_status().topology_kind, kTagActNeuron,
+                                                  pl.neuron.hidden, pl.neuron.hidden,
                                                   ar_elems, msg, c2c_seq, /*skip_start_barrier=*/true);
 
                     // 7. HcCombine_ffn (fused with next layer's HcMix_attn or HcHead RMSNorm!)
@@ -1920,7 +1925,7 @@ ggml_status execute_tp_hc(BackendContext& ctx,
         return GGML_STATUS_FAILED;
     }
 
-    const bool use_c2c_prefill = (M > 1u) && (n_ranks == 2u) && group.c2c_allreduce_ready() &&
+    const bool use_c2c_prefill = (M > 1u) && (n_ranks == 2u || n_ranks == 4u) && group.c2c_allreduce_ready() &&
                                  (linear_write || equal_ms) && (!use_qsa_sparse || kv_bucket <= 16384u) &&
                                  !env_flag("CV84X6_NO_TP_C2C_PREFILL");
     const bool fa_causal_suffix =
@@ -2049,7 +2054,9 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                     MultiCoreCmdBuffer cmd(st.rt->topology());
                     uint16_t msg = 0x18;
                     uint32_t c2c_seq = 0;
-                    emit_c2c_allreduce_bf16_2chip(cmd, kTagActNeuron, pl.neuron.hidden, pl.neuron.hidden,
+                    emit_c2c_allreduce_bf16_nchip(cmd, n_ranks, static_cast<uint32_t>(r),
+                                                  group.c2c_status().topology_kind, kTagActNeuron,
+                                                  pl.neuron.hidden, pl.neuron.hidden,
                                                   ar_elems, msg, c2c_seq, /*skip_start_barrier=*/true);
                     HcCombineConfig cc;
                     cc.M = M; cc.hidden_size = rg.hidden_size; cc.hc_mult = rg.hc_mult;
@@ -2073,7 +2080,9 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                     uint16_t pmsg = 0x18;
                     uint32_t c2c_seq = 0;
                     if (i > 0u) {
-                        emit_c2c_allreduce_bf16_2chip(cmd, kTagActNeuron, pl.neuron.hidden, pl.neuron.hidden,
+                        emit_c2c_allreduce_bf16_nchip(cmd, n_ranks, static_cast<uint32_t>(r),
+                                                      group.c2c_status().topology_kind, kTagActNeuron,
+                                                      pl.neuron.hidden, pl.neuron.hidden,
                                                       ar_elems, pmsg, c2c_seq, /*skip_start_barrier=*/true);
                         HcCombineConfig cc;
                         cc.M = M; cc.hidden_size = rg.hidden_size; cc.hc_mult = rg.hc_mult;
@@ -2103,7 +2112,9 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                     const auto& l = rg.layers[i];
                     const bool fuse_prev = (i > 0u && !l.ple.active);
                     if (fuse_prev) {
-                        emit_c2c_allreduce_bf16_2chip(cmd, kTagActNeuron, pl.neuron.hidden, pl.neuron.hidden,
+                        emit_c2c_allreduce_bf16_nchip(cmd, n_ranks, static_cast<uint32_t>(r),
+                                                      group.c2c_status().topology_kind, kTagActNeuron,
+                                                      pl.neuron.hidden, pl.neuron.hidden,
                                                       ar_elems, msg, c2c_seq, /*skip_start_barrier=*/true);
                         HcCombineConfig cc;
                         cc.M = M; cc.hidden_size = rg.hidden_size; cc.hc_mult = rg.hc_mult;
@@ -2141,7 +2152,9 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                 auto emit_post_c2c_router_or_sh = [&](MultiCoreCmdBuffer& cmd, size_t i, uint16_t& msg, uint32_t& c2c_seq) {
                     const auto& mw = st.graph.moe_w[i];
                     if (!ffn_only) {
-                        emit_c2c_allreduce_bf16_2chip(cmd, kTagActNeuron, pl.neuron.hidden, pl.neuron.hidden,
+                        emit_c2c_allreduce_bf16_nchip(cmd, n_ranks, static_cast<uint32_t>(r),
+                                                      group.c2c_status().topology_kind, kTagActNeuron,
+                                                      pl.neuron.hidden, pl.neuron.hidden,
                                                       ar_elems, msg, c2c_seq, /*skip_start_barrier=*/true);
                         msg = 0x18;
                     }
@@ -2580,7 +2593,7 @@ ggml_status execute_tp_hc(BackendContext& ctx,
         if (do_hc_prof) hc_attn0_ms += hc_now_ms() - hc_ta0;
 
         auto same_hc_moe_layout_2rank = [&](size_t li) -> bool {
-            if (env_flag("CV84X6_NO_TP_SHARED_JIT")) return false;
+            if (n_ranks != 2u || env_flag("CV84X6_NO_TP_SHARED_JIT")) return false;
             const auto& pl0 = (*plans)[0];
             const auto& pl1 = (*plans)[1];
             if (pl0.neuron.total_bytes != pl1.neuron.total_bytes ||
@@ -2752,7 +2765,6 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                 if (shared_jit) ++hc_shared_cnt;
                 if (do_3wave) ++hc_wave3_cnt;
             }
-            auto& sc1 = *ctx.multi_sub_ctxs[1];
             const uint32_t nc = rs[0].rt->num_cores();
 
             auto push_tail_for_rank = [&](size_t r) {
@@ -2771,6 +2783,7 @@ ggml_status execute_tp_hc(BackendContext& ctx,
             };
 
             if (shared_jit) {
+                auto& sc1 = *ctx.multi_sub_ctxs[1];
                 const double hc_tjit0 = do_hc_prof ? hc_now_ms() : 0.0;
                 auto pc = build_hc_moe_pc(0u, i, route, /*upload_routes=*/true);
                 auto prep_rank1_routes = [&]() {
@@ -2993,8 +3006,8 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                 if (do_hc_prof) hc_sync_ms += hc_now_ms() - hc_ts0;
             } else {
                 const double hc_tj0 = do_hc_prof ? hc_now_ms() : 0.0;
-                // Non-shared-JIT C2C fallback (e.g. CV84X6_NO_TP_SHARED_JIT=1)
-                rs[1].rt->sync();
+                // Non-shared-JIT C2C path (N != 2 or CV84X6_NO_TP_SHARED_JIT=1)
+                for (size_t rr = 1u; rr < n_ranks; ++rr) rs[rr].rt->sync();
                 group.parallel_run([&](size_t r) {
                     auto& sc = *ctx.multi_sub_ctxs[r];
                     auto& st = rs[r];
