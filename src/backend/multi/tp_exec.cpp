@@ -793,8 +793,14 @@ TpDenseRankPlan build_tp_dense_rank_plan(BackendContext& sc,
         // Decode (M <= 8): single-launch fused all-layers + OutputHead with in-graph C2C AllReduce.
         // Prefill (M > 8): layer-chunked C2C segments bounded by layer count & 20-bit cmd_id watermark.
         const int env_chunk_layers = env_int("CV84X6_C2C_PREFILL_CHUNK_LAYERS", 0);
-        const C2cPrefillChunkPolicy chunk_policy =
+        C2cPrefillChunkPolicy chunk_policy =
             resolve_c2c_prefill_chunk_policy(pcfg.M, n_layers, env_chunk_layers);
+        if (c2c_topo == C2cTopologyKind::QuadCascade && (rank == 0u || rank == 3u) &&
+            chunk_policy.max_cdma_cmds > 0u) {
+            // Cascade edge ranks emit 2 CDMA rounds/chunk vs 3 on inner ranks (1, 2).
+            // Scale edge threshold by ceil(2/3) so all 4 ranks flush on identical layers.
+            chunk_policy.max_cdma_cmds = (chunk_policy.max_cdma_cmds * 2u + 2u) / 3u;
+        }
 
         MultiCoreCmdBuffer cmd(rt.topology());
         uint16_t msg = 0x18;
@@ -5096,8 +5102,14 @@ TpDenseRankPlan build_tp_multidomain_rank_plan(BackendContext& sc,
 
     if (use_c2c) {
         const int env_chunk_layers = env_int("CV84X6_C2C_PREFILL_CHUNK_LAYERS", 0);
-        const C2cPrefillChunkPolicy chunk_policy =
+        C2cPrefillChunkPolicy chunk_policy =
             resolve_c2c_prefill_chunk_policy(mreq.cur_M, n_layers, env_chunk_layers);
+        if (c2c_topo == C2cTopologyKind::QuadCascade && (rank == 0u || rank == 3u) &&
+            chunk_policy.max_cdma_cmds > 0u) {
+            // Cascade edge ranks emit 2 CDMA rounds/chunk vs 3 on inner ranks (1, 2).
+            // Scale edge threshold by ceil(2/3) so all 4 ranks flush on identical layers.
+            chunk_policy.max_cdma_cmds = (chunk_policy.max_cdma_cmds * 2u + 2u) / 3u;
+        }
 
         MultiCoreCmdBuffer cmd(rt.topology());
         uint16_t msg = 0x18;

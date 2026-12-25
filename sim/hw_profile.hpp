@@ -67,12 +67,22 @@ struct TiuProfile {
     //    1x256x128 BF16->BF16 : 201-210   MAC/cyc/core (M=1 decode vector-matrix utilization)
     //   16x128x64  FP32->FP32 : 1026-1096 MAC/cyc/core (~4.2 TMAC/s 4c)
     //   32x256x128 INT8->INT32: 5264-5490 MAC/cyc/core (~21.5 TMAC/s = 43.0 TOPS 4c)
-    double mm2_bf16_peak_mac_per_cyc_core  = 2765.0;
+    double mm2_bf16_peak_mac_per_cyc_core  = 2765.0; // Measured on 64x256x128 tile
     double mm2_bf16_f32_mac_per_cyc_core   = 2760.0;
     double mm2_bf16_m16_mac_per_cyc_core   = 2285.0;
     double mm2_bf16_m1_mac_per_cyc_core    = 206.0;
     double mm2_fp32_mac_per_cyc_core       = 1060.0;
     double mm2_int8_mac_per_cyc_core       = 5410.0;
+
+    // Physical systolic array peak throughput (16 lanes x 16x16 = 4096 BF16 MAC/cyc/core = 32.77 TFLOPS @ 1 GHz)
+    // and per-(16-row x 64-col) output-stationary tile pipeline fill/drain cycles (analytically fitted to
+    // the M=1/16/64 BF16 and M=32 INT8 silicon microbenchmark anchors above; <1% residual across all 4 tiles).
+    double mm2_bf16_array_mac_per_cyc_core = 4096.0;
+    double mm2_fp32_array_mac_per_cyc_core = 1280.0;
+    double mm2_int8_array_mac_per_cyc_core = 8192.0;
+    double mm2_bf16_tile_drain_cyc         = 15.4;
+    double mm2_fp32_tile_drain_cyc         = 12.0;
+    double mm2_int8_tile_drain_cyc         = 8.2;
 
     // Instruction issue & pipeline fill/drain overhead (microseconds per TIU descriptor):
     double mm2_pipe_drain_us = 0.032;     // ~32 cycles pipeline setup/drain per sMM2 tile
@@ -116,6 +126,30 @@ struct TiuProfile {
         }
         return mm2_bf16_peak_mac_per_cyc_core;
     }
+
+    // Physical systolic-array cycle estimator for a single sMM2 descriptor (M, N, K).
+    // Accounts for 16-lane M/N alignment and per-(16x64) output-stationary pipeline drain.
+    double estimate_mm2_cycles(uint32_t m, uint32_t n, uint32_t k,
+                               bool is_fp32, bool is_int8) const noexcept {
+        if (m == 0u || n == 0u || k == 0u) return 0.0;
+        const uint64_t m_pad = ((static_cast<uint64_t>(m) + 15ULL) / 16ULL) * 16ULL;
+        const uint64_t n_pad = ((static_cast<uint64_t>(n) + 15ULL) / 16ULL) * 16ULL;
+        const double padded_macs = static_cast<double>(m_pad * n_pad * static_cast<uint64_t>(k));
+        const double m_blk = static_cast<double>((m + 15u) / 16u);
+        const double n_blk = static_cast<double>((n + 63u) / 64u);
+        // Partial M < 16 fills only m/16 rows of the systolic output tile, reducing drain cycles
+        const double m_drain_scale = (m < 16u) ? (0.5 + 0.5 * (static_cast<double>(m) / 16.0)) : 1.0;
+        if (is_fp32) {
+            return padded_macs / std::max(1.0, mm2_fp32_array_mac_per_cyc_core) +
+                   m_blk * n_blk * mm2_fp32_tile_drain_cyc * m_drain_scale;
+        }
+        if (is_int8) {
+            return padded_macs / std::max(1.0, mm2_int8_array_mac_per_cyc_core) +
+                   m_blk * n_blk * mm2_int8_tile_drain_cyc * m_drain_scale;
+        }
+        return padded_macs / std::max(1.0, mm2_bf16_array_mac_per_cyc_core) +
+               m_blk * n_blk * mm2_bf16_tile_drain_cyc * m_drain_scale;
+    }
 };
 
 // ============================================================================
@@ -150,6 +184,10 @@ struct MemoryProfile {
     std::array<CoreBandwidthCurve, 3> ddr_curves{};
     double ddr_peak_read_gbs = 125.6;     // 4-core sustained LPDDR5X read (SoC 125.6, EP 118.8)
     double ddr_peak_write_gbs = 122.3;    // 4-core sustained LPDDR5X write (SoC 122.3, EP 112.6)
+    double ddr_mixed_eff_1c = 0.99;       // 1-core below DRAM saturation (minimal bank contention)
+    double ddr_mixed_eff_2c = 0.985;      // 2-core low multi-core bank contention
+    double ddr_mixed_eff_4c = 0.955;      // 4-core SoC sustained mixed R/W + OS traffic
+    double ddr_mixed_sustained_eff = 0.955;
     double gdma_small_pkt_startup_us = 0.22; // Fixed per-descriptor GDMA startup latency (us)
 
     // Strided DMA_tensor efficiency ratios vs contiguous 4-core burst (stride_mul=4):
@@ -225,8 +263,15 @@ struct MemoryProfile {
         } else if (row_bytes < 1024u) {
             const double t = static_cast<double>(row_bytes - 256u) / 768.0;
             e4 = strided_4x_eff_256b + t * (strided_4x_eff_1024b - strided_4x_eff_256b);
+        } else if (row_bytes < 2048u) {
+            // Approaching full 2 KiB LPDDR5X DRAM page burst
+            const double t = static_cast<double>(row_bytes - 1024u) / 1024.0;
+            e4 = strided_4x_eff_1024b + t * (0.72 - strided_4x_eff_1024b);
+        } else if (row_bytes < 4096u) {
+            const double t = static_cast<double>(row_bytes - 2048u) / 2048.0;
+            e4 = 0.72 + t * (0.90 - 0.72);
         } else {
-            e4 = strided_4x_eff_1024b;
+            e4 = 0.95;
         }
         if (stride_mul == 2u) return 0.5 * (1.0 + e4);
         return e4;
@@ -583,6 +628,12 @@ inline MemoryProfile make_soc_memory_profile() noexcept {
 
 inline MemoryProfile make_ep_memory_profile() noexcept {
     MemoryProfile m = make_soc_memory_profile();
+    // Dedicated PCIe EP LPDDR5X has no host ARM Linux OS memory contention (~98.5% sustained eff,
+    // matching real silicon EP/SoC sustained LLM ratio of 97.6-97.8%).
+    m.ddr_mixed_eff_1c = 0.99;
+    m.ddr_mixed_eff_2c = 0.99;
+    m.ddr_mixed_eff_4c = 0.985;
+    m.ddr_mixed_sustained_eff = 0.985;
     // Measured LPDDR5X steady-state aggregate curves on CV84X6 PCIe EP
     m.ddr_curves[0].read_gbs  = {12.70, 46.74,  53.83,  53.90,  53.80}; // 1-core
     m.ddr_curves[0].write_gbs = {23.05, 67.38,  75.23,  75.20,  75.21};

@@ -1,4 +1,5 @@
 #include "cv84x6/isa.hpp"
+#include "cv84x6/jit_c2c.hpp"
 #include "cv84x6/runtime.hpp"
 #include "cv84x6/types.hpp"
 #include "sim_timing.hpp"
@@ -263,6 +264,86 @@ TEST_CASE(e2e_quad_pcie_sw_and_cascade_device_link_and_timing_only) {
         req.inputs.push_back({bb.device_addr(), make_tagged_addr(5u, 0), 2048});
         req.outputs.push_back({bc.device_addr(), make_tagged_addr(6u, 0), 1024});
         rt0.launch_sync(req);
+    }
+}
+
+TEST_CASE(e2e_quad_pcie_sw_ring_and_cascade_mitm_c2c_allreduce) {
+    // End-to-end 4-chip hardware C2C BF16 AllReduce through BareRuntime + MultiDeviceGroup
+    // + libcv84x6_sim_bmlib.so with LMEM/ION NaN poison enabled:
+    //   1) quad_pcie_sw      -> 6-step Ring Reduce-Scatter + AllGather
+    //   2) quad_pcie_cascade -> 3-stage Meet-in-the-Middle (strictly adjacent 0<->1<->2<->3, zero 3<->0 edge)
+    // Also exercises back-to-back multi-epoch SCCL launches to guard against barrier re-entry races.
+    struct CaseCfg {
+        const char* topo;
+        C2cTopologyKind expected_kind;
+        uint32_t n_elems;
+    };
+    const CaseCfg cases[] = {
+        {"quad_pcie_sw",      C2cTopologyKind::QuadSwitch,  4096u},
+        {"quad_pcie_cascade", C2cTopologyKind::QuadCascade, 4096u},
+        {"quad_pcie_cascade", C2cTopologyKind::QuadCascade, 2u}, // n_elems < 4 edge fallback
+    };
+
+    for (const auto& tc : cases) {
+        reset_sim(tc.topo, "full_cpu", "1");
+
+        BareRuntime rt0(0), rt1(1), rt2(2), rt3(3);
+        BareRuntime* rts[4] = {&rt0, &rt1, &rt2, &rt3};
+        MultiDeviceGroup grp({&rt0, &rt1, &rt2, &rt3}, /*force_host_xfer=*/false);
+        ASSERT_TRUE(grp.c2c_allreduce_ready());
+        ASSERT_TRUE(grp.c2c_status().topology_kind == tc.expected_kind);
+
+        const uint32_t N = tc.n_elems;
+        std::array<std::vector<uint16_t>, 4> inputs;
+        std::vector<IonBuffer> data_bufs;
+        std::vector<UploadedCmdBuffer> ups;
+        std::vector<IonBuffer> cdma_bufs;
+        std::array<MultiFullnetRequest, 4> reqs;
+
+        for (uint32_t r = 0; r < 4u; ++r) {
+            inputs[r].resize(N);
+            for (uint32_t i = 0; i < N; ++i) {
+                inputs[r][i] = f32_to_bf16(0.25f * static_cast<float>(r + 1u) +
+                                           0.125f * static_cast<float>(i % 7u));
+            }
+            data_bufs.push_back(rts[r]->alloc_ion(std::max<size_t>(N * 2u, 64u)));
+            data_bufs[r].upload(inputs[r].data(), N * 2u);
+
+            MultiCoreCmdBuffer cmd(kCoreNum, 0u);
+            uint16_t msg = 0u;
+            uint32_t seq = 0u;
+            emit_c2c_allreduce_bf16_nchip(cmd, 4u, r, grp.c2c_status().topology_kind, 4u, 0ULL, 0ULL, N, msg, seq);
+            cmd.finalize();
+
+            ups.push_back(rts[r]->upload_cmd_buffer(cmd));
+            cdma_bufs.push_back(rts[r]->alloc_ion(std::max<size_t>(cmd.cdma().size(), 128u)));
+            cdma_bufs[r].upload(cmd.cdma().data(), cmd.cdma().size());
+
+            ups[r].fill_request(reqs[r]);
+            reqs[r].inputs.push_back({data_bufs[r].device_addr(), make_tagged_addr(4u, 0ULL),
+                                      static_cast<uint32_t>(std::max<size_t>(N * 2u, 64u))});
+            reqs[r].sccl = grp.sccl_info(r);
+            reqs[r].cdma_cmd_addrs[0] = cdma_bufs[r].device_addr();
+            reqs[r].cdma_cmd_nums[0] = cmd.cdma().cmd_count();
+        }
+
+        // Launch 2 back-to-back SCCL epochs asynchronously before sync to test barrier re-entry safety
+        for (uint32_t r = 0; r < 4u; ++r) {
+            rts[r]->launch_async(reqs[r]);
+        }
+        for (uint32_t r = 0; r < 4u; ++r) {
+            rts[r]->sync();
+        }
+
+        for (uint32_t r = 0; r < 4u; ++r) {
+            std::vector<uint16_t> out(N, 0u);
+            data_bufs[r].download(out.data(), N * 2u);
+            for (uint32_t i = 0; i < N; ++i) {
+                const float exp_f = bf16_to_f32(inputs[0][i]) + bf16_to_f32(inputs[1][i]) +
+                                    bf16_to_f32(inputs[2][i]) + bf16_to_f32(inputs[3][i]);
+                ASSERT_NEAR(bf16_to_f32(out[i]), exp_f, 0.05f);
+            }
+        }
     }
 }
 

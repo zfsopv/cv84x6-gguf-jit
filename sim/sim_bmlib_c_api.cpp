@@ -75,6 +75,10 @@ struct VirtualChipState {
 };
 
 struct ScclRendezvousSlot {
+    struct EpochResult {
+        bool ok = true;
+        std::string err;
+    };
     std::mutex mu;
     std::condition_variable cv;
     uint64_t epoch = 0;
@@ -82,9 +86,7 @@ struct ScclRendezvousSlot {
     uint32_t arrived = 0;
     std::vector<int> dev_ids;
     std::vector<MultiFullnetRequest> reqs;
-    bool result_ready = false;
-    bool result_ok = true;
-    std::string result_err;
+    std::array<EpochResult, 16> results{};
 };
 
 struct SimGlobalRuntime {
@@ -223,14 +225,16 @@ struct SimGlobalRuntime {
         }
 
         std::unique_lock<std::mutex> lk(sccl_barrier.mu);
+        // Guard against a fast rank re-entering before the previous epoch finishes (or same rank twice)
+        sccl_barrier.cv.wait(lk, [&]() {
+            return sccl_barrier.arrived == 0u ||
+                   (rank < sccl_barrier.dev_ids.size() && sccl_barrier.dev_ids[rank] == -1);
+        });
         const uint64_t my_epoch = sccl_barrier.epoch;
         if (sccl_barrier.arrived == 0u) {
             sccl_barrier.expected_chips = chip_num;
             sccl_barrier.dev_ids.assign(chip_num, -1);
             sccl_barrier.reqs.resize(chip_num);
-            sccl_barrier.result_ready = false;
-            sccl_barrier.result_ok = true;
-            sccl_barrier.result_err.clear();
         }
         sccl_barrier.dev_ids[rank] = dev_id;
         sccl_barrier.reqs[rank] = req;
@@ -246,25 +250,27 @@ struct SimGlobalRuntime {
             }
             SimExecResult r = executor->execute_multi_chip_sccl(
                 sccl_barrier.dev_ids, ions, caches, sccl_barrier.reqs);
-            sccl_barrier.result_ok = r.ok;
-            sccl_barrier.result_err = r.error;
-            sccl_barrier.result_ready = true;
+            auto& er = sccl_barrier.results[my_epoch & 15u];
+            er.ok = r.ok;
+            er.err = r.error;
             sccl_barrier.arrived = 0u;
-            sccl_barrier.epoch++;
+            sccl_barrier.dev_ids.clear();
+            sccl_barrier.epoch = my_epoch + 1u;
             sccl_barrier.cv.notify_all();
             if (!r.ok) out_err = r.error;
             return;
         }
 
         const bool done = sccl_barrier.cv.wait_for(
-            lk, std::chrono::seconds(30),
-            [&]() { return sccl_barrier.epoch != my_epoch && sccl_barrier.result_ready; });
+            lk, std::chrono::seconds(180),
+            [&]() { return sccl_barrier.epoch > my_epoch; });
         if (!done) {
             out_err = "SCCL multi-chip C2C rendezvous timed out waiting for peer rank";
             return;
         }
-        if (!sccl_barrier.result_ok) {
-            out_err = sccl_barrier.result_err;
+        const auto& er = sccl_barrier.results[my_epoch & 15u];
+        if (!er.ok) {
+            out_err = er.err;
         }
     }
 
@@ -275,8 +281,8 @@ struct SimGlobalRuntime {
         init_error.clear();
 
         try {
-            profile = load_default_profile();
             topo = build_topology_from_env();
+            profile = load_default_profile(topo.kind, topo.dual_all_ep);
 
             const char* em = std::getenv("CV84X6_SIM_EXEC_MODE");
             if (!em || em[0] == '\0') em = std::getenv("CV84X6_SIM_MODE");
@@ -478,7 +484,12 @@ SIM_EXPORT bm_status_t bm_memcpy_s2d_partial_offset_u64(
     auto* ch = chip_from_handle(handle);
     if (!ch || (!src && size > 0ULL)) return BM_ERR_FAILURE;
     const auto layout = unpack_u64(dst);
-    return ch->ion->write(layout.dev_addr + offset, src, size) ? BM_SUCCESS : BM_ERR_FAILURE;
+    const bool ok = ch->ion->write(layout.dev_addr + offset, src, size);
+    if (ok) {
+        auto& rt = sim_rt();
+        if (rt.timing) rt.timing->observe_host_transfer(ch->dev_id, SimHostXferKind::S2D, size);
+    }
+    return ok ? BM_SUCCESS : BM_ERR_FAILURE;
 }
 
 SIM_EXPORT bm_status_t bm_memcpy_d2s_partial_offset_u64(
@@ -487,7 +498,12 @@ SIM_EXPORT bm_status_t bm_memcpy_d2s_partial_offset_u64(
     auto* ch = chip_from_handle(handle);
     if (!ch || (!dst && size > 0ULL)) return BM_ERR_FAILURE;
     const auto layout = unpack_u64(src);
-    return ch->ion->read(layout.dev_addr + offset, dst, size) ? BM_SUCCESS : BM_ERR_FAILURE;
+    const bool ok = ch->ion->read(layout.dev_addr + offset, dst, size);
+    if (ok) {
+        auto& rt = sim_rt();
+        if (rt.timing) rt.timing->observe_host_transfer(ch->dev_id, SimHostXferKind::D2S, size);
+    }
+    return ok ? BM_SUCCESS : BM_ERR_FAILURE;
 }
 
 SIM_EXPORT bm_status_t bm_memcpy_d2d_byte_u64(
@@ -537,7 +553,12 @@ SIM_EXPORT bm_status_t bm_mem_flush_partial_device_mem_u64(
     auto* ch = chip_from_handle(handle);
     if (!ch || !dmem) return BM_ERR_FAILURE;
     const auto l = unpack_u64(*dmem);
-    return ch->ion->flush_range(l.dev_addr, offset, size) ? BM_SUCCESS : BM_ERR_FAILURE;
+    const bool ok = ch->ion->flush_range(l.dev_addr, offset, size);
+    if (ok) {
+        auto& rt = sim_rt();
+        if (rt.timing) rt.timing->observe_host_transfer(ch->dev_id, SimHostXferKind::Flush, size);
+    }
+    return ok ? BM_SUCCESS : BM_ERR_FAILURE;
 }
 
 SIM_EXPORT bm_status_t bm_mem_invalidate_partial_device_mem_u64(
@@ -546,7 +567,12 @@ SIM_EXPORT bm_status_t bm_mem_invalidate_partial_device_mem_u64(
     auto* ch = chip_from_handle(handle);
     if (!ch || !dmem) return BM_ERR_FAILURE;
     const auto l = unpack_u64(*dmem);
-    return ch->ion->invalidate_range(l.dev_addr, offset, size) ? BM_SUCCESS : BM_ERR_FAILURE;
+    const bool ok = ch->ion->invalidate_range(l.dev_addr, offset, size);
+    if (ok) {
+        auto& rt = sim_rt();
+        if (rt.timing) rt.timing->observe_host_transfer(ch->dev_id, SimHostXferKind::Invalidate, size);
+    }
+    return ok ? BM_SUCCESS : BM_ERR_FAILURE;
 }
 
 SIM_EXPORT bm_device_mem_t bm_mem_from_device(unsigned long long device_addr, unsigned int len) {
@@ -606,6 +632,10 @@ SIM_EXPORT bm_status_t bm_thread_sync_from_core(bm_handle_t handle, int core_id)
     if (!ch) return BM_ERR_FAILURE;
     std::unique_lock<std::mutex> lk(ch->queue_mu);
     ch->done_cv.wait(lk, [&]() { return !ch->busy && ch->queue.empty(); });
+    {
+        auto& rt = sim_rt();
+        if (rt.timing) rt.timing->notify_device_sync(ch->dev_id);
+    }
     if (!ch->last_error.empty()) {
         std::fprintf(stderr, "[cv84x6-sim] dev %d execution error: %s\n",
                      ch->dev_id, ch->last_error.c_str());

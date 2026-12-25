@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -17,11 +18,22 @@ enum class SimPhaseKind : uint8_t {
     Decode = 1,
 };
 
+enum class SimHostXferKind : uint8_t {
+    S2D = 0,
+    D2S = 1,
+    Flush = 2,
+    Invalidate = 3,
+};
+
 struct LaunchTimingSample {
     int dev_id = 0;
     uint32_t num_cores = 4u;
+    uint32_t chip_count = 1u;
+    bool is_multi_chip = false;
     SimPhaseKind phase = SimPhaseKind::Decode;
     uint32_t inferred_tokens = 1u;
+    uint32_t max_mm2_m = 0u;
+    uint32_t min_mm2_m = 0u;
 
     double tiu_ms = 0.0;          // Active TIU compute time (core-averaged)
     double gdma_ms = 0.0;         // Active GDMA transfer time (core-averaged)
@@ -31,6 +43,10 @@ struct LaunchTimingSample {
     double total_ms = 0.0;        // End-to-end discrete-event wall time for this launch
     double bubble_ms = 0.0;       // Engine idle/stall bubble time inside launch
 
+    // Causal multi-device timeline timestamps (ms) assigned at commit time
+    double start_ms = 0.0;
+    double end_ms = 0.0;
+
     uint64_t bdc_cmds = 0;
     uint64_t gdma_cmds = 0;
     uint64_t cdma_cmds = 0;
@@ -38,6 +54,9 @@ struct LaunchTimingSample {
     uint64_t ddr_bytes = 0;
     uint64_t l2_bytes = 0;
     uint64_t tiu_flops = 0;
+    uint64_t mm2_flops = 0;
+    uint64_t lm_head_mm2_flops = 0;
+    bool is_lm_head_like = false;
 };
 
 struct SimTimingSummary {
@@ -82,8 +101,9 @@ struct SimTimingSummary {
 };
 
 // 9-Engine (4x TIU + 4x GDMA + 1x CDMA) discrete-event microarchitecture timing engine
-// with shared LPDDR5X contention, multi-chip C2C/PCIe/Switch/Cascade congestion modeling,
-// and structured JSON / bilingual report generation.
+// backed by silicon-calibrated sim/hw_profile.hpp, with shared LPDDR5X contention,
+// multi-chip C2C/PCIe/Switch/Cascade congestion modeling, causal multi-device timeline
+// overlap (TP/PP), and structured JSON / bilingual report generation.
 class SimTimingEngine {
 public:
     SimTimingEngine(const SimHwProfile& profile, const SimTopologyConfig& topo);
@@ -96,7 +116,15 @@ public:
         const std::array<std::vector<SimDecodedGdma>, kCoreNum>& gdma_streams,
         uint32_t group_repeat = 1u);
 
-    // Evaluate a synchronized multi-chip (2-chip C2C or 4-chip cascade/switch) launch
+    // Zero-copy pointer overload for fast TimingOnly simulation.
+    LaunchTimingSample simulate_single_chip_launch_ptrs(
+        int dev_id,
+        uint32_t num_cores,
+        const std::array<const std::vector<SimDecodedBdc>*, kCoreNum>& bdc_streams,
+        const std::array<const std::vector<SimDecodedGdma>*, kCoreNum>& gdma_streams,
+        uint32_t group_repeat = 1u);
+
+    // Evaluate a synchronized multi-chip (2-chip C2C or 4-chip switch/cascade) launch
     // across N chips including 9-engine overlap and CDMA interconnect rendezvous.
     LaunchTimingSample simulate_multi_chip_launch(
         uint32_t chip_num,
@@ -110,6 +138,14 @@ public:
     double record_interconnect_transfer(int src_dev, int dst_dev, uint64_t bytes,
                                         bool is_direct_mmap, bool is_allreduce = false,
                                         uint32_t concurrent_flows = 1u);
+
+    // Observe host<->device transfers during active inference (after first launch) to track
+    // PP handoffs, C2C=0 host AllReduce, and logits readback causally across devices.
+    void observe_host_transfer(int dev_id, SimHostXferKind kind, uint64_t bytes);
+
+    // Notify that the host explicitly synchronized (bm_thread_sync_from_core) on `dev_id`,
+    // distinguishing synchronous full-RTT launches from pipelined back-to-back async launches.
+    void notify_device_sync(int dev_id);
 
     // Record a completed launch sample into the running report accumulator.
     void commit_sample(const LaunchTimingSample& sample);
@@ -134,12 +170,16 @@ public:
 
 private:
     double bdc_op_duration_ns(const SimDecodedBdc& cmd, uint64_t& out_flops) const noexcept;
-    double gdma_op_duration_ns(const SimDecodedGdma& cmd, uint32_t concurrent_ddr_cores,
+    double gdma_op_duration_ns(const SimDecodedGdma& cmd, uint32_t chip_rank,
+                               uint32_t concurrent_ddr_cores,
                                uint64_t& out_ddr_bytes, uint64_t& out_l2_bytes,
                                bool& out_uses_ddr) const noexcept;
+    double cdma_transfer_ns(uint64_t bytes, bool is_reduce, bool is_switch, bool is_cascade,
+                            uint32_t hops = 1u) const noexcept;
 
     SimHwProfile profile_;
     SimTopologyConfig topo_;
+    bool trace_enabled_ = false;
 
     mutable std::mutex mu_;
     std::vector<LaunchTimingSample> samples_;
@@ -150,6 +190,53 @@ private:
     std::array<double, 4> ep_link_clock_ns_ = {0.0, 0.0, 0.0, 0.0};
     std::array<double, 3> cascade_link_clock_ns_ = {0.0, 0.0, 0.0};
     double switch_fabric_clock_ns_ = 0.0;
+
+    // Causal per-device clocks (ms) and recent host transfer tracker for PP/TP overlap
+    std::array<double, 4> dev_clock_ms_ = {0.0, 0.0, 0.0, 0.0};
+    std::array<double, 4> dev_input_ready_ms_ = {0.0, 0.0, 0.0, 0.0};
+    std::array<std::deque<double>, 4> dev_pp_done_fifo_{};
+    std::array<std::deque<double>, 4> dev_input_ready_fifo_{};
+    std::array<uint64_t, 4> dev_launch_seq_ = {0, 0, 0, 0};
+    std::array<double, 4> dev_last_start_ms_ = {0.0, 0.0, 0.0, 0.0};
+    std::array<uint64_t, 4> dev_last_ddr_ = {0, 0, 0, 0};
+    std::array<uint64_t, 4> dev_last_flops_ = {0, 0, 0, 0};
+    std::array<bool, 4> dev_synced_since_launch_ = {true, true, true, true};
+    std::deque<double> tp_pair_done_fifo_;
+    std::array<double, 2> tp_ar_slot_done_ms_ = {0.0, 0.0};
+    uint32_t tp_ar_slot_idx_ = 0;
+    uint64_t last_ar_total_bytes_ = 0;
+    double last_ar_producer_ms_ = 0.0;
+    std::array<uint64_t, 4> last_s2d_bytes_ = {0, 0, 0, 0};
+    double xfer_bus_clock_ms_ = 0.0;
+    bool has_any_launch_ = false;
+    bool saw_pp_handoff_ = false;
+    bool saw_tp_ar_ = false;
+    bool matched_tp_sibling_ever_ = false;
+    SimPhaseKind last_phase_ = SimPhaseKind::Decode;
+
+    struct PendingHostAr {
+        uint64_t bytes = 0;
+        uint32_t d2s_mask = 0;
+        uint32_t s2d_mask = 0;
+    };
+    std::array<PendingHostAr, 4> pending_host_ar_{};
+
+    std::vector<std::pair<double, double>> pp_xfer_intervals_;
+    std::vector<std::pair<double, double>> tg_xfer_intervals_;
+
+    struct HostXferEvent {
+        int dev_id = 0;
+        SimHostXferKind kind = SimHostXferKind::S2D;
+        uint64_t bytes = 0;
+        double ts_ms = 0.0;
+    };
+    std::vector<HostXferEvent> recent_xfers_;
+    uint64_t observed_logits_bytes_ = 0;
+    int observed_logits_dev_ = 0;
+    double prefill_host_xfer_ms_ = 0.0;
+    double decode_host_xfer_ms_ = 0.0;
+    double prefill_interconnect_ms_ = 0.0;
+    double decode_interconnect_ms_ = 0.0;
 
     SimExecMode exec_mode_ = SimExecMode::FullCuda;
     bool cuda_active_ = false;
