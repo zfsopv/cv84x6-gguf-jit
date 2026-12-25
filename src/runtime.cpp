@@ -1189,18 +1189,6 @@ TransferPath DeviceLink::allreduce_bf16_sum(IonBuffer* const* bufs,
 
 namespace {
 
-struct C2cPortInfoV2Abi {
-    uint32_t chip_num;
-    uint32_t pcie_link_num;
-    uint16_t src_device_id[2];
-    uint16_t dst_device_id[2];
-    uint8_t src_pcie_id[2];
-    uint8_t dst_pcie_id[2];
-    int8_t send_port[2];
-    int8_t recv_port[2];
-};
-static_assert(sizeof(C2cPortInfoV2Abi) == 24, "c2c_port_info_v2 ABI must be 24 bytes");
-
 C2cTopologyStatus probe_c2c_topology(const std::vector<BareRuntime*>& runtimes,
                                      bool force_host_xfer) {
     C2cTopologyStatus out;
@@ -1219,21 +1207,29 @@ C2cTopologyStatus probe_c2c_topology(const std::vector<BareRuntime*>& runtimes,
         out.reason = "disabled by CV84X6_FORCE_HOST_XFER=1";
         return out;
     }
-    if (runtimes.size() != 2u) {
-        out.reason = "hardware C2C AllReduce currently requires 2 devices";
+    const size_t n_ranks = runtimes.size();
+    if (n_ranks != 2u && n_ranks != 4u) {
+        out.reason = "hardware C2C AllReduce requires 2 or 4 devices";
         return out;
     }
-    for (size_t r = 0; r < runtimes.size(); ++r) {
+    std::vector<int> dev_ids;
+    dev_ids.reserve(n_ranks);
+    for (size_t r = 0; r < n_ranks; ++r) {
         if (!runtimes[r] || runtimes[r]->num_cores() != kCoreNum || runtimes[r]->core_start() != 0u) {
-            out.reason = "hardware C2C AllReduce requires 4-core full-chip topology on both devices";
+            out.reason = "hardware C2C AllReduce requires 4-core full-chip topology on all devices";
             return out;
         }
+        dev_ids.push_back(runtimes[r]->dev_id());
     }
-    const int dev0 = runtimes[0]->dev_id();
-    const int dev1 = runtimes[1]->dev_id();
-    if (dev0 < 0 || dev1 != dev0 + 1) {
-        out.reason = "hardware C2C AllReduce requires contiguous ascending device pair";
+    if (dev_ids[0] < 0) {
+        out.reason = "hardware C2C AllReduce requires non-negative device ids";
         return out;
+    }
+    for (size_t r = 1u; r < n_ranks; ++r) {
+        if (dev_ids[r] != dev_ids[r - 1u] + 1) {
+            out.reason = "hardware C2C AllReduce requires contiguous ascending device group";
+            return out;
+        }
     }
 
 #if !defined(__linux__)
@@ -1244,11 +1240,12 @@ C2cTopologyStatus probe_c2c_topology(const std::vector<BareRuntime*>& runtimes,
     const std::string ini_dir = (ini_dir_env && ini_dir_env[0] != '\0')
                                     ? std::string(ini_dir_env)
                                     : std::string("/etc/sophon/c2c");
-    const std::string ini0 = ini_dir + "/chip" + std::to_string(dev0) + ".ini";
-    const std::string ini1 = ini_dir + "/chip" + std::to_string(dev1) + ".ini";
-    if (::access(ini0.c_str(), R_OK) != 0 || ::access(ini1.c_str(), R_OK) != 0) {
-        out.reason = "C2C topology INI files not readable in " + ini_dir;
-        return out;
+    for (int d : dev_ids) {
+        const std::string ini_path = ini_dir + "/chip" + std::to_string(d) + ".ini";
+        if (::access(ini_path.c_str(), R_OK) != 0) {
+            out.reason = "C2C topology INI files not readable in " + ini_dir;
+            return out;
+        }
     }
 
     // Dynamic backend plugins are loaded with RTLD_LOCAL by upstream llama.cpp, so
@@ -1284,7 +1281,9 @@ C2cTopologyStatus probe_c2c_topology(const std::vector<BareRuntime*>& runtimes,
     }
 
     int total_devs = 0;
-    if (bm_dev_getcount(&total_devs) != BM_SUCCESS || total_devs < 2 || dev1 >= total_devs) {
+    if (bm_dev_getcount(&total_devs) != BM_SUCCESS ||
+        total_devs < static_cast<int>(n_ranks) ||
+        dev_ids.back() >= total_devs) {
         out.reason = "bm_dev_getcount returned insufficient devices for C2C";
         return out;
     }
@@ -1301,29 +1300,13 @@ C2cTopologyStatus probe_c2c_topology(const std::vector<BareRuntime*>& runtimes,
     // as the flat caller-allocated N x N matrix buffer pointer into the topology ioctl.
     const size_t stride = static_cast<size_t>(total_devs);
     std::vector<C2cPortInfoV2Abi> matrix(stride * stride);
-    std::memset(matrix.data(), 0, matrix.size() * sizeof(C2cPortInfoV2Abi));
     const int get_st = fn_get_v2(reinterpret_cast<C2cPortInfoV2Abi**>(matrix.data()));
     if (get_st != 0) {
         out.reason = "tpuRtGetTopologyV2 failed (status=" + std::to_string(get_st) + ")";
         return out;
     }
 
-    const auto& c01 = matrix[static_cast<size_t>(dev0) * stride + static_cast<size_t>(dev1)];
-    const auto& c10 = matrix[static_cast<size_t>(dev1) * stride + static_cast<size_t>(dev0)];
-    if (c01.pcie_link_num == 0u || c01.send_port[0] < 0 || c01.recv_port[0] < 0 ||
-        c10.pcie_link_num == 0u || c10.send_port[0] < 0 || c10.recv_port[0] < 0) {
-        out.reason = "bidirectional C2C link unavailable between dev " +
-                     std::to_string(dev0) + " and dev " + std::to_string(dev1);
-        return out;
-    }
-
-    out.available = true;
-    out.chip_num = 2u;
-    out.chip_map_start = static_cast<uint32_t>(dev0);
-    out.port_0_to_1 = c01.send_port[0];
-    out.port_1_to_0 = c10.send_port[0];
-    out.reason = "ready";
-    return out;
+    return analyze_c2c_topology_matrix(matrix.data(), stride, dev_ids);
 #endif
 }
 

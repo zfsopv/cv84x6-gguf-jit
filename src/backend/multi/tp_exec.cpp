@@ -1,5 +1,6 @@
 #include "execute.hpp"
 #include "sharding.hpp"
+#include "cv84x6/jit_c2c.hpp"
 #include "backend/buffer.hpp"
 #include "backend/conversion.hpp"
 #include "backend/dense_request.hpp"
@@ -683,7 +684,10 @@ TpDenseRankPlan build_tp_dense_rank_plan(BackendContext& sc,
                                          const std::vector<uint64_t>& gdn_conv_w_offs,
                                          bool ffn_only,
                                          bool include_head,
-                                         bool use_c2c) {
+                                         bool use_c2c,
+                                         size_t n_ranks,
+                                         uint32_t rank,
+                                         C2cTopologyKind c2c_topo) {
     TpDenseRankPlan plan;
     plan.M = pcfg.M;
     plan.kv_bucket = pcfg.kv_bucket;
@@ -842,7 +846,7 @@ TpDenseRankPlan build_tp_dense_rank_plan(BackendContext& sc,
                 tcfg.defer_ffn_post_norm = tcfg.has_ffn_post_norm;
                 emit_transformer_attn_and_resnorm_4core(cmd, tcfg, msg);
                 emit_transformer_ffn_4core(cmd, tcfg, msg);
-                emit_c2c_allreduce_bf16_2chip(cmd, kTagActNeuron,
+                emit_c2c_allreduce_bf16_nchip(cmd, n_ranks, rank, c2c_topo, kTagActNeuron,
                                               plan.neuron_layout.proj_tmp,
                                               plan.neuron_layout.proj_tmp,
                                               ar_elems, msg, c2c_seq);
@@ -851,7 +855,7 @@ TpDenseRankPlan build_tp_dense_rank_plan(BackendContext& sc,
                 TransformerLayerConfig acfg = tcfg;
                 acfg.skip_post_attn_res_norm = true;
                 emit_transformer_attn_and_resnorm_4core(cmd, acfg, msg);
-                emit_c2c_allreduce_bf16_2chip(cmd, kTagActNeuron,
+                emit_c2c_allreduce_bf16_nchip(cmd, n_ranks, rank, c2c_topo, kTagActNeuron,
                                               plan.neuron_layout.proj_tmp,
                                               plan.neuron_layout.proj_tmp,
                                               ar_elems, msg, c2c_seq);
@@ -862,7 +866,7 @@ TpDenseRankPlan build_tp_dense_rank_plan(BackendContext& sc,
                 fcfg.skip_end_residual = true;
                 fcfg.defer_ffn_post_norm = fcfg.has_ffn_post_norm;
                 emit_transformer_ffn_4core(cmd, fcfg, msg);
-                emit_c2c_allreduce_bf16_2chip(cmd, kTagActNeuron,
+                emit_c2c_allreduce_bf16_nchip(cmd, n_ranks, rank, c2c_topo, kTagActNeuron,
                                               plan.neuron_layout.proj_tmp,
                                               plan.neuron_layout.proj_tmp,
                                               ar_elems, msg, c2c_seq);
@@ -1218,7 +1222,8 @@ ggml_status execute_tp_dense(BackendContext& ctx,
                                                     rs[r].wbuf, rs[r].batch.kv_buf, rs[r].batch.rec_buf,
                                                     pcfg, rs[r].state.gdn_conv4_layer_offs,
                                                     rs[r].gdn_conv_w_offs, ffn_only, /*include_head=*/true,
-                                                    use_c2c);
+                                                    use_c2c, n_ranks, static_cast<uint32_t>(r),
+                                                    group.c2c_status().topology_kind);
             });
             auto ins = cache.dense_plans.emplace(plan_key, std::move(built));
             cache.dense_lru.push_back(plan_key);
@@ -1775,7 +1780,8 @@ ggml_status execute_tp_dense(BackendContext& ctx,
                                                     rs[r].wbuf, rs[r].batch.kv_buf, rs[r].batch.rec_buf,
                                                     pcfg, rs[r].state.gdn_conv4_layer_offs,
                                                     rs[r].gdn_conv_w_offs, ffn_only, /*include_head=*/false,
-                                                    use_c2c_pp);
+                                                    use_c2c_pp, n_ranks, static_cast<uint32_t>(r),
+                                                    group.c2c_status().topology_kind);
             });
             auto ins = cache.dense_plans.emplace(plan_key, std::move(built));
             cache.dense_lru.push_back(plan_key);
@@ -2525,7 +2531,8 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                         if (ffn_only) {
                             emit_transformer_attn_and_resnorm_4core(cmd, tcfg, msg);
                             emit_moe_body();
-                            emit_c2c_allreduce_bf16_2chip(cmd, kTagActNeuron,
+                            emit_c2c_allreduce_bf16_nchip(cmd, n_ranks, static_cast<uint32_t>(r),
+                                                          group.c2c_status().topology_kind, kTagActNeuron,
                                                           pl.neuron_layout.hidden,
                                                           pl.neuron_layout.hidden,
                                                           ar_elems, msg, c2c_seq,
@@ -2533,7 +2540,8 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                         } else {
                             tcfg.skip_post_attn_res_norm = true;
                             emit_transformer_attn_and_resnorm_4core(cmd, tcfg, msg);
-                            emit_c2c_allreduce_bf16_2chip(cmd, kTagActNeuron,
+                            emit_c2c_allreduce_bf16_nchip(cmd, n_ranks, static_cast<uint32_t>(r),
+                                                          group.c2c_status().topology_kind, kTagActNeuron,
                                                           pl.neuron_layout.proj_tmp,
                                                           pl.neuron_layout.proj_tmp,
                                                           ar_elems, msg, c2c_seq,
@@ -2557,7 +2565,8 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                             rrn.barrier_msg_id = msg++;
                             emit_residual_rmsnorm_4core(cmd, rrn);
                             emit_moe_body();
-                            emit_c2c_allreduce_bf16_2chip(cmd, kTagActNeuron,
+                            emit_c2c_allreduce_bf16_nchip(cmd, n_ranks, static_cast<uint32_t>(r),
+                                                          group.c2c_status().topology_kind, kTagActNeuron,
                                                           pl.neuron_layout.hidden,
                                                           pl.neuron_layout.hidden,
                                                           ar_elems, msg, c2c_seq,
@@ -3051,7 +3060,9 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                     uint32_t seq = 0;
                     const uint64_t off = (*plans)[r].neuron_layout.proj_tmp;
                     for (int k = 0; k < 80; ++k) {
-                        emit_c2c_allreduce_bf16_2chip(cmd, kTagActNeuron, off, off, g.hidden_size, m, seq,
+                        emit_c2c_allreduce_bf16_nchip(cmd, n_ranks, static_cast<uint32_t>(r),
+                                                      group.c2c_status().topology_kind, kTagActNeuron,
+                                                      off, off, g.hidden_size, m, seq,
                                                       /*skip_start_barrier=*/true);
                     }
                 }, 10));
@@ -3658,13 +3669,15 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                         uint16_t msg = 0x18;
                         uint32_t c2c_seq = 0;
                         if (prev_moe_c2c) {
-                            emit_c2c_allreduce_bf16_2chip(acmd, kTagActNeuron,
+                            emit_c2c_allreduce_bf16_nchip(acmd, n_ranks, static_cast<uint32_t>(r),
+                                                          group.c2c_status().topology_kind, kTagActNeuron,
                                                           pl.neuron_layout.proj_tmp, pl.neuron_layout.proj_tmp,
                                                           ar_elems_plan, msg, c2c_seq, /*skip_start_barrier=*/true);
                         }
                         emit_transformer_attn_and_resnorm_4core(acmd, tcfg, msg);
                         if (!ffn_only) {
-                            emit_c2c_allreduce_bf16_2chip(acmd, kTagActNeuron,
+                            emit_c2c_allreduce_bf16_nchip(acmd, n_ranks, static_cast<uint32_t>(r),
+                                                          group.c2c_status().topology_kind, kTagActNeuron,
                                                           pl.neuron_layout.proj_tmp, pl.neuron_layout.proj_tmp,
                                                           ar_elems_plan, msg, c2c_seq, /*skip_start_barrier=*/true);
                             // C2C_AR ended with a full 8-engine barrier; reset msg to 0x18 so post-AR
@@ -3756,7 +3769,8 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                     MultiCoreCmdBuffer arcmd(st.rt->topology());
                     uint16_t amsg = 0x18;
                     uint32_t aseq = 0;
-                    emit_c2c_allreduce_bf16_2chip(arcmd, kTagActNeuron,
+                    emit_c2c_allreduce_bf16_nchip(arcmd, n_ranks, static_cast<uint32_t>(r),
+                                                  group.c2c_status().topology_kind, kTagActNeuron,
                                                   pl.neuron_layout.proj_tmp, pl.neuron_layout.proj_tmp,
                                                   ar_elems_plan, amsg, aseq, /*skip_start_barrier=*/true);
                     ResidualAddConfig ra;
@@ -4031,7 +4045,9 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                 auto& pl = (*plans)[r];
                 MultiCoreCmdBuffer c1(rs[r].rt->topology());
                 uint16_t m1 = 0x18; uint32_t s1 = 0;
-                emit_c2c_allreduce_bf16_2chip(c1, kTagActNeuron, pl.neuron_layout.proj_tmp,
+                emit_c2c_allreduce_bf16_nchip(c1, n_ranks, static_cast<uint32_t>(r),
+                                              group.c2c_status().topology_kind, kTagActNeuron,
+                                              pl.neuron_layout.proj_tmp,
                                               pl.neuron_layout.proj_tmp, cur_M * rank_g[r].hidden_size, m1, s1, true);
                 c1.finalize();
                 ar_only[r] = detail::StaticProgram::upload(*rs[r].rt, c1, ctx.multi_sub_ctxs[r]->opt_mmap_ion);
@@ -4349,7 +4365,7 @@ ggml_status execute_tp_moe(BackendContext& ctx,
 
             if (!g.layers[i].is_moe) {
                 if (use_c2c_prefill) {
-                    rs[1].rt->sync();
+                    for (size_t rr = 1u; rr < n_ranks; ++rr) rs[rr].rt->sync();
                     if (i + 1u < n_layers) {
                         for (size_t r = 0; r < n_ranks; ++r) {
                             auto nreq = make_attn_req(r, i + 1u);
@@ -4694,7 +4710,9 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                 }
             } else {
                 const double ts0 = do_moe_prof ? now_tp_ms() : 0.0;
-                if (use_c2c_prefill) rs[1].rt->sync();
+                if (use_c2c_prefill) {
+                    for (size_t rr = 1u; rr < n_ranks; ++rr) rs[rr].rt->sync();
+                }
                 group.parallel_run([&](size_t r) {
                     auto& sc = *ctx.multi_sub_ctxs[r];
                     auto& st = rs[r];
@@ -4862,7 +4880,10 @@ TpDenseRankPlan build_tp_multidomain_rank_plan(BackendContext& sc,
                                                const MultiDomainRequest& md,
                                                const MultiDomainPlanReq& mreq,
                                                bool ffn_only,
-                                               bool use_c2c) {
+                                               bool use_c2c,
+                                               size_t n_ranks,
+                                               uint32_t rank,
+                                               C2cTopologyKind c2c_topo) {
     const auto& sg = md.g;
     BufferContext* wbuf = md.wbuf0;
     TpDenseRankPlan plan;
@@ -5138,7 +5159,7 @@ TpDenseRankPlan build_tp_multidomain_rank_plan(BackendContext& sc,
                 tcfg.defer_ffn_post_norm = tcfg.has_ffn_post_norm;
                 emit_transformer_attn_and_resnorm_4core(cmd, tcfg, msg);
                 emit_transformer_ffn_4core(cmd, tcfg, msg);
-                emit_c2c_allreduce_bf16_2chip(cmd, kTagActNeuron,
+                emit_c2c_allreduce_bf16_nchip(cmd, n_ranks, rank, c2c_topo, kTagActNeuron,
                                               plan.neuron_layout.proj_tmp,
                                               plan.neuron_layout.proj_tmp,
                                               ar_elems, msg, c2c_seq);
@@ -5147,7 +5168,7 @@ TpDenseRankPlan build_tp_multidomain_rank_plan(BackendContext& sc,
                 TransformerLayerConfig acfg = tcfg;
                 acfg.skip_post_attn_res_norm = true;
                 emit_transformer_attn_and_resnorm_4core(cmd, acfg, msg);
-                emit_c2c_allreduce_bf16_2chip(cmd, kTagActNeuron,
+                emit_c2c_allreduce_bf16_nchip(cmd, n_ranks, rank, c2c_topo, kTagActNeuron,
                                               plan.neuron_layout.proj_tmp,
                                               plan.neuron_layout.proj_tmp,
                                               ar_elems, msg, c2c_seq);
@@ -5158,7 +5179,7 @@ TpDenseRankPlan build_tp_multidomain_rank_plan(BackendContext& sc,
                 fcfg.skip_end_residual = true;
                 fcfg.defer_ffn_post_norm = fcfg.has_ffn_post_norm;
                 emit_transformer_ffn_4core(cmd, fcfg, msg);
-                emit_c2c_allreduce_bf16_2chip(cmd, kTagActNeuron,
+                emit_c2c_allreduce_bf16_nchip(cmd, n_ranks, rank, c2c_topo, kTagActNeuron,
                                               plan.neuron_layout.proj_tmp,
                                               plan.neuron_layout.proj_tmp,
                                               ar_elems, msg, c2c_seq);
@@ -5467,7 +5488,9 @@ ggml_status execute_tp_multidomain(BackendContext& ctx,
                 mreq.include_head = true;
                 mreq.dom_kv_buckets = dom_bkts;
                 built[r] = build_tp_multidomain_rank_plan(*ctx.multi_sub_ctxs[r], *rs[r]->rt, *rs[r],
-                                                          mreq, ffn_only, use_c2c);
+                                                          mreq, ffn_only, use_c2c, n_ranks,
+                                                          static_cast<uint32_t>(r),
+                                                          group.c2c_status().topology_kind);
             });
             auto ins = cache.dense_plans.emplace(plan_key, std::move(built));
             cache.dense_lru.push_back(plan_key);
@@ -5784,7 +5807,9 @@ ggml_status execute_tp_multidomain(BackendContext& ctx,
                     mreq.dom_kv_buckets = dom_bkts;
                     mreq.dom_write_runs = dom_runs;
                     built[r] = build_tp_multidomain_rank_plan(*ctx.multi_sub_ctxs[r], *rs[r]->rt, *rs[r],
-                                                              mreq, ffn_only, use_c2c_pp);
+                                                              mreq, ffn_only, use_c2c_pp, n_ranks,
+                                                              static_cast<uint32_t>(r),
+                                                              group.c2c_status().topology_kind);
                 });
                 auto ins = cache.dense_plans.emplace(plan_key, std::move(built));
                 cache.dense_lru.push_back(plan_key);
@@ -5808,7 +5833,9 @@ ggml_status execute_tp_multidomain(BackendContext& ctx,
                 mreq.dom_kv_buckets = dom_bkts;
                 mreq.dom_write_runs = dom_runs;
                 temp_plans[r] = build_tp_multidomain_rank_plan(*ctx.multi_sub_ctxs[r], *rs[r]->rt, *rs[r],
-                                                               mreq, ffn_only, use_c2c_pp);
+                                                               mreq, ffn_only, use_c2c_pp, n_ranks,
+                                                               static_cast<uint32_t>(r),
+                                                               group.c2c_status().topology_kind);
             });
             plans = &temp_plans;
         }

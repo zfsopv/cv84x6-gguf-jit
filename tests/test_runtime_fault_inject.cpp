@@ -948,9 +948,11 @@ struct MockC2cPortInfoV2 {
 };
 
 struct MockC2cState {
+    enum class Mode { Dual, QuadSwitch, QuadCascade, QuadBrokenMid };
     int setup_status = 0;
     int get_status = 0;
     bool bidir_valid = true;
+    Mode mode = Mode::Dual;
     unsigned setup_calls = 0;
     unsigned get_calls = 0;
 } g_mock_c2c;
@@ -972,29 +974,49 @@ __attribute__((visibility("default"))) int tpuRtGetTopologyV2(MockC2cPortInfoV2*
         for (size_t j = 0; j < n; ++j) {
             auto& cell = mat[i * n + j];
             std::memset(&cell, 0, sizeof(cell));
-            cell.chip_num = static_cast<uint32_t>(n);
+            if (i == j) {
+                // Mirror real-silicon diagonal sentinel (0xFFFFFFFF)
+                cell.chip_num = 0xFFFFFFFFu;
+                cell.pcie_link_num = 0xFFFFFFFFu;
+            } else {
+                cell.chip_num = static_cast<uint32_t>(n);
+                cell.pcie_link_num = 0u;
+            }
             cell.send_port[0] = -1;
             cell.recv_port[0] = -1;
             cell.send_port[1] = -1;
             cell.recv_port[1] = -1;
         }
     }
-    if (n >= 2u) {
-        auto& c01 = mat[0u * n + 1u];
-        c01.pcie_link_num = 1u;
-        c01.src_device_id[0] = 0u;
-        c01.dst_device_id[0] = 1u;
-        c01.send_port[0] = 1;
-        c01.recv_port[0] = 1;
-
-        auto& c10 = mat[1u * n + 0u];
-        if (g_mock_c2c.bidir_valid) {
-            c10.pcie_link_num = 1u;
-            c10.src_device_id[0] = 1u;
-            c10.dst_device_id[0] = 0u;
-            c10.send_port[0] = 0;
-            c10.recv_port[0] = 0;
+    auto set_edge = [&](size_t s, size_t d, int8_t sp, int8_t rp) {
+        auto& c = mat[s * n + d];
+        c.chip_num = static_cast<uint32_t>(n);
+        c.pcie_link_num = 1u;
+        c.src_device_id[0] = static_cast<uint16_t>(s);
+        c.dst_device_id[0] = static_cast<uint16_t>(d);
+        c.send_port[0] = sp;
+        c.recv_port[0] = rp;
+    };
+    if (g_mock_c2c.mode == MockC2cState::Mode::Dual && n >= 2u) {
+        set_edge(0u, 1u, 1, 1);
+        if (g_mock_c2c.bidir_valid) set_edge(1u, 0u, 0, 0);
+    } else if (g_mock_c2c.mode == MockC2cState::Mode::QuadSwitch && n == 4u) {
+        for (size_t i = 0; i < 4u; ++i) {
+            for (size_t j = 0; j < 4u; ++j) {
+                if (i == j) continue;
+                set_edge(i, j, 0, 0);
+            }
         }
+    } else if ((g_mock_c2c.mode == MockC2cState::Mode::QuadCascade ||
+                g_mock_c2c.mode == MockC2cState::Mode::QuadBrokenMid) && n == 4u) {
+        set_edge(0u, 1u, 1, 1);
+        set_edge(1u, 0u, 0, 0);
+        if (g_mock_c2c.mode == MockC2cState::Mode::QuadCascade) {
+            set_edge(1u, 2u, 1, 1);
+            set_edge(2u, 1u, 0, 0);
+        }
+        set_edge(2u, 3u, 1, 1);
+        set_edge(3u, 2u, 0, 0);
     }
     return 0;
 }
@@ -1147,6 +1169,106 @@ TEST_CASE(multi_heap_ion_overflow_and_mask) {
         ASSERT_TRUE(driver.heap_alloc_counts[1] >= 1u);
     }
     ::unsetenv("CV84X6_ION_HEAP_MASK");
+    driver.verify();
+}
+
+TEST_CASE(c2c_topology_4chip_switch_cascade_and_faults) {
+    namespace fs = std::filesystem;
+    const fs::path tmp_dir = fs::temp_directory_path() / "cv84x6_c2c_probe_4chip_test";
+    std::error_code ec;
+    fs::create_directories(tmp_dir, ec);
+    for (int d = 0; d < 4; ++d) {
+        std::ofstream(tmp_dir / ("chip" + std::to_string(d) + ".ini")) << "[system_if]\n";
+    }
+    struct EnvRestore {
+        fs::path dir;
+        ~EnvRestore() {
+            ::unsetenv("TPU_C2C_INI_DIR");
+            ::unsetenv("CV84X6_C2C_ALLREDUCE");
+            std::error_code e;
+            fs::remove_all(dir, e);
+        }
+    } restore{tmp_dir};
+
+    ::setenv("TPU_C2C_INI_DIR", tmp_dir.c_str(), 1);
+    ::unsetenv("CV84X6_C2C_ALLREDUCE");
+
+    // 1. Quad PCIe Switch (4x4 all-to-all 1-hop) & Quad PCIe Cascade (0<->1<->2<->3) + broken mid link
+    {
+        driver = {};
+        driver.multi_ctx = true;
+        driver.dev_count = 4;
+        driver.dev_soc_mode = {0, 0, 0, 0};
+        driver.dev_bdf = {0x100, 0x200, 0x300, 0x400};
+        g_mock_c2c = {};
+        g_mock_c2c.mode = MockC2cState::Mode::QuadSwitch;
+
+        cv84x6::BareRuntime rt0(0, "fw.so", cv84x6::CoreTopology{0, 4});
+        cv84x6::BareRuntime rt1(1, "fw.so", cv84x6::CoreTopology{0, 4});
+        cv84x6::BareRuntime rt2(2, "fw.so", cv84x6::CoreTopology{0, 4});
+        cv84x6::BareRuntime rt3(3, "fw.so", cv84x6::CoreTopology{0, 4});
+        cv84x6::MultiDeviceGroup grp({&rt0, &rt1, &rt2, &rt3}, /*force_host_xfer=*/false);
+
+        ASSERT_TRUE(grp.c2c_allreduce_ready());
+        ASSERT_TRUE(grp.c2c_status().topology_kind == cv84x6::C2cTopologyKind::QuadSwitch);
+        ASSERT_EQ(grp.c2c_status().max_hops, 1u);
+        ASSERT_EQ(grp.c2c_status().direct_link_count, 12u);
+        for (size_t r = 0; r < 4u; ++r) {
+            auto sc = grp.sccl_info(r);
+            ASSERT_TRUE(sc.enabled());
+            ASSERT_EQ(sc.chip_num, 4u);
+            ASSERT_EQ(sc.rank, static_cast<uint32_t>(r));
+            ASSERT_EQ(sc.sccl_algo, 0u);
+        }
+
+        // Switch topology to QuadCascade -> 3-hop chain, sccl_algo == 1
+        g_mock_c2c.mode = MockC2cState::Mode::QuadCascade;
+        grp.refresh_c2c_topology(false);
+        ASSERT_TRUE(grp.c2c_allreduce_ready());
+        ASSERT_TRUE(grp.c2c_status().topology_kind == cv84x6::C2cTopologyKind::QuadCascade);
+        ASSERT_EQ(grp.c2c_status().max_hops, 3u);
+        ASSERT_EQ(grp.c2c_status().hop_matrix[0][3], 3u);
+        ASSERT_EQ(grp.c2c_status().hop_matrix[3][0], 3u);
+        ASSERT_EQ(grp.c2c_status().direct_link_count, 6u);
+        for (size_t r = 0; r < 4u; ++r) {
+            auto sc = grp.sccl_info(r);
+            ASSERT_TRUE(sc.enabled());
+            ASSERT_EQ(sc.chip_num, 4u);
+            ASSERT_EQ(sc.rank, static_cast<uint32_t>(r));
+            ASSERT_EQ(sc.sccl_algo, 1u);
+        }
+
+        // Break middle link 1<->2 -> must gracefully fall back (available == false)
+        g_mock_c2c.mode = MockC2cState::Mode::QuadBrokenMid;
+        grp.refresh_c2c_topology(false);
+        ASSERT_TRUE(!grp.c2c_allreduce_ready());
+        ASSERT_TRUE(grp.c2c_status().topology_kind == cv84x6::C2cTopologyKind::None);
+
+        // Missing chip3.ini -> must gracefully fall back
+        g_mock_c2c.mode = MockC2cState::Mode::QuadSwitch;
+        fs::remove(tmp_dir / "chip3.ini", ec);
+        grp.refresh_c2c_topology(false);
+        ASSERT_TRUE(!grp.c2c_allreduce_ready());
+
+        // 4-chip Host-staging AllReduce DMA fault injection on rank 2 -> clean exception, zero leak
+        std::vector<cv84x6::IonBuffer> bufs;
+        bufs.push_back(rt0.alloc_ion(4096));
+        bufs.push_back(rt1.alloc_ion(4096));
+        bufs.push_back(rt2.alloc_ion(4096));
+        bufs.push_back(rt3.alloc_ion(4096));
+        cv84x6::IonBuffer* ptrs[4] = {&bufs[0], &bufs[1], &bufs[2], &bufs[3]};
+        size_t offs[4] = {0, 0, 0, 0};
+        cv84x6::DeviceLink link;
+        driver.fail_dma_dev = 2;
+        bool dma_threw = false;
+        try {
+            (void)link.allreduce_bf16_sum(ptrs, offs, 4u, 64u);
+        } catch (const std::runtime_error&) {
+            dma_threw = true;
+        }
+        driver.fail_dma_dev = -1;
+        ASSERT_TRUE(dma_threw);
+    }
     driver.verify();
 }
 

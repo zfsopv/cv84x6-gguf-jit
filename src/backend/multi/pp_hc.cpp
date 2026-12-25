@@ -291,7 +291,8 @@ ggml_status execute_multi_pp_hc(BackendContext& ctx,
     const uint32_t chunk_cap = choose_pp_micro_chunk_policy(
         g.M, /*is_moe=*/true, /*is_hc=*/true,
         /*inter_ubatch_async=*/(allow_inter_ubatch || (stage1_already_busy && use_async && g.M <= 1024u)),
-        env_int("CV84X6_PP_CHUNK", 0));
+        env_int("CV84X6_PP_CHUNK", 0),
+        n_ranks);
 
     std::vector<PpChunkSpec> chunks;
     if (prep0.all_same_stream) {

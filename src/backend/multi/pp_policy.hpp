@@ -18,7 +18,8 @@ inline uint32_t choose_pp_micro_chunk_policy(uint32_t M,
                                              bool is_moe,
                                              bool is_hc,
                                              bool inter_ubatch_async,
-                                             int env_override = 0) noexcept {
+                                             int env_override = 0,
+                                             size_t n_ranks = 2u) noexcept {
     if (M == 0u) return 0u;
     if (env_override >= 16) {
         return std::min<uint32_t>(M, static_cast<uint32_t>(env_override));
@@ -32,6 +33,22 @@ inline uint32_t choose_pp_micro_chunk_policy(uint32_t M,
         }
         if (M <= 512u) return M;
         return 256u;
+    }
+    if (n_ranks >= 4u) {
+        // N>=4 pipeline stages: keep K >= n_ranks micro-chunks when M allows so pipeline
+        // bubble (N-1)/(K+N-1) stays bounded while still preserving MoE expert batching.
+        if (is_moe || is_hc) {
+            if (M >= 4096u) return 1024u;
+            if (M >= 2048u) return 512u;
+            if (M >= 1024u) return 256u;
+            if (M >= 512u) return 128u;
+            if (M >= 256u) return 64u;
+            return std::max<uint32_t>(32u, M / 4u);
+        }
+        if (M >= 2048u) return 256u;
+        if (M >= 512u) return 128u;
+        if (M >= 256u) return 64u;
+        return std::max<uint32_t>(16u, M / 4u);
     }
     if (is_moe || is_hc) {
         if (M >= 2048u) return 1024u;

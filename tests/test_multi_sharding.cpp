@@ -278,4 +278,133 @@ TEST_CASE(pp_qsa_new_pool_chunk_partition) {
     ASSERT_EQ(slices[1].new_pool_pos[7], 312);  // ax 3, p2
 }
 
+TEST_CASE(quad_chip_tp_sharding_and_pp_policy) {
+    // 1. TP=4 weight & cache classification (full TP and FFN-only)
+    const int64_t ne_ffn_up[4] = {5120, 17408, 1, 1};
+    const int64_t ne_ffn_down[4] = {17408, 5120, 1, 1};
+    const int64_t ne_q[4] = {5120, 12288, 1, 1};
+    const int64_t ne_o[4] = {6144, 5120, 1, 1};
+    const int64_t ne_qkv[4] = {5120, 10240, 1, 1};
+    const int64_t ne_conv[4] = {4, 10240, 1, 1};
+    const int64_t ne_ssma[4] = {48, 1, 1, 1};
+    const int64_t ne_lm[4] = {5120, 248320, 1, 1};
+    const int64_t ne_exp_up[4] = {2048, 512, 256, 1};
+    const int64_t ne_exp_dn_q4k[4] = {1024, 2048, 256, 1};
+    const int64_t ne_exp_dn_small[4] = {512, 2048, 256, 1};
+    const int64_t ne_qkvz[4] = {2048, 12288, 1, 1};
+    const int64_t ne_ba[4] = {2048, 64, 1, 1};
+    const int64_t ne_gu_exps[4] = {2048, 1024, 256, 1};
+
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_gate.weight", GGML_TYPE_Q4_K, ne_ffn_up, 4, false, true) ==
+                TensorShardKind::ColSplit);
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_down.weight", GGML_TYPE_Q4_K, ne_ffn_down, 4, false, true) ==
+                TensorShardKind::RowSplit);
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.3.attn_q.weight", GGML_TYPE_Q4_K, ne_q, 4, false, true) ==
+                TensorShardKind::ColSplit);
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.3.attn_output.weight", GGML_TYPE_Q4_K, ne_o, 4, false, true) ==
+                TensorShardKind::RowSplit);
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.attn_qkv.weight", GGML_TYPE_Q4_K, ne_qkv, 4, false, true) ==
+                TensorShardKind::GdnQkvSplit);
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ssm_conv1d.weight", GGML_TYPE_F32, ne_conv, 4, false, true) ==
+                TensorShardKind::GdnConvSplit);
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ssm_a", GGML_TYPE_F32, ne_ssma, 4, false, true) ==
+                TensorShardKind::GdnHead1dSplit);
+    ASSERT_TRUE(classify_tp_weight_tensor("output.weight", GGML_TYPE_Q6_K, ne_lm, 4, false, true) ==
+                TensorShardKind::ColSplit);
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_gate_exps.weight", GGML_TYPE_Q4_K, ne_exp_up, 4, false, true) ==
+                TensorShardKind::ColSplit);
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_down_exps.weight", GGML_TYPE_Q4_K, ne_exp_dn_q4k, 4, false, true) ==
+                TensorShardKind::RowSplit);
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_down_exps.weight", GGML_TYPE_Q8_0, ne_exp_dn_small, 4, false, true) ==
+                TensorShardKind::RowSplit);
+    // K=512 / 4 = 128 is not Q4_K superblock-aligned (256), so safely falls back to Replicated.
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_down_exps.weight", GGML_TYPE_Q4_K, ne_exp_dn_small, 4, false, true) ==
+                TensorShardKind::Replicated);
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.attn_qkv_gate.weight", GGML_TYPE_Q4_K, ne_qkvz, 4, false, true) ==
+                TensorShardKind::GdnQkvZSplit);
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ssm_beta_alpha.weight", GGML_TYPE_Q8_0, ne_ba, 4, false, true) ==
+                TensorShardKind::GdnBetaAlphaSplit);
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_gate_up_exps.weight", GGML_TYPE_Q4_K, ne_gu_exps, 4, false, true) ==
+                TensorShardKind::GateUpExpsSplit);
+
+    // FFN-only TP=4
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.3.attn_q.weight", GGML_TYPE_Q4_K, ne_q, 4, true, true) ==
+                TensorShardKind::Replicated);
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.attn_qkv_gate.weight", GGML_TYPE_Q4_K, ne_qkvz, 4, true, true) ==
+                TensorShardKind::Replicated);
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_down.weight", GGML_TYPE_Q4_K, ne_ffn_down, 4, true, true) ==
+                TensorShardKind::RowSplit);
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_gate_up_exps.weight", GGML_TYPE_Q4_K, ne_gu_exps, 4, true, true) ==
+                TensorShardKind::GateUpExpsSplit);
+
+    // Cache classification for TP=4
+    const int64_t ne_kv[4] = {1024, 2048, 1, 1};
+    const int64_t ne_ssm[4] = {524288, 1, 1, 1};
+    const int64_t ne_ple_r[4] = {8192, 9, 1, 1};
+    const int64_t ne_idx[4] = {256, 2048, 1, 1};
+    ASSERT_TRUE(classify_tp_cache_tensor("cache_k_l3", ne_kv, 4, false) == TensorShardKind::KvHeadSplit);
+    ASSERT_TRUE(classify_tp_cache_tensor("cache_s_l0", ne_ssm, 4, false) == TensorShardKind::GdnStateSplit);
+    ASSERT_TRUE(classify_tp_cache_tensor("cache_r_l0", ne_ssm, 4, false) == TensorShardKind::GdnStateSplit);
+    ASSERT_TRUE(classify_tp_cache_tensor("cache_ple_r_l1", ne_ple_r, 4, false) == TensorShardKind::Replicated);
+    ASSERT_TRUE(classify_tp_cache_tensor("cache_idx_k_l3", ne_idx, 4, false) == TensorShardKind::Replicated);
+    ASSERT_TRUE(classify_tp_cache_tensor("cache_k_l3", ne_kv, 4, true) == TensorShardKind::Replicated);
+
+    // 2. 4-way Q4_K row-K slice extraction (K=1024 -> 4 x 256)
+    const size_t sb_bytes = ggml_type_size(GGML_TYPE_Q4_K);
+    std::vector<uint8_t> q4k(3u * 4u * sb_bytes);
+    for (size_t i = 0; i < q4k.size(); ++i) q4k[i] = static_cast<uint8_t>((i * 29u + 7u) & 0xFFu);
+    for (uint32_t r = 0; r < 4u; ++r) {
+        std::vector<uint8_t> slice;
+        extract_row_k_slice(q4k.data(), GGML_TYPE_Q4_K, 1024u, 3u, r * 256u, 256u, slice);
+        ASSERT_EQ(slice.size(), 3u * sb_bytes);
+        for (uint32_t row = 0; row < 3u; ++row) {
+            ASSERT_TRUE(std::memcmp(slice.data() + row * sb_bytes,
+                                    q4k.data() + (row * 4u + r) * sb_bytes, sb_bytes) == 0);
+        }
+    }
+
+    // 3. PP=4 layer split parsing & homogeneous/heterogeneous weighted splitting
+    auto s4 = cv84x6::parse_pp_layer_split_str("10,10,10,10", 40u, 4u);
+    ASSERT_EQ(s4.size(), 4u);
+    for (size_t r = 0; r < 4u; ++r) ASSERT_EQ(s4[r], 10u);
+
+    auto s4_colon = cv84x6::parse_pp_layer_split_str("9:11:10:10", 40u, 4u);
+    ASSERT_EQ(s4_colon.size(), 4u);
+    ASSERT_EQ(s4_colon[0], 9u);
+    ASSERT_EQ(s4_colon[1], 11u);
+    ASSERT_EQ(s4_colon[2], 10u);
+    ASSERT_EQ(s4_colon[3], 10u);
+    ASSERT_TRUE(cv84x6::parse_pp_layer_split_str("10,10,10,9", 40u, 4u).empty());
+
+    const std::vector<cv84x6::DeviceMode> hom_ep(4u, cv84x6::DeviceMode::PcieEp);
+    auto w_hom = cv84x6::compute_weighted_layer_split(40u, hom_ep);
+    ASSERT_EQ(w_hom.size(), 4u);
+    for (size_t r = 0; r < 4u; ++r) ASSERT_EQ(w_hom[r], 10u);
+
+    const std::vector<cv84x6::DeviceMode> het_4 = {
+        cv84x6::DeviceMode::Soc, cv84x6::DeviceMode::PcieEp,
+        cv84x6::DeviceMode::PcieEp, cv84x6::DeviceMode::PcieEp,
+    };
+    auto w_het = cv84x6::compute_weighted_layer_split(41u, het_4);
+    ASSERT_EQ(w_het.size(), 4u);
+    ASSERT_EQ(w_het[0] + w_het[1] + w_het[2] + w_het[3], 41u);
+    ASSERT_TRUE(w_het[0] >= w_het[1]);
+
+    // 4. PP=4 micro-chunk policy & 4-stage pipeline schedule
+    ASSERT_EQ(choose_pp_micro_chunk_policy(4096u, true, true, false, 0, 4u), 1024u);
+    ASSERT_EQ(choose_pp_micro_chunk_policy(2048u, true, true, false, 0, 4u), 512u);
+    ASSERT_EQ(choose_pp_micro_chunk_policy(1024u, true, false, false, 0, 4u), 256u);
+    ASSERT_EQ(choose_pp_micro_chunk_policy(512u, true, false, false, 0, 4u), 128u);
+    ASSERT_EQ(choose_pp_micro_chunk_policy(2048u, false, false, false, 0, 4u), 256u);
+    ASSERT_EQ(choose_pp_micro_chunk_policy(512u, false, false, false, 0, 4u), 128u);
+    // Zero regression on PP=2 default
+    ASSERT_EQ(choose_pp_micro_chunk_policy(2048u, true, true, false, 0, 2u), 1024u);
+
+    auto sched4 = build_pp_pingpong_schedule(8u, 4u);
+    ASSERT_EQ(sched4.n_steps, 11u);
+    ASSERT_EQ(sched4.chunk_slots.size(), 8u);
+    ASSERT_TRUE(std::fabs(sched4.bubble_fraction - (3.0 / 11.0)) < 1e-9);
+    ASSERT_TRUE(std::fabs(sched4.theoretical_speedup - (32.0 / 11.0)) < 1e-9);
+}
+
 int main() { return test_fw::run_all("multi-chip sharding"); }

@@ -427,6 +427,27 @@ inline C2cAllReduceMode parse_c2c_allreduce_env() {
     return parse_c2c_allreduce_mode(raw);
 }
 
+// Exact 24-byte C2C topology matrix entry matching libsophon c2c_port_info_v2.
+struct C2cPortInfoV2Abi {
+    uint32_t chip_num = 0;
+    uint32_t pcie_link_num = 0;
+    uint16_t src_device_id[2] = {0, 0};
+    uint16_t dst_device_id[2] = {0, 0};
+    uint8_t  src_pcie_id[2]   = {0, 0};
+    uint8_t  dst_pcie_id[2]   = {0, 0};
+    int8_t   send_port[2]     = {-1, -1};
+    int8_t   recv_port[2]     = {-1, -1};
+};
+static_assert(sizeof(C2cPortInfoV2Abi) == 24, "c2c_port_info_v2 ABI must be 24 bytes");
+
+enum class C2cTopologyKind : uint8_t {
+    None        = 0,
+    DualDirect  = 1, // 2-chip direct bidirectional C2C link
+    QuadSwitch  = 2, // 4-chip PCIe Gen4 Switch all-to-all 1-hop fabric
+    QuadCascade = 3, // 4-chip linear daisy-chain/cascade (0 <-> 1 <-> 2 <-> 3)
+    Ring        = 4, // 4-chip bidirectional ring (0 <-> 1 <-> 2 <-> 3 <-> 0)
+};
+
 // Runtime status of hardware C2C topology discovery (via dlsym on libbmlib.so.0).
 struct C2cTopologyStatus {
     bool available = false;
@@ -434,8 +455,166 @@ struct C2cTopologyStatus {
     uint32_t chip_map_start = 0;
     int8_t port_0_to_1 = -1;
     int8_t port_1_to_0 = -1;
+    C2cTopologyKind topology_kind = C2cTopologyKind::None;
+    std::array<int8_t, 4> ring_next_port = {-1, -1, -1, -1};
+    std::array<int8_t, 4> ring_prev_port = {-1, -1, -1, -1};
+    std::array<std::array<uint8_t, 4>, 4> hop_matrix = {{
+        {0xFFu, 0xFFu, 0xFFu, 0xFFu},
+        {0xFFu, 0xFFu, 0xFFu, 0xFFu},
+        {0xFFu, 0xFFu, 0xFFu, 0xFFu},
+        {0xFFu, 0xFFu, 0xFFu, 0xFFu},
+    }};
+    uint32_t max_hops = 0;
+    uint32_t direct_link_count = 0;
     std::string reason;
 };
+
+// Pure host-testable N-rank (N=2 or N=4) C2C topology matrix classifier.
+inline C2cTopologyStatus analyze_c2c_topology_matrix(const C2cPortInfoV2Abi* matrix,
+                                                     size_t total_devs,
+                                                     const std::vector<int>& dev_ids) {
+    C2cTopologyStatus out;
+    const size_t n = dev_ids.size();
+    if (!matrix || (n != 2u && n != 4u)) {
+        out.reason = "hardware C2C topology analysis requires 2 or 4 devices";
+        return out;
+    }
+    if (total_devs < n) {
+        out.reason = "topology matrix stride smaller than device group";
+        return out;
+    }
+    for (size_t r = 0; r < n; ++r) {
+        if (dev_ids[r] < 0 || static_cast<size_t>(dev_ids[r]) >= total_devs) {
+            out.reason = "device id out of topology matrix bounds";
+            return out;
+        }
+        if (r > 0u && dev_ids[r] != dev_ids[r - 1u] + 1) {
+            out.reason = "hardware C2C requires contiguous ascending device ids";
+            return out;
+        }
+    }
+
+    auto valid_link = [&](size_t ri, size_t rj) -> bool {
+        if (ri == rj) return false;
+        const size_t di = static_cast<size_t>(dev_ids[ri]);
+        const size_t dj = static_cast<size_t>(dev_ids[rj]);
+        const auto& cell = matrix[di * total_devs + dj];
+        return cell.pcie_link_num > 0u && cell.pcie_link_num <= 2u &&
+               cell.send_port[0] >= 0 && cell.recv_port[0] >= 0;
+    };
+    auto send_port_of = [&](size_t ri, size_t rj) -> int8_t {
+        const size_t di = static_cast<size_t>(dev_ids[ri]);
+        const size_t dj = static_cast<size_t>(dev_ids[rj]);
+        return matrix[di * total_devs + dj].send_port[0];
+    };
+
+    // Build direct adjacency and shortest-path hop matrix (Floyd-Warshall on <= 4 nodes).
+    constexpr uint8_t kInfHop = 0xFFu;
+    uint32_t direct_links = 0u;
+    for (size_t i = 0; i < n; ++i) {
+        for (size_t j = 0; j < n; ++j) {
+            if (i == j) {
+                out.hop_matrix[i][j] = 0u;
+            } else if (valid_link(i, j)) {
+                out.hop_matrix[i][j] = 1u;
+                ++direct_links;
+            } else {
+                out.hop_matrix[i][j] = kInfHop;
+            }
+        }
+    }
+    for (size_t k = 0; k < n; ++k) {
+        for (size_t i = 0; i < n; ++i) {
+            if (out.hop_matrix[i][k] == kInfHop) continue;
+            for (size_t j = 0; j < n; ++j) {
+                if (out.hop_matrix[k][j] == kInfHop) continue;
+                const uint32_t cand = static_cast<uint32_t>(out.hop_matrix[i][k]) +
+                                      static_cast<uint32_t>(out.hop_matrix[k][j]);
+                if (cand < static_cast<uint32_t>(out.hop_matrix[i][j])) {
+                    out.hop_matrix[i][j] = static_cast<uint8_t>(cand);
+                }
+            }
+        }
+    }
+
+    uint32_t max_h = 0u;
+    for (size_t i = 0; i < n; ++i) {
+        for (size_t j = 0; j < n; ++j) {
+            if (out.hop_matrix[i][j] == kInfHop) {
+                out.reason = "bidirectional C2C link unavailable between dev " +
+                             std::to_string(dev_ids[i]) + " and dev " + std::to_string(dev_ids[j]);
+                return out;
+            }
+            if (out.hop_matrix[i][j] > max_h) max_h = out.hop_matrix[i][j];
+        }
+    }
+
+    out.direct_link_count = direct_links;
+    out.max_hops = max_h;
+    out.chip_num = static_cast<uint32_t>(n);
+    out.chip_map_start = static_cast<uint32_t>(dev_ids[0]);
+
+    if (n == 2u) {
+        out.topology_kind = C2cTopologyKind::DualDirect;
+        out.port_0_to_1 = send_port_of(0u, 1u);
+        out.port_1_to_0 = send_port_of(1u, 0u);
+        out.ring_next_port[0] = out.port_0_to_1;
+        out.ring_next_port[1] = out.port_1_to_0;
+        out.ring_prev_port[0] = out.port_0_to_1;
+        out.ring_prev_port[1] = out.port_1_to_0;
+        out.available = true;
+        out.reason = "ready";
+        return out;
+    }
+
+    // N == 4 classification: QuadSwitch (all-to-all 1-hop) vs Ring (0<->1<->2<->3<->0)
+    // vs QuadCascade (linear chain 0<->1<->2<->3).
+    bool ring_ok = true;
+    for (size_t r = 0; r < 4u; ++r) {
+        const size_t nxt = (r + 1u) & 3u;
+        const size_t prv = (r + 3u) & 3u;
+        if (!valid_link(r, nxt) || !valid_link(r, prv)) {
+            ring_ok = false;
+            break;
+        }
+    }
+    bool cascade_ok = true;
+    for (size_t r = 0; r < 3u; ++r) {
+        if (!valid_link(r, r + 1u) || !valid_link(r + 1u, r)) {
+            cascade_ok = false;
+            break;
+        }
+    }
+
+    if (direct_links == 12u && max_h == 1u) {
+        out.topology_kind = C2cTopologyKind::QuadSwitch;
+        for (size_t r = 0; r < 4u; ++r) {
+            out.ring_next_port[r] = send_port_of(r, (r + 1u) & 3u);
+            out.ring_prev_port[r] = send_port_of(r, (r + 3u) & 3u);
+        }
+    } else if (ring_ok) {
+        out.topology_kind = C2cTopologyKind::Ring;
+        for (size_t r = 0; r < 4u; ++r) {
+            out.ring_next_port[r] = send_port_of(r, (r + 1u) & 3u);
+            out.ring_prev_port[r] = send_port_of(r, (r + 3u) & 3u);
+        }
+    } else if (cascade_ok) {
+        out.topology_kind = C2cTopologyKind::QuadCascade;
+        for (size_t r = 0; r < 4u; ++r) {
+            out.ring_next_port[r] = (r < 3u) ? send_port_of(r, r + 1u) : int8_t{-1};
+            out.ring_prev_port[r] = (r > 0u) ? send_port_of(r, r - 1u) : int8_t{-1};
+        }
+    } else {
+        out.reason = "unsupported 4-chip C2C link layout";
+        return out;
+    }
+
+    if (valid_link(0u, 1u)) out.port_0_to_1 = send_port_of(0u, 1u);
+    if (valid_link(1u, 0u)) out.port_1_to_0 = send_port_of(1u, 0u);
+    out.available = true;
+    out.reason = "ready";
+    return out;
+}
 
 inline TransferPath select_transfer_path(int src_dev, bool src_mmap,
                                          int dst_dev, bool dst_mmap,
@@ -850,7 +1029,7 @@ public:
         ScclInitInfo info;
         info.chip_num = c2c_status_.chip_num;
         info.rank = static_cast<uint32_t>(rank);
-        info.sccl_algo = 0u; // RING
+        info.sccl_algo = (c2c_status_.topology_kind == C2cTopologyKind::QuadCascade) ? 1u : 0u;
         info.chip_map_start = c2c_status_.chip_map_start;
         return info;
     }

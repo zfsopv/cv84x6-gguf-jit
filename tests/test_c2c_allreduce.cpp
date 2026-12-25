@@ -1,6 +1,8 @@
 #include "cv84x6/isa.hpp"
+#include "cv84x6/jit_c2c.hpp"
 #include "cv84x6/jit_layer.hpp"
 #include "cv84x6/runtime.hpp"
+#include "../sim/hw_profile.hpp"
 #include "isa_emulator.hpp"
 #include "isa_verifier.hpp"
 #include "static_program.hpp"
@@ -1660,6 +1662,525 @@ TEST_CASE(c2c_send_recv_2chip_unidirectional_handoff) {
         for (size_t i = 0; i < dst_off; ++i) ASSERT_EQ(got1[i], 0x5Au);
         for (size_t i = dst_off + nb; i < region_sz; ++i) ASSERT_EQ(got1[i], 0x5Au);
     }
+}
+
+namespace {
+
+// ============================================================================
+// Quad-Rank 9-Engine Functional Simulator for Ring (Switch) & Cascade Topologies
+// Strictly enforces physical edge adjacency:
+//   - Ring:    only r -> (r + 1) % 4 transfers allowed
+//   - Cascade: only 0<->1, 1<->2, 2<->3 transfers allowed (NEVER 3<->0!)
+// ============================================================================
+struct QuadRankC2cSim {
+    struct Chip {
+        std::vector<uint8_t> ddr;
+        std::vector<uint8_t> l2_sram;
+        std::array<std::vector<DecodedBdc>, kCoreNum> bdc;
+        std::array<std::vector<DecodedGdma>, kCoreNum> gdma;
+        std::vector<DecodedCdma> cdma;
+        std::array<size_t, kCoreNum> bdc_pc{};
+        std::array<size_t, kCoreNum> gdma_pc{};
+        size_t cdma_pc = 0;
+        std::array<uint32_t, 512> total_sends{};
+        std::array<std::array<uint32_t, 512>, kCoreNum * 2u + 1u> wait_round{};
+    };
+
+    std::array<Chip, 4> chips;
+    std::array<uint32_t, 4> cascade_round{};
+    C2cAllReduceAlgo algo = C2cAllReduceAlgo::Ring;
+    uint32_t edge_transfers = 0;
+
+    void init(size_t ddr_bytes, const std::array<MultiCoreCmdBuffer, 4>& cmds, C2cAllReduceAlgo mode) {
+        algo = mode;
+        edge_transfers = 0;
+        cascade_round.fill(0);
+        for (size_t r = 0; r < 4u; ++r) {
+            chips[r].ddr.assign(ddr_bytes, 0);
+            chips[r].l2_sram.assign(kL2SramSizeBytes, 0xCC);
+            std::string err;
+            for (uint32_t c = 0; c < kCoreNum; ++c) {
+                ASSERT_TRUE(decode_bdc_stream(cmds[r].core(c).bdc_data(), cmds[r].core(c).bdc_size(),
+                                              chips[r].bdc[c], &err));
+                ASSERT_TRUE(decode_gdma_stream(cmds[r].core(c).gdma_data(), cmds[r].core(c).gdma_size(),
+                                               chips[r].gdma[c], &err));
+            }
+            ASSERT_TRUE(cmds[r].has_cdma());
+            ASSERT_TRUE(decode_cdma_stream(cmds[r].cdma().data(), cmds[r].cdma().size(), chips[r].cdma, &err));
+            chips[r].bdc_pc.fill(0);
+            chips[r].gdma_pc.fill(0);
+            chips[r].cdma_pc = 0;
+            chips[r].total_sends.fill(0);
+            for (auto& wr : chips[r].wait_round) wr.fill(0);
+        }
+    }
+
+    static uint8_t* resolve_ptr(Chip& chip, uint64_t addr45, size_t n_bytes) {
+        const uint8_t tag = extract_tag(addr45);
+        if (tag == 0u) {
+            ASSERT_TRUE(addr45 >= kL2SramBaseAddr);
+            const size_t off = static_cast<size_t>(addr45 - kL2SramBaseAddr);
+            ASSERT_TRUE(off + n_bytes <= chip.l2_sram.size());
+            return chip.l2_sram.data() + off;
+        }
+        const size_t off = static_cast<size_t>(extract_offset(addr45));
+        ASSERT_TRUE(off + n_bytes <= chip.ddr.size());
+        return chip.ddr.data() + off;
+    }
+
+    void run() {
+        while (true) {
+            bool progressed = false;
+            bool any_active = false;
+
+            for (size_t r = 0; r < 4u; ++r) {
+                auto& ch = chips[r];
+                for (uint32_t c = 0; c < kCoreNum; ++c) {
+                    if (ch.bdc_pc[c] < ch.bdc[c].size()) {
+                        any_active = true;
+                        const auto& b = ch.bdc[c][ch.bdc_pc[c]];
+                        const uint32_t req_g =
+                            (b.kind == BdcKind::Sys) ? b.dep_id : (b.dep_enable ? b.dep_id : 0u);
+                        bool ready = (ch.gdma_pc[c] >= req_g);
+                        if (ready && b.kind == BdcKind::Sys && b.sys.tsk_eu_typ == SysEuType::WaitMsg) {
+                            const uint16_t mid = static_cast<uint16_t>(b.sys.imm & 0x1FFu);
+                            const uint32_t cnt = static_cast<uint32_t>((b.sys.imm >> 16) & 0x7Fu);
+                            const uint32_t eng = c * 2u;
+                            ready = (ch.total_sends[mid] >= (ch.wait_round[eng][mid] + 1u) * cnt);
+                            if (ready) ch.wait_round[eng][mid]++;
+                        } else if (ready && b.kind == BdcKind::Sys && b.sys.tsk_eu_typ == SysEuType::SendMsg) {
+                            const uint16_t mid = static_cast<uint16_t>(b.sys.imm & 0x1FFu);
+                            ch.total_sends[mid]++;
+                        }
+                        if (ready) {
+                            ch.bdc_pc[c]++;
+                            progressed = true;
+                        }
+                    }
+
+                    if (ch.gdma_pc[c] < ch.gdma[c].size()) {
+                        any_active = true;
+                        const auto& g = ch.gdma[c][ch.gdma_pc[c]];
+                        const uint32_t req_b =
+                            (g.kind == GdmaKind::Sys) ? g.dep_id : (g.dep_enable ? g.dep_id : 0u);
+                        bool ready = (ch.bdc_pc[c] >= req_b);
+                        if (ready && g.kind == GdmaKind::Sys && g.sys.sp_func == DmaSysSpFunc::WaitMsg) {
+                            const uint16_t mid = static_cast<uint16_t>(g.sys.constant_value & 0x1FFu);
+                            const uint32_t cnt = static_cast<uint32_t>((g.sys.constant_value >> 16) & 0x7Fu);
+                            const uint32_t eng = c * 2u + 1u;
+                            ready = (ch.total_sends[mid] >= (ch.wait_round[eng][mid] + 1u) * cnt);
+                            if (ready) ch.wait_round[eng][mid]++;
+                        } else if (ready && g.kind == GdmaKind::Sys && g.sys.sp_func == DmaSysSpFunc::SendMsg) {
+                            const uint16_t mid = static_cast<uint16_t>(g.sys.constant_value & 0x1FFu);
+                            ch.total_sends[mid]++;
+                        } else if (ready && g.kind == GdmaKind::General) {
+                            const auto& d = g.general;
+                            ASSERT_TRUE(d.src_data_format == DmaFormat::Bf16);
+                            const size_t n_bytes = static_cast<size_t>(d.src_wsize) * sizeof(uint16_t);
+                            const uint8_t* src = resolve_ptr(ch, d.src_addr, n_bytes);
+                            uint8_t* dst = resolve_ptr(ch, d.dst_addr, n_bytes);
+                            std::memcpy(dst, src, n_bytes);
+                        }
+                        if (ready) {
+                            ch.gdma_pc[c]++;
+                            progressed = true;
+                        }
+                    }
+                }
+
+                if (ch.cdma_pc < ch.cdma.size()) {
+                    any_active = true;
+                    const auto& cd = ch.cdma[ch.cdma_pc];
+                    if (cd.kind == CdmaKind::Sys) {
+                        bool ready = true;
+                        if (cd.sys.sp_func == CdmaSysSpFunc::TxWaitMsg) {
+                            const uint16_t mid = cd.sys.msg_id;
+                            const uint32_t cnt = cd.sys.msg_cnt;
+                            const uint32_t eng = kCoreNum * 2u;
+                            ready = (ch.total_sends[mid] >= (ch.wait_round[eng][mid] + 1u) * cnt);
+                            if (ready) ch.wait_round[eng][mid]++;
+                        } else if (cd.sys.sp_func == CdmaSysSpFunc::TxSendMsg) {
+                            ch.total_sends[cd.sys.msg_id]++;
+                        }
+                        if (ready) {
+                            ch.cdma_pc++;
+                            progressed = true;
+                        }
+                    }
+                }
+            }
+
+            if (algo == C2cAllReduceAlgo::Ring) {
+                // Full 4-rank Ring step: every rank r sends to (r+1)%4 and receives from (r+3)%4.
+                bool all_ring_ready = true;
+                for (size_t r = 0; r < 4u; ++r) {
+                    if (chips[r].cdma_pc + 1u >= chips[r].cdma.size() ||
+                        chips[r].cdma[chips[r].cdma_pc].kind != CdmaKind::Send ||
+                        chips[r].cdma[chips[r].cdma_pc + 1u].kind != CdmaKind::Recv) {
+                        all_ring_ready = false;
+                        break;
+                    }
+                }
+                if (all_ring_ready) {
+                    // Snapshot all 4 sends before mutating any destination L2 SRAM.
+                    std::array<std::vector<uint16_t>, 4> txs;
+                    for (size_t r = 0; r < 4u; ++r) {
+                        const auto& s = chips[r].cdma[chips[r].cdma_pc].send;
+                        ASSERT_TRUE(s.src_data_format == DmaFormat::Bf16);
+                        txs[r].resize(s.n_elems);
+                        std::memcpy(txs[r].data(), resolve_ptr(chips[r], s.src_addr, s.n_elems * 2u),
+                                    s.n_elems * 2u);
+                    }
+                    for (size_t r = 0; r < 4u; ++r) {
+                        const size_t dst_r = (r + 1u) & 3u;
+                        const auto& rc = chips[dst_r].cdma[chips[dst_r].cdma_pc + 1u].recv;
+                        ASSERT_EQ(txs[r].size(), rc.n_elems);
+                        ASSERT_TRUE(rc.dst_data_format == DmaFormat::Bf16);
+                        auto* dst_p = reinterpret_cast<uint16_t*>(
+                            resolve_ptr(chips[dst_r], rc.dst_addr, rc.n_elems * 2u));
+                        if (rc.reduce_op == CdmaReduceOp::Add) {
+                            for (size_t i = 0; i < rc.n_elems; ++i) {
+                                dst_p[i] = f32_to_bf16(bf16_to_f32(dst_p[i]) + bf16_to_f32(txs[r][i]));
+                            }
+                        } else {
+                            ASSERT_TRUE(rc.reduce_op == CdmaReduceOp::Nop);
+                            std::memcpy(dst_p, txs[r].data(), rc.n_elems * 2u);
+                        }
+                        ++edge_transfers;
+                    }
+                    for (size_t r = 0; r < 4u; ++r) chips[r].cdma_pc += 2u;
+                    progressed = true;
+                }
+            } else {
+                // Cascade: strictly adjacent symmetric paired (Send, Recv) links (0<->1, 1<->2, 2<->3);
+                // ZERO 3<->0 link exists! On inner ranks 1 & 2, round%3 == 1 selects the inner link
+                // 1<->2 (port 1/0), while round%3 == 0 or 2 selects the outer link (0<->1 or 2<->3).
+                auto at_send_recv = [&](size_t r) {
+                    return chips[r].cdma_pc + 1u < chips[r].cdma.size() &&
+                           chips[r].cdma[chips[r].cdma_pc].kind == CdmaKind::Send &&
+                           chips[r].cdma[chips[r].cdma_pc + 1u].kind == CdmaKind::Recv;
+                };
+                auto exec_bidir_pair = [&](size_t a, size_t b) {
+                    const auto& sa = chips[a].cdma[chips[a].cdma_pc].send;
+                    const auto& ra = chips[a].cdma[chips[a].cdma_pc + 1u].recv;
+                    const auto& sb = chips[b].cdma[chips[b].cdma_pc].send;
+                    const auto& rb = chips[b].cdma[chips[b].cdma_pc + 1u].recv;
+                    ASSERT_EQ(sa.n_elems, rb.n_elems);
+                    ASSERT_EQ(sb.n_elems, ra.n_elems);
+                    ASSERT_TRUE(sa.src_data_format == DmaFormat::Bf16);
+                    ASSERT_TRUE(sb.src_data_format == DmaFormat::Bf16);
+                    ASSERT_TRUE(ra.dst_data_format == DmaFormat::Bf16);
+                    ASSERT_TRUE(rb.dst_data_format == DmaFormat::Bf16);
+                    std::vector<uint16_t> txa(sa.n_elems), txb(sb.n_elems);
+                    std::memcpy(txa.data(), resolve_ptr(chips[a], sa.src_addr, sa.n_elems * 2u), sa.n_elems * 2u);
+                    std::memcpy(txb.data(), resolve_ptr(chips[b], sb.src_addr, sb.n_elems * 2u), sb.n_elems * 2u);
+                    auto apply = [](uint16_t* dst, const std::vector<uint16_t>& tx, CdmaReduceOp op) {
+                        if (op == CdmaReduceOp::Add) {
+                            for (size_t i = 0; i < tx.size(); ++i) {
+                                dst[i] = f32_to_bf16(bf16_to_f32(dst[i]) + bf16_to_f32(tx[i]));
+                            }
+                        } else {
+                            ASSERT_TRUE(op == CdmaReduceOp::Nop);
+                            std::memcpy(dst, tx.data(), tx.size() * 2u);
+                        }
+                    };
+                    apply(reinterpret_cast<uint16_t*>(resolve_ptr(chips[a], ra.dst_addr, ra.n_elems * 2u)),
+                          txb, ra.reduce_op);
+                    apply(reinterpret_cast<uint16_t*>(resolve_ptr(chips[b], rb.dst_addr, rb.n_elems * 2u)),
+                          txa, rb.reduce_op);
+                    chips[a].cdma_pc += 2u;
+                    chips[b].cdma_pc += 2u;
+                    cascade_round[a]++;
+                    cascade_round[b]++;
+                    edge_transfers += 2u;
+                    progressed = true;
+                };
+
+                // Edge 0 <-> 1 (active when rank 1 is on outer stage 0 or 2)
+                if (at_send_recv(0u) && at_send_recv(1u) && (cascade_round[1] % 3u) != 1u) {
+                    exec_bidir_pair(0u, 1u);
+                }
+                // Edge 2 <-> 3 (active when rank 2 is on outer stage 0 or 2)
+                if (at_send_recv(2u) && at_send_recv(3u) && (cascade_round[2] % 3u) != 1u) {
+                    exec_bidir_pair(2u, 3u);
+                }
+                // Edge 1 <-> 2 (active when BOTH inner ranks are on stage 1)
+                if (at_send_recv(1u) && at_send_recv(2u) &&
+                    (cascade_round[1] % 3u) == 1u && (cascade_round[2] % 3u) == 1u) {
+                    exec_bidir_pair(1u, 2u);
+                }
+            }
+
+            if (!any_active) break;
+            ASSERT_TRUE(progressed);
+        }
+    }
+};
+
+} // namespace
+
+// ============================================================================
+// 4-Chip Ring (PCIe Switch / Ring) Functional Simulation
+// ============================================================================
+TEST_CASE(c2c_allreduce_4chip_ring_functional_sim) {
+    // Sizes cover: tiny fallback (<4), exact multiples of 4, non-multiples of 4,
+    // decode hidden sizes (2560, 5120), and multi-chunk (>512 KiB L2 ping-pong).
+    const std::vector<uint32_t> test_sizes = {3u, 4u, 16u, 17u, 2560u, 5120u, 600000u, 1100000u};
+    for (uint32_t n_elems : test_sizes) {
+        const uint64_t src_off = 4096ULL;
+        const uint64_t dst2_off = align_up_sz(src_off + static_cast<uint64_t>(n_elems) * 2ULL + 4096ULL, 4096ULL);
+        std::array<MultiCoreCmdBuffer, 4> cmds = {
+            MultiCoreCmdBuffer(4, 0), MultiCoreCmdBuffer(4, 0),
+            MultiCoreCmdBuffer(4, 0), MultiCoreCmdBuffer(4, 0),
+        };
+        for (uint32_t r = 0; r < 4u; ++r) {
+            uint16_t msg = 0x18u;
+            uint32_t seq = 0u;
+            emit_c2c_allreduce_4chip(cmds[r], r, C2cAllReduceAlgo::Ring, kTagActNeuron,
+                                     src_off, src_off, n_elems, msg, seq);
+            emit_c2c_allreduce_4chip(cmds[r], r, C2cAllReduceAlgo::Ring, kTagActNeuron,
+                                     src_off, dst2_off, n_elems, msg, seq);
+            cmds[r].finalize();
+            std::vector<TensorBinding> binds = {{0x100000000ULL, make_tagged_addr(kTagActNeuron, 0), 0}};
+            VerifyOptions vopts;
+            vopts.strict_bindings = true;
+            VerifyReport rep = verify_cmd_buffer(cmds[r], binds, vopts);
+            ASSERT_TRUE(rep.ok);
+            ASSERT_TRUE(rep.total_cdma_cmds > 0u);
+        }
+
+        const size_t ddr_sz = static_cast<size_t>(dst2_off) + static_cast<size_t>(n_elems) * 2u + 4096u;
+        QuadRankC2cSim sim;
+        // n_elems < 4 transparently uses Cascade fallback inside emit_c2c_allreduce_4chip
+        const C2cAllReduceAlgo sim_mode = (n_elems < 4u) ? C2cAllReduceAlgo::Cascade : C2cAllReduceAlgo::Ring;
+        sim.init(ddr_sz, cmds, sim_mode);
+
+        std::array<std::vector<uint16_t>, 4> inputs;
+        for (size_t r = 0; r < 4u; ++r) {
+            inputs[r].resize(n_elems);
+            for (uint32_t i = 0; i < n_elems; ++i) {
+                const float v = static_cast<float>((static_cast<int>((i * (r + 3u) + r * 11u) % 63u) - 31)) * 0.125f;
+                inputs[r][i] = f32_to_bf16(v);
+            }
+            std::memcpy(sim.chips[r].ddr.data() + src_off, inputs[r].data(), n_elems * sizeof(uint16_t));
+        }
+
+        sim.run();
+        ASSERT_TRUE(sim.edge_transfers > 0u);
+
+        // Verify all 4 ranks agree identically with reference sum (within 1 ULP BF16 rounding tolerance
+        // for different reduction orders; all 4 ranks must be bit-exact with each other!).
+        for (size_t r = 1; r < 4u; ++r) {
+            ASSERT_EQ(std::memcmp(sim.chips[0].ddr.data() + src_off,
+                                  sim.chips[r].ddr.data() + src_off, n_elems * sizeof(uint16_t)), 0);
+            ASSERT_EQ(std::memcmp(sim.chips[0].ddr.data() + dst2_off,
+                                  sim.chips[r].ddr.data() + dst2_off, n_elems * sizeof(uint16_t)), 0);
+        }
+        const auto* out1 = reinterpret_cast<const uint16_t*>(sim.chips[0].ddr.data() + src_off);
+        const auto* out2 = reinterpret_cast<const uint16_t*>(sim.chips[0].ddr.data() + dst2_off);
+        for (uint32_t i = 0; i < n_elems; ++i) {
+            const float ref1 = bf16_to_f32(inputs[0][i]) + bf16_to_f32(inputs[1][i]) +
+                               bf16_to_f32(inputs[2][i]) + bf16_to_f32(inputs[3][i]);
+            const float got1 = bf16_to_f32(out1[i]);
+            ASSERT_TRUE(std::fabs(got1 - ref1) <= 2e-2f * std::max(1.0f, std::fabs(ref1)));
+            const float ref2 = 4.0f * got1;
+            const float got2 = bf16_to_f32(out2[i]);
+            ASSERT_TRUE(std::fabs(got2 - ref2) <= 2e-2f * std::max(1.0f, std::fabs(ref2)));
+        }
+    }
+}
+
+// ============================================================================
+// 4-Chip Cascade (0<->1<->2<->3, ZERO 3<->0 Link) Functional Simulation
+// ============================================================================
+TEST_CASE(c2c_allreduce_4chip_cascade_functional_sim) {
+    const std::vector<uint32_t> test_sizes = {1u, 3u, 16u, 2560u, 5120u, 300000u};
+    for (uint32_t n_elems : test_sizes) {
+        const uint64_t src_off = 4096ULL;
+        const uint64_t dst_off = align_up_sz(src_off + static_cast<uint64_t>(n_elems) * 2ULL + 4096ULL, 4096ULL);
+        std::array<MultiCoreCmdBuffer, 4> cmds = {
+            MultiCoreCmdBuffer(4, 0), MultiCoreCmdBuffer(4, 0),
+            MultiCoreCmdBuffer(4, 0), MultiCoreCmdBuffer(4, 0),
+        };
+        for (uint32_t r = 0; r < 4u; ++r) {
+            uint16_t msg = 0x18u;
+            uint32_t seq = 0u;
+            emit_c2c_allreduce_4chip(cmds[r], r, C2cAllReduceAlgo::Cascade, kTagActNeuron,
+                                     src_off, dst_off, n_elems, msg, seq);
+            cmds[r].finalize();
+            std::vector<TensorBinding> binds = {{0x100000000ULL, make_tagged_addr(kTagActNeuron, 0), 0}};
+            VerifyOptions vopts;
+            vopts.strict_bindings = true;
+            VerifyReport rep = verify_cmd_buffer(cmds[r], binds, vopts);
+            ASSERT_TRUE(rep.ok);
+            ASSERT_TRUE(rep.total_cdma_cmds > 0u);
+        }
+
+        const size_t ddr_sz = static_cast<size_t>(dst_off) + static_cast<size_t>(n_elems) * 2u + 4096u;
+        QuadRankC2cSim sim;
+        sim.init(ddr_sz, cmds, C2cAllReduceAlgo::Cascade);
+
+        std::array<std::vector<uint16_t>, 4> inputs;
+        for (size_t r = 0; r < 4u; ++r) {
+            inputs[r].resize(n_elems);
+            for (uint32_t i = 0; i < n_elems; ++i) {
+                const float v = static_cast<float>((static_cast<int>((i * (r + 5u) + r * 7u) % 59u) - 29)) * 0.25f;
+                inputs[r][i] = f32_to_bf16(v);
+            }
+            std::memcpy(sim.chips[r].ddr.data() + src_off, inputs[r].data(), n_elems * sizeof(uint16_t));
+        }
+
+        sim.run();
+        ASSERT_TRUE(sim.edge_transfers >= 6u); // 2 (Stage 0) + 2 (Stage 1) + 2 (Stage 2) per tile
+
+        // Bit-exact verification of symmetric tree sum: (a0 + a1) + (a2 + a3) on all 4 ranks!
+        for (size_t r = 0; r < 4u; ++r) {
+            const auto* out = reinterpret_cast<const uint16_t*>(sim.chips[r].ddr.data() + dst_off);
+            for (uint32_t i = 0; i < n_elems; ++i) {
+                const uint16_t s01 = f32_to_bf16(bf16_to_f32(inputs[0][i]) + bf16_to_f32(inputs[1][i]));
+                const uint16_t s23 = f32_to_bf16(bf16_to_f32(inputs[2][i]) + bf16_to_f32(inputs[3][i]));
+                const uint16_t exp = f32_to_bf16(bf16_to_f32(s01) + bf16_to_f32(s23));
+                ASSERT_EQ(out[i], exp);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// N-Chip Dispatcher Regression & Validation
+// ============================================================================
+TEST_CASE(c2c_allreduce_nchip_dispatch_and_validation) {
+    // 1. N=2 delegates verbatim to emit_c2c_allreduce_bf16_2chip (zero regression!)
+    MultiCoreCmdBuffer c_ref(4, 0), c_new(4, 0);
+    uint16_t m0 = 0x18u, m1 = 0x18u;
+    uint32_t s0 = 0u, s1 = 0u;
+    emit_c2c_allreduce_bf16_2chip(c_ref, kTagActNeuron, 4096ULL, 4096ULL, 2560u, m0, s0);
+    emit_c2c_allreduce_bf16_nchip(c_new, 2u, 0u, C2cTopologyKind::DualDirect,
+                                  kTagActNeuron, 4096ULL, 4096ULL, 2560u, m1, s1);
+    c_ref.finalize();
+    c_new.finalize();
+    ASSERT_EQ(m0, m1);
+    ASSERT_EQ(s0, s1);
+    ASSERT_EQ(c_ref.cdma().size(), c_new.cdma().size());
+    ASSERT_EQ(std::memcmp(c_ref.cdma().data(), c_new.cdma().data(), c_ref.cdma().size()), 0);
+    for (uint32_t c = 0; c < kCoreNum; ++c) {
+        ASSERT_EQ(c_ref.core(c).gdma_size(), c_new.core(c).gdma_size());
+        ASSERT_EQ(std::memcmp(c_ref.core(c).gdma_data(), c_new.core(c).gdma_data(), c_ref.core(c).gdma_size()), 0);
+    }
+
+    // 2. N=4 dispatches QuadSwitch -> Ring vs QuadCascade -> Cascade
+    MultiCoreCmdBuffer c_sw(4, 0), c_cas(4, 0);
+    uint16_t ms = 0x18u, mc = 0x18u;
+    uint32_t ss = 0u, sc = 0u;
+    emit_c2c_allreduce_bf16_nchip(c_sw, 4u, 0u, C2cTopologyKind::QuadSwitch,
+                                  kTagActNeuron, 4096ULL, 4096ULL, 2560u, ms, ss);
+    emit_c2c_allreduce_bf16_nchip(c_cas, 4u, 0u, C2cTopologyKind::QuadCascade,
+                                  kTagActNeuron, 4096ULL, 4096ULL, 2560u, mc, sc);
+    c_sw.finalize();
+    c_cas.finalize();
+    ASSERT_TRUE(c_sw.cdma().cmd_count() > c_cas.cdma().cmd_count()); // Rank 0 in Ring does 6 steps vs 2 in Cascade
+
+    // 3. Invalid n_ranks or rank throws std::invalid_argument
+    for (size_t bad_n : {0u, 1u, 3u, 8u}) {
+        MultiCoreCmdBuffer cb(4, 0);
+        uint16_t mb = 0x18u;
+        uint32_t sb = 0u;
+        bool threw = false;
+        try {
+            emit_c2c_allreduce_bf16_nchip(cb, bad_n, 0u, C2cTopologyKind::QuadSwitch,
+                                          kTagActNeuron, 4096ULL, 4096ULL, 64u, mb, sb);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        ASSERT_TRUE(threw);
+    }
+    {
+        MultiCoreCmdBuffer cb(4, 0);
+        uint16_t mb = 0x18u;
+        uint32_t sb = 0u;
+        bool threw = false;
+        try {
+            emit_c2c_allreduce_4chip(cb, 4u, C2cAllReduceAlgo::Ring, kTagActNeuron,
+                                     4096ULL, 4096ULL, 64u, mb, sb);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        ASSERT_TRUE(threw);
+    }
+}
+
+// ============================================================================
+// Calibrated Hardware Profile (sim/hw_profile.hpp) Verification Across 6 Topologies
+// ============================================================================
+TEST_CASE(sim_hw_profile_6_topologies_and_curves) {
+    using namespace cv84x6::sim;
+
+    static_assert(sizeof(HwC2cPortInfoV2) == sizeof(C2cPortInfoV2Abi),
+                  "HwC2cPortInfoV2 must match runtime C2cPortInfoV2Abi");
+
+    const std::array<HwTopologyKind, 6> all_topos = {
+        HwTopologyKind::SingleSoc,
+        HwTopologyKind::SingleEp,
+        HwTopologyKind::DualC2c,
+        HwTopologyKind::DualPcie,
+        HwTopologyKind::QuadPcieSw,
+        HwTopologyKind::QuadPcieCascade,
+    };
+
+    for (HwTopologyKind tk : all_topos) {
+        const HwProfile p = get_hw_profile(tk);
+        const char* nm = p.name;
+        ASSERT_TRUE(nm != nullptr && nm[0] != '\0');
+        HwTopologyKind parsed = HwTopologyKind::SingleSoc;
+        ASSERT_TRUE(parse_hw_topology_kind(nm, parsed));
+        ASSERT_TRUE(parsed == tk);
+        ASSERT_TRUE(p.n_chips == 1u || p.n_chips == 2u || p.n_chips == 4u);
+        ASSERT_TRUE(p.tiu.tpu_clk_ghz > 0.5 && p.tiu.mm2_bf16_peak_mac_per_cyc_core > 2000.0);
+        ASSERT_TRUE(p.host_for_chip(0u).msgsync_all_cores_ns > 10.0 &&
+                    p.host_for_chip(0u).msgsync_all_cores_ns < 100.0);
+        ASSERT_TRUE(p.mem_for_chip(0u).effective_ddr_bw_gbs(64u << 20, 4u, false) >
+                    p.mem_for_chip(0u).effective_ddr_bw_gbs(64u << 20, 1u, false));
+        ASSERT_TRUE(p.mem_for_chip(0u).l2_to_l2_gbs >
+                    p.mem_for_chip(0u).effective_ddr_bw_gbs(64u << 20, 4u, false));
+    }
+
+    const HwProfile soc = get_hw_profile(HwTopologyKind::SingleSoc);
+    const HwProfile ep = get_hw_profile(HwTopologyKind::SingleEp);
+    const HwProfile dc2c = get_hw_profile(HwTopologyKind::DualC2c);
+    const HwProfile dpcie = get_hw_profile(HwTopologyKind::DualPcie);
+    const HwProfile qsw = get_hw_profile(HwTopologyKind::QuadPcieSw);
+    const HwProfile qcas = get_hw_profile(HwTopologyKind::QuadPcieCascade);
+
+    // Physical inequalities from real-silicon microbenchmarks
+    ASSERT_TRUE(ep.host_for_chip(0u).launch_rtt_4c_us > soc.host_for_chip(0u).launch_rtt_4c_us);
+    ASSERT_TRUE(soc.mem_for_chip(0u).effective_ddr_bw_gbs(64u << 20, 4u, false) >
+                ep.mem_for_chip(0u).effective_ddr_bw_gbs(64u << 20, 4u, false));
+    ASSERT_TRUE(dc2c.interconnect.estimate_c2c_allreduce_us(512u << 10) <
+                dpcie.interconnect.estimate_host_allreduce_us(512u << 10));
+    ASSERT_TRUE(qsw.interconnect.estimate_c2c_allreduce_us(2u << 20) <
+                qcas.interconnect.estimate_c2c_allreduce_us(2u << 20));
+    ASSERT_EQ(qsw.interconnect.max_hops, 1u);
+    ASSERT_EQ(qcas.interconnect.max_hops, 3u);
+    ASSERT_EQ(qsw.interconnect.hop_matrix[0][3], 1u);
+    ASSERT_EQ(qcas.interconnect.hop_matrix[0][3], 3u);
+
+    // Cross-check sim/hw_profile.hpp 4x4 matrices directly against runtime analyze_c2c_topology_matrix!
+    const auto sw_mat = build_quad_pcie_sw_topology_matrix();
+    const auto sw_st = analyze_c2c_topology_matrix(
+        reinterpret_cast<const C2cPortInfoV2Abi*>(sw_mat.data()), 4u, {0, 1, 2, 3});
+    ASSERT_TRUE(sw_st.available);
+    ASSERT_TRUE(sw_st.topology_kind == C2cTopologyKind::QuadSwitch);
+    ASSERT_EQ(sw_st.max_hops, 1u);
+    ASSERT_EQ(sw_st.direct_link_count, 12u);
+
+    const auto cas_mat = build_quad_pcie_cascade_topology_matrix();
+    const auto cas_st = analyze_c2c_topology_matrix(
+        reinterpret_cast<const C2cPortInfoV2Abi*>(cas_mat.data()), 4u, {0, 1, 2, 3});
+    ASSERT_TRUE(cas_st.available);
+    ASSERT_TRUE(cas_st.topology_kind == C2cTopologyKind::QuadCascade);
+    ASSERT_EQ(cas_st.max_hops, 3u);
+    ASSERT_EQ(cas_st.hop_matrix[0][3], 3u);
+    ASSERT_EQ(cas_st.direct_link_count, 6u);
 }
 
 int main() {

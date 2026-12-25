@@ -160,9 +160,9 @@ MatchedLlmLayer remap_layer_for_rank(const MatchedLlmLayer& src, size_t rank) {
     return l;
 }
 
-uint32_t choose_pp_micro_chunk(uint32_t M, bool is_moe, bool inter_ubatch_async = false) {
+uint32_t choose_pp_micro_chunk(uint32_t M, bool is_moe, bool inter_ubatch_async = false, size_t n_ranks = 2u) {
     return choose_pp_micro_chunk_policy(
-        M, is_moe, /*is_hc=*/false, inter_ubatch_async, env_int("CV84X6_PP_CHUNK", 0));
+        M, is_moe, /*is_hc=*/false, inter_ubatch_async, env_int("CV84X6_PP_CHUNK", 0), n_ranks);
 }
 
 // Run one micro-chunk through a Dense pipeline stage.
@@ -1349,7 +1349,7 @@ ggml_status execute_multi_pp_graph(BackendContext& ctx, const MatchedLlmGraph& g
         if (g.has_gated_ple || g.prune_ids != nullptr || g.inp_prune_keep != nullptr) {
             return GGML_STATUS_FAILED;
         }
-        const uint32_t chunk_cap = choose_pp_micro_chunk(g.M, /*is_moe=*/false);
+        const uint32_t chunk_cap = choose_pp_micro_chunk(g.M, /*is_moe=*/false, /*inter_ubatch_async=*/false, n_ranks);
         std::vector<std::unique_ptr<MultiDomainRequest>> md_stages(n_ranks);
         auto clear_md_flags = [&]() {
             for (size_t r = 0; r < n_ranks; ++r) {
@@ -1960,7 +1960,7 @@ ggml_status execute_multi_pp_graph(BackendContext& ctx, const MatchedLlmGraph& g
     // Synchronous Lockstep Fallback (CV84X6_NO_PP_ASYNC=1, CV84X6_PP_C2C=1, or N > 2)
     // ------------------------------------------------------------------------
     if (ctx.pp_async_state) ctx.drain_pp_async();
-    const uint32_t chunk_cap = choose_pp_micro_chunk(g.M, is_moe);
+    const uint32_t chunk_cap = choose_pp_micro_chunk(g.M, is_moe, /*inter_ubatch_async=*/false, n_ranks);
 
     std::vector<StageDenseState> d_stages(is_moe ? 0 : n_ranks);
     std::vector<StageMoeState> m_stages(is_moe ? n_ranks : 0);
