@@ -56,10 +56,12 @@ struct StreamCacheKeyHash {
 class SimStreamCache {
 public:
     std::shared_ptr<const std::vector<SimDecodedBdc>> get_or_decode_bdc(
-        const VirtualIonPool& ion, uint64_t phys_addr, uint32_t byte_size, std::string& err);
+        const VirtualIonPool& ion, uint64_t phys_addr, uint32_t byte_size, std::string& err,
+        bool* out_is_dynamic_recompile = nullptr);
 
     std::shared_ptr<const std::vector<SimDecodedGdma>> get_or_decode_gdma(
-        const VirtualIonPool& ion, uint64_t phys_addr, uint32_t byte_size, std::string& err);
+        const VirtualIonPool& ion, uint64_t phys_addr, uint32_t byte_size, std::string& err,
+        bool* out_is_dynamic_recompile = nullptr);
 
     void clear();
 
@@ -67,6 +69,7 @@ private:
     std::mutex mu_;
     std::unordered_map<StreamCacheKey, std::shared_ptr<const std::vector<SimDecodedBdc>>, StreamCacheKeyHash> bdc_cache_;
     std::unordered_map<StreamCacheKey, std::shared_ptr<const std::vector<SimDecodedGdma>>, StreamCacheKeyHash> gdma_cache_;
+    std::unordered_map<uint64_t, uint64_t> last_alloc_gen_;
 };
 
 // Full-chip and multi-chip CV84X6 ISA execution engine.

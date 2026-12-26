@@ -126,7 +126,8 @@ bool VirtualIonPool::free(uint64_t phys_addr) {
     return true;
 }
 
-bool VirtualIonPool::write(uint64_t phys_addr, const void* src, uint64_t size_bytes) {
+bool VirtualIonPool::write(uint64_t phys_addr, const void* src, uint64_t size_bytes, bool* out_repeated) {
+    if (out_repeated) *out_repeated = false;
     if (size_bytes == 0) return true;
     if (!src) return false;
     std::lock_guard<std::mutex> lk(mu_);
@@ -136,10 +137,19 @@ bool VirtualIonPool::write(uint64_t phys_addr, const void* src, uint64_t size_by
     if (size_bytes > a->size_bytes - off) return false;
     std::memcpy(a->host_mem.data() + off, src, static_cast<size_t>(size_bytes));
     a->generation = next_gen_++;
+    bool rep = false;
+    for (uint32_t i = 0; i < a->seen_write_cnt; ++i) {
+        if (a->seen_write_offs[i] == off) { rep = true; break; }
+    }
+    if (!rep && a->seen_write_cnt < a->seen_write_offs.size()) {
+        a->seen_write_offs[a->seen_write_cnt++] = off;
+    }
+    if (out_repeated) *out_repeated = rep && !a->is_cmd_buf;
     return true;
 }
 
-bool VirtualIonPool::read(uint64_t phys_addr, void* dst, uint64_t size_bytes) const {
+bool VirtualIonPool::read(uint64_t phys_addr, void* dst, uint64_t size_bytes, bool* out_repeated) const {
+    if (out_repeated) *out_repeated = false;
     if (size_bytes == 0) return true;
     if (!dst) return false;
     std::lock_guard<std::mutex> lk(mu_);
@@ -148,6 +158,14 @@ bool VirtualIonPool::read(uint64_t phys_addr, void* dst, uint64_t size_bytes) co
     const uint64_t off = phys_addr - a->phys_addr;
     if (size_bytes > a->size_bytes - off) return false;
     std::memcpy(dst, a->host_mem.data() + off, static_cast<size_t>(size_bytes));
+    bool rep = false;
+    for (uint32_t i = 0; i < a->seen_read_cnt; ++i) {
+        if (a->seen_read_offs[i] == off) { rep = true; break; }
+    }
+    if (!rep && a->seen_read_cnt < a->seen_read_offs.size()) {
+        a->seen_read_offs[a->seen_read_cnt++] = off;
+    }
+    if (out_repeated) *out_repeated = rep;
     return true;
 }
 
@@ -209,7 +227,8 @@ bool VirtualIonPool::unmap_vaddr(void* vaddr, uint64_t size_bytes) {
     return true;
 }
 
-bool VirtualIonPool::flush_range(uint64_t phys_addr, uint64_t offset, uint64_t size_bytes) {
+bool VirtualIonPool::flush_range(uint64_t phys_addr, uint64_t offset, uint64_t size_bytes, bool* out_repeated) {
+    if (out_repeated) *out_repeated = false;
     std::lock_guard<std::mutex> lk(mu_);
     VirtualIonAlloc* a = find_alloc_locked(phys_addr);
     if (!a) return false;
@@ -219,10 +238,20 @@ bool VirtualIonPool::flush_range(uint64_t phys_addr, uint64_t offset, uint64_t s
     }
     // Host wrote through mmap: bump generation so cached decoded command streams re-decode.
     a->generation = next_gen_++;
+    const uint64_t key_off = base_off + offset;
+    bool rep = false;
+    for (uint32_t i = 0; i < a->seen_write_cnt; ++i) {
+        if (a->seen_write_offs[i] == key_off) { rep = true; break; }
+    }
+    if (!rep && a->seen_write_cnt < a->seen_write_offs.size()) {
+        a->seen_write_offs[a->seen_write_cnt++] = key_off;
+    }
+    if (out_repeated) *out_repeated = rep && !a->is_cmd_buf;
     return true;
 }
 
-bool VirtualIonPool::invalidate_range(uint64_t phys_addr, uint64_t offset, uint64_t size_bytes) const {
+bool VirtualIonPool::invalidate_range(uint64_t phys_addr, uint64_t offset, uint64_t size_bytes, bool* out_repeated) const {
+    if (out_repeated) *out_repeated = false;
     std::lock_guard<std::mutex> lk(mu_);
     VirtualIonAlloc* a = find_alloc_locked(phys_addr);
     if (!a) return false;
@@ -230,11 +259,21 @@ bool VirtualIonPool::invalidate_range(uint64_t phys_addr, uint64_t offset, uint6
     if (offset > a->size_bytes - base_off || size_bytes > a->size_bytes - base_off - offset) {
         return false;
     }
+    const uint64_t key_off = base_off + offset;
+    bool rep = false;
+    for (uint32_t i = 0; i < a->seen_read_cnt; ++i) {
+        if (a->seen_read_offs[i] == key_off) { rep = true; break; }
+    }
+    if (!rep && a->seen_read_cnt < a->seen_read_offs.size()) {
+        a->seen_read_offs[a->seen_read_cnt++] = key_off;
+    }
+    if (out_repeated) *out_repeated = rep;
     return true;
 }
 
 bool VirtualIonPool::resolve(uint64_t phys_addr, uint64_t size_bytes, bool is_write,
-                             uint8_t*& out_ptr, uint64_t* out_generation, std::string& err) const {
+                             uint8_t*& out_ptr, uint64_t* out_generation, std::string& err,
+                             uint64_t* out_alloc_base) const {
     std::lock_guard<std::mutex> lk(mu_);
     VirtualIonAlloc* a = find_alloc_locked(phys_addr);
     if (!a) {
@@ -258,6 +297,10 @@ bool VirtualIonPool::resolve(uint64_t phys_addr, uint64_t size_bytes, bool is_wr
     }
     out_ptr = a->host_mem.data() + off;
     if (out_generation) *out_generation = a->generation;
+    if (out_alloc_base) {
+        *out_alloc_base = a->phys_addr;
+        a->is_cmd_buf = true;
+    }
     return true;
 }
 

@@ -484,10 +484,11 @@ SIM_EXPORT bm_status_t bm_memcpy_s2d_partial_offset_u64(
     auto* ch = chip_from_handle(handle);
     if (!ch || (!src && size > 0ULL)) return BM_ERR_FAILURE;
     const auto layout = unpack_u64(dst);
-    const bool ok = ch->ion->write(layout.dev_addr + offset, src, size);
+    bool repeated = false;
+    const bool ok = ch->ion->write(layout.dev_addr + offset, src, size, &repeated);
     if (ok) {
         auto& rt = sim_rt();
-        if (rt.timing) rt.timing->observe_host_transfer(ch->dev_id, SimHostXferKind::S2D, size);
+        if (rt.timing) rt.timing->observe_host_transfer(ch->dev_id, SimHostXferKind::S2D, size, repeated);
     }
     return ok ? BM_SUCCESS : BM_ERR_FAILURE;
 }
@@ -498,10 +499,11 @@ SIM_EXPORT bm_status_t bm_memcpy_d2s_partial_offset_u64(
     auto* ch = chip_from_handle(handle);
     if (!ch || (!dst && size > 0ULL)) return BM_ERR_FAILURE;
     const auto layout = unpack_u64(src);
-    const bool ok = ch->ion->read(layout.dev_addr + offset, dst, size);
+    bool repeated = false;
+    const bool ok = ch->ion->read(layout.dev_addr + offset, dst, size, &repeated);
     if (ok) {
         auto& rt = sim_rt();
-        if (rt.timing) rt.timing->observe_host_transfer(ch->dev_id, SimHostXferKind::D2S, size);
+        if (rt.timing) rt.timing->observe_host_transfer(ch->dev_id, SimHostXferKind::D2S, size, repeated);
     }
     return ok ? BM_SUCCESS : BM_ERR_FAILURE;
 }
@@ -513,9 +515,12 @@ SIM_EXPORT bm_status_t bm_memcpy_d2d_byte_u64(
     if (!ch) return BM_ERR_FAILURE;
     const auto dl = unpack_u64(dst);
     const auto sl = unpack_u64(src);
-    return ch->ion->copy_d2d(dl.dev_addr + dst_offset, sl.dev_addr + src_offset, size)
-               ? BM_SUCCESS
-               : BM_ERR_FAILURE;
+    const bool ok = ch->ion->copy_d2d(dl.dev_addr + dst_offset, sl.dev_addr + src_offset, size);
+    if (ok) {
+        auto& rt = sim_rt();
+        if (rt.timing) rt.timing->observe_device_d2d(ch->dev_id, size);
+    }
+    return ok ? BM_SUCCESS : BM_ERR_FAILURE;
 }
 
 SIM_EXPORT bm_status_t bm_memset_device(bm_handle_t handle, int value, bm_device_mem_t mem) {
@@ -553,10 +558,11 @@ SIM_EXPORT bm_status_t bm_mem_flush_partial_device_mem_u64(
     auto* ch = chip_from_handle(handle);
     if (!ch || !dmem) return BM_ERR_FAILURE;
     const auto l = unpack_u64(*dmem);
-    const bool ok = ch->ion->flush_range(l.dev_addr, offset, size);
+    bool repeated = false;
+    const bool ok = ch->ion->flush_range(l.dev_addr, offset, size, &repeated);
     if (ok) {
         auto& rt = sim_rt();
-        if (rt.timing) rt.timing->observe_host_transfer(ch->dev_id, SimHostXferKind::Flush, size);
+        if (rt.timing) rt.timing->observe_host_transfer(ch->dev_id, SimHostXferKind::Flush, size, repeated);
     }
     return ok ? BM_SUCCESS : BM_ERR_FAILURE;
 }
@@ -567,10 +573,11 @@ SIM_EXPORT bm_status_t bm_mem_invalidate_partial_device_mem_u64(
     auto* ch = chip_from_handle(handle);
     if (!ch || !dmem) return BM_ERR_FAILURE;
     const auto l = unpack_u64(*dmem);
-    const bool ok = ch->ion->invalidate_range(l.dev_addr, offset, size);
+    bool repeated = false;
+    const bool ok = ch->ion->invalidate_range(l.dev_addr, offset, size, &repeated);
     if (ok) {
         auto& rt = sim_rt();
-        if (rt.timing) rt.timing->observe_host_transfer(ch->dev_id, SimHostXferKind::Invalidate, size);
+        if (rt.timing) rt.timing->observe_host_transfer(ch->dev_id, SimHostXferKind::Invalidate, size, repeated);
     }
     return ok ? BM_SUCCESS : BM_ERR_FAILURE;
 }
@@ -687,6 +694,10 @@ SIM_EXPORT bm_status_t tpu_kernel_launch_from_multi_cores(
         return BM_ERR_FAILURE;
     }
 
+    {
+        auto& rt = sim_rt();
+        if (rt.timing) rt.timing->notify_device_launch(ch->dev_id);
+    }
     {
         std::lock_guard<std::mutex> lk(ch->queue_mu);
         ch->queue.push_back(std::move(job));
