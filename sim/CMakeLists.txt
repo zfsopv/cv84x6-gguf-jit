@@ -152,6 +152,12 @@ if(CV84X6_BUILD_TESTS)
     target_compile_options(test_sim_cuda_parity PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME test_sim_cuda_parity COMMAND test_sim_cuda_parity)
 
+    add_executable(test_sim_isa tests/test_sim_isa.cpp)
+    target_include_directories(test_sim_isa PRIVATE ${CMAKE_SOURCE_DIR}/tests)
+    target_link_libraries(test_sim_isa PRIVATE cv84x6_sim_core)
+    target_compile_options(test_sim_isa PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME test_sim_isa COMMAND test_sim_isa)
+
     add_executable(test_sim_timing tests/test_sim_timing.cpp)
     target_include_directories(test_sim_timing PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
@@ -177,5 +183,6 @@ if(CV84X6_BUILD_TESTS)
         BUILD_RPATH "${CMAKE_CURRENT_BINARY_DIR}"
     )
     target_compile_options(test_sim_e2e_bmlib PRIVATE -Wall -Wextra -Wpedantic)
+    add_dependencies(test_sim_e2e_bmlib cv84x6-sim-report)
     add_test(NAME test_sim_e2e_bmlib COMMAND test_sim_e2e_bmlib "$<TARGET_FILE:cv84x6-sim-report>")
 endif()

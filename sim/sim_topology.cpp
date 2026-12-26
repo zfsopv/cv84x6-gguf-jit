@@ -238,11 +238,12 @@ bool VirtualC2cIniDir::setup(const SimTopologyConfig& topo, bool force_override)
 #if defined(__linux__) || defined(__unix__)
     const char* existing = std::getenv("TPU_C2C_INI_DIR");
     if (!force_override && existing && existing[0] != '\0') {
-        // Check if existing directory already provides readable chip0.ini
-        const std::string probe = std::string(existing) + "/chip0.ini";
-        if (::access(probe.c_str(), R_OK) == 0) {
-            return true;
+        bool complete = true;
+        for (size_t i = 0; i < topo.num_devices(); ++i) {
+            const std::string probe = std::string(existing) + "/chip" + std::to_string(i) + ".ini";
+            if (::access(probe.c_str(), R_OK) != 0) complete = false;
         }
+        if (complete) return true;
     }
 
     const char* tmp_base = std::getenv("TMPDIR");
@@ -257,12 +258,12 @@ bool VirtualC2cIniDir::setup(const SimTopologyConfig& topo, bool force_override)
         return false;
     }
     dir_path_ = created;
+    owner_pid_ = ::getpid();
 
     const size_t n = topo.num_devices();
     for (size_t i = 0; i < n; ++i) {
         const std::string ini_path = dir_path_ + "/chip" + std::to_string(i) + ".ini";
         std::ofstream ofs(ini_path);
-        if (!ofs.is_open()) continue;
         ofs << "[chip]\n";
         ofs << "device_id = " << i << "\n";
         ofs << "topology = " << topo_name(topo.kind) << "\n";
@@ -275,6 +276,11 @@ bool VirtualC2cIniDir::setup(const SimTopologyConfig& topo, bool force_override)
                 ofs << "link_" << j << "_recv_port = " << static_cast<int>(e.recv_port[0]) << "\n";
             }
         }
+        ofs.close();
+        if (!ofs) {
+            cleanup();
+            return false;
+        }
     }
 
     if (existing) {
@@ -284,7 +290,10 @@ bool VirtualC2cIniDir::setup(const SimTopologyConfig& topo, bool force_override)
         had_prev_env_ = false;
         prev_env_.clear();
     }
-    ::setenv("TPU_C2C_INI_DIR", dir_path_.c_str(), 1);
+    if (::setenv("TPU_C2C_INI_DIR", dir_path_.c_str(), 1) != 0) {
+        cleanup();
+        return false;
+    }
     set_env_ = true;
     return true;
 #else
@@ -296,22 +305,24 @@ bool VirtualC2cIniDir::setup(const SimTopologyConfig& topo, bool force_override)
 
 void VirtualC2cIniDir::cleanup() noexcept {
 #if defined(__linux__) || defined(__unix__)
-    if (set_env_) {
+    const char* current = std::getenv("TPU_C2C_INI_DIR");
+    if (set_env_ && current && dir_path_ == current) {
         if (had_prev_env_) {
             ::setenv("TPU_C2C_INI_DIR", prev_env_.c_str(), 1);
         } else {
             ::unsetenv("TPU_C2C_INI_DIR");
         }
-        set_env_ = false;
     }
-    if (!dir_path_.empty()) {
+    set_env_ = false;
+    // A forked child inherits this object but does not own the parent's files.
+    if (!dir_path_.empty() && owner_pid_ == ::getpid()) {
         for (int i = 0; i < 16; ++i) {
             const std::string p = dir_path_ + "/chip" + std::to_string(i) + ".ini";
             ::unlink(p.c_str());
         }
         ::rmdir(dir_path_.c_str());
-        dir_path_.clear();
     }
+    dir_path_.clear();
 #endif
 }
 

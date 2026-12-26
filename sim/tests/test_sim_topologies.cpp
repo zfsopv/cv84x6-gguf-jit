@@ -1,16 +1,23 @@
 #include "bmlib_runtime.h"
 #include "sim_memory.hpp"
+#include "cv84x6/runtime.hpp"
 #include "sim_topology.hpp"
 #include "test_framework.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
+#include <thread>
 #include <cstring>
+#include <fstream>
+#include <limits>
 #include <vector>
 
 extern "C" {
 int tpuRtSetupTopology();
 int tpuRtGetTopologyV2(cv84x6::sim::SimC2cPortInfoV2Abi** matrix_buf);
 int cv84x6_sim_reset_from_env();
+size_t cv84x6_sim_get_report_json(char*, size_t);
 }
 
 using namespace cv84x6::sim;
@@ -108,6 +115,96 @@ TEST_CASE(topo_single_ep_no_mmap) {
     bm_dev_free(h);
 }
 
+TEST_CASE(ion_ranges_stay_within_the_original_allocation) {
+    configure_topo_env("dual_c2c");
+    bm_handle_t h{}, peer{};
+    ASSERT_EQ(bm_dev_request(&h, 0), BM_SUCCESS);
+    ASSERT_EQ(bm_dev_request(&peer, 1), BM_SUCCESS);
+    bm_device_mem_u64_t a{}, b{}, other{};
+    ASSERT_EQ(bm_malloc_device_byte_u64(h, &a, 13), BM_SUCCESS);
+    ASSERT_EQ(bm_malloc_device_byte_u64(h, &b, 4096), BM_SUCCESS);
+    ASSERT_EQ(bm_malloc_device_byte_u64(peer, &other, 13), BM_SUCCESS);
+    uint8_t v = 42;
+    ASSERT_EQ(bm_memcpy_s2d_partial_offset_u64(h, a, &v, 1, 12), BM_SUCCESS);
+    ASSERT_EQ(bm_memcpy_d2d_byte_u64(h, b, 0, a, 12, 1), BM_SUCCESS);
+    ASSERT_EQ(bm_memcpy_s2d_partial_offset_u64(h, a, &v, 1, 4096), BM_ERR_FAILURE);
+    auto bad_size = a;
+    const uint64_t too_large = 8192;
+    std::memcpy(reinterpret_cast<uint8_t*>(&bad_size) + sizeof(uint64_t), &too_large, sizeof(too_large));
+    ASSERT_EQ(bm_memcpy_s2d_partial_offset_u64(h, bad_size, &v, 1, 4096), BM_ERR_FAILURE);
+    ASSERT_EQ(bm_memcpy_d2s_partial_offset_u64(h, &v, a, 1, 13), BM_ERR_FAILURE);
+    ASSERT_EQ(bm_memcpy_d2d_byte_u64(h, a, 4096, b, 0, 1), BM_ERR_FAILURE);
+    ASSERT_EQ(bm_memcpy_d2d_byte_u64(h, b, 0, b, 0ULL - 4096, 1), BM_ERR_FAILURE);
+    ASSERT_EQ(bm_mem_flush_partial_device_mem_u64(h, &a, 12, 2), BM_ERR_FAILURE);
+    ASSERT_EQ(bm_mem_invalidate_partial_device_mem_u64(h, &a, 13, 1), BM_ERR_FAILURE);
+    ASSERT_EQ(bm_memcpy_s2d_partial_offset_u64(peer, a, &v, 1, 0), BM_ERR_FAILURE);
+    bm_free_device_u64(peer, a);
+    ASSERT_EQ(bm_memcpy_d2s_partial_offset_u64(peer, &v, other, 1, 0), BM_SUCCESS);
+    ASSERT_EQ(v, 0u);
+    bm_free_device_u64(h, a);
+    bm_device_mem_u64_t replacement{};
+    ASSERT_EQ(bm_malloc_device_byte_u64(h, &replacement, 13), BM_SUCCESS);
+    ASSERT_EQ(bm_mem_get_device_addr_u64(a), bm_mem_get_device_addr_u64(replacement));
+    ASSERT_EQ(bm_memcpy_s2d_partial_offset_u64(h, a, &v, 1, 0), BM_ERR_FAILURE);
+    bm_free_device_u64(h, a);
+    ASSERT_EQ(bm_memcpy_s2d_partial_offset_u64(h, replacement, &v, 1, 0), BM_SUCCESS);
+    ASSERT_EQ(bm_set_core_affinity(h, 2, 2), BM_SUCCESS);
+    ASSERT_EQ(bm_set_core_affinity(h, std::numeric_limits<int>::max(), 2), BM_ERR_FAILURE);
+    bm_free_device_u64(h, replacement);
+    bm_free_device_u64(h, b);
+    bm_free_device_u64(peer, other);
+    bm_dev_free(h);
+    bm_dev_free(peer);
+}
+
+TEST_CASE(ion_checked_alignment_history_and_mapping) {
+    VirtualDeviceSpec spec;
+    spec.heaps = {{0, 1ULL << 36, 8192}};
+    VirtualIonPool pool(spec, true);
+    uint64_t addr = 0;
+    uint32_t heap = 0;
+    ASSERT_TRUE(!pool.alloc(std::numeric_limits<uint64_t>::max(), 1, addr, heap));
+    ASSERT_TRUE(pool.alloc(4097, 1, addr, heap));
+    ASSERT_EQ(pool.total_used_bytes(), 8192u);
+    uint64_t va = 0;
+    ASSERT_TRUE(pool.mmap_addr(addr + 4, va));
+    auto* ptr = reinterpret_cast<uint8_t*>(va);
+    ASSERT_EQ(ptr[0], 0xc0u);
+    ASSERT_TRUE(!pool.unmap_vaddr(ptr, 8192));
+    ASSERT_TRUE(pool.unmap_vaddr(ptr, 4093));
+    ASSERT_TRUE(!pool.unmap_vaddr(ptr, 4093));
+    ASSERT_TRUE(pool.free(addr));
+    ASSERT_EQ(pool.total_used_bytes(), 0u);
+    for (auto bad : {VirtualHeapSpec{1, (1ULL << 36) + 4096, 8192},
+                     VirtualHeapSpec{1, UINT64_MAX - 10, 4096},
+                     VirtualHeapSpec{32, 0, 4096}}) {
+        spec.heaps.resize(1);
+        spec.heaps.push_back(bad);
+        bool rejected = false;
+        try { VirtualIonPool invalid(spec); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        ASSERT_TRUE(rejected);
+    }
+}
+
+TEST_CASE(ion_repeat_detection_beyond_inline_history) {
+    VirtualIonPool pool(build_topology_config(SimTopoKind::SingleSoc).devices[0]);
+    uint64_t addr = 0;
+    uint32_t heap = 0;
+    ASSERT_TRUE(pool.alloc(4096, 1, addr, heap));
+    uint8_t v = 1;
+    for (uint32_t i = 0; i < 24; ++i) {
+        bool repeated = true;
+        ASSERT_TRUE(pool.write(addr + i, &v, 1, &repeated) && !repeated);
+        ASSERT_TRUE(pool.read(addr + i, &v, 1, &repeated) && !repeated);
+    }
+    for (uint32_t i = 0; i < 24; ++i) {
+        bool repeated = false;
+        ASSERT_TRUE(pool.flush_range(addr, i, 1, &repeated) && repeated);
+        ASSERT_TRUE(pool.invalidate_range(addr, i, 1, &repeated) && repeated);
+    }
+}
+
 TEST_CASE(topo_dual_c2c_and_dual_pcie) {
     // 1. dual_c2c: bidirectional C2C ports + auto-generated TPU_C2C_INI_DIR
     configure_topo_env("dual_c2c");
@@ -132,6 +229,156 @@ TEST_CASE(topo_dual_c2c_and_dual_pcie) {
     ASSERT_EQ(tpuRtGetTopologyV2(reinterpret_cast<SimC2cPortInfoV2Abi**>(mat.data())), 0);
     ASSERT_EQ(mat[0 * 2 + 1].pcie_link_num, 0u);
     ASSERT_EQ(mat[0 * 2 + 1].send_port[0], -1);
+}
+
+TEST_CASE(topo_invalid_column_cannot_alias_the_next_row) {
+    const auto topo = build_topology_config(SimTopoKind::DualC2c);
+    for (size_t id : {topo.num_devices(), SIZE_MAX}) {
+        bool bad_route = false, bad_port = false;
+        try { (void)topo.route(id, 0); } catch (const std::out_of_range&) { bad_route = true; }
+        try { (void)topo.c2c_entry(0, id); } catch (const std::out_of_range&) { bad_port = true; }
+        ASSERT_TRUE(bad_route && bad_port);
+    }
+}
+
+TEST_CASE(topo_ini_isolation_and_cleanup) {
+    configure_topo_env("single_soc");
+    VirtualC2cIniDir a, b;
+    const auto cfg = build_topology_config(SimTopoKind::DualC2c);
+    ASSERT_TRUE(a.setup(cfg));
+    const auto dir = a.dir_path();
+    ASSERT_TRUE(std::ifstream(dir + "/chip1.ini").good());
+    ASSERT_TRUE(b.setup(cfg, true));
+    ASSERT_TRUE(b.dir_path() != dir);
+    b.cleanup();
+    ASSERT_EQ(std::string(std::getenv("TPU_C2C_INI_DIR")), dir);
+    ::setenv("TPU_C2C_INI_DIR", "external-override", 1);
+    a.cleanup();
+    ASSERT_TRUE(!std::ifstream(dir + "/chip1.ini").good());
+    const char* current = std::getenv("TPU_C2C_INI_DIR");
+    ASSERT_TRUE(current && std::string(current) == "external-override");
+    ::unsetenv("TPU_C2C_INI_DIR");
+}
+
+TEST_CASE(module_tokens_belong_to_one_handle_and_expire) {
+    configure_topo_env("dual_c2c");
+    bm_handle_t a{}, b{};
+    ASSERT_EQ(bm_dev_request(&a, 0), BM_SUCCESS);
+    ASSERT_EQ(bm_dev_request(&b, 1), BM_SUCCESS);
+    const char* name = "sg_api_multi_fullnet";
+    auto m = tpu_kernel_load_module_file_key(a, "fw", "key", 3);
+    ASSERT_TRUE(m != nullptr);
+    ASSERT_EQ(tpu_kernel_get_function(a, m, name), 1);
+    ASSERT_EQ(tpu_kernel_get_function(b, m, name), -1);
+    ASSERT_EQ(tpu_kernel_free_module(b, m), BM_ERR_FAILURE);
+    ASSERT_EQ(tpu_kernel_free_module(a, m), BM_SUCCESS);
+    auto replacement = tpu_kernel_load_module_file_key(a, "fw", "key", 3);
+    ASSERT_TRUE(m != replacement);
+    ASSERT_EQ(tpu_kernel_free_module(a, m), BM_ERR_FAILURE);
+    ASSERT_EQ(tpu_kernel_get_function(a, m, name), -1);
+    bm_dev_free(a);
+    bm_handle_t fresh{};
+    ASSERT_EQ(bm_dev_request(&fresh, 0), BM_SUCCESS);
+    ASSERT_TRUE(fresh != a);
+    ASSERT_EQ(tpu_kernel_get_function(fresh, replacement, name), -1);
+    bm_dev_free(a);
+    ASSERT_EQ(bm_thread_sync_from_core(fresh, 0), BM_SUCCESS);
+    bm_dev_free(fresh);
+    bm_dev_free(b);
+}
+
+TEST_CASE(async_errors_stay_on_the_submitting_handle) {
+    configure_topo_env("single_soc");
+    bm_handle_t first{}, second{};
+    ASSERT_EQ(bm_dev_request(&first, 0), BM_SUCCESS);
+    ASSERT_EQ(bm_dev_request(&second, 0), BM_SUCCESS);
+    cv84x6::MultiFullnetRequest req;
+    // The wire format is valid but the command addresses are unmapped.
+    for (auto& groups : req.cmd_groups) groups.push_back({1, 1, 128, 128});
+    auto buf = cv84x6::build_multi_fullnet_payload(req);
+    ASSERT_EQ(tpu_kernel_launch_from_multi_cores(first, 1, buf.data(), buf.size(), 1, 4), BM_SUCCESS);
+    ASSERT_EQ(bm_thread_sync_from_core(second, 0), BM_SUCCESS);
+    ASSERT_EQ(bm_thread_sync_from_core(first, 0), BM_ERR_FAILURE);
+    ASSERT_EQ(bm_thread_sync_from_core(first, 0), BM_SUCCESS);
+    bm_dev_free(first);
+    bm_dev_free(second);
+}
+
+TEST_CASE(reset_retires_handles_and_interrupts_missing_sccl_peer) {
+    configure_topo_env("dual_c2c");
+    bm_handle_t old{};
+    ASSERT_EQ(bm_dev_request(&old, 0), BM_SUCCESS);
+    cv84x6::MultiFullnetRequest req;
+    req.sccl = {2, 0, 0, 0};
+    req.cdma_cmd_addrs[0] = 4096;
+    req.cdma_cmd_nums[0] = 1;
+    for (auto& groups : req.cmd_groups) groups.push_back({1, 1, 128, 128});
+    bm_device_mem_u64_t mem{};
+    ASSERT_EQ(bm_malloc_device_byte_u64(old, &mem, 16), BM_SUCCESS);
+    req.sccl.chip_map_start = 1;
+    auto invalid = cv84x6::build_multi_fullnet_payload(req);
+    ASSERT_EQ(tpu_kernel_launch_from_multi_cores(old, 1, invalid.data(), invalid.size(), 1, 4), BM_ERR_FAILURE);
+    req.sccl.chip_map_start = 0;
+    auto buf = cv84x6::build_multi_fullnet_payload(req);
+    ASSERT_EQ(tpu_kernel_launch_from_multi_cores(old, 1, buf.data(), buf.size(), 1, 4), BM_SUCCESS);
+    bm_free_device_u64(old, mem);
+    unsigned char value = 42;
+    ASSERT_EQ(bm_memcpy_s2d_partial_offset_u64(old, mem, &value, 1, 0), BM_ERR_FAILURE);
+    bm_free_device_u64(old, mem);
+    std::atomic<bool> started{false};
+    bm_status_t result = BM_SUCCESS;
+    std::thread waiter([&] {
+        started = true;
+        result = bm_thread_sync_from_core(old, 0);
+    });
+    while (!started.load()) std::this_thread::yield();
+    const auto begin = std::chrono::steady_clock::now();
+    const int rc = cv84x6_sim_reset_from_env();
+    waiter.join();
+    ASSERT_EQ(rc, 0);
+    ASSERT_TRUE(std::chrono::steady_clock::now() - begin < std::chrono::seconds(5));
+    ASSERT_EQ(result, BM_ERR_FAILURE);
+    struct bm_misc_info misc{};
+    ASSERT_EQ(bm_get_misc_info(old, &misc), BM_ERR_FAILURE);
+    bm_dev_free(old);
+    bm_handle_t fresh{};
+    ASSERT_EQ(bm_dev_request(&fresh, 0), BM_SUCCESS);
+    ASSERT_EQ(bm_thread_sync_from_core(fresh, 0), BM_SUCCESS);
+    bm_dev_free(fresh);
+}
+
+TEST_CASE(concurrent_runtime_calls_during_reset) {
+    configure_topo_env("single_soc");
+    std::atomic<bool> go{false};
+    std::atomic<int> failures{0};
+    std::vector<std::thread> workers;
+    for (int i = 0; i < 4; ++i) {
+        workers.emplace_back([&, i] {
+            while (!go.load()) std::this_thread::yield();
+            for (int j = 0; j < 100; ++j) {
+                bm_handle_t h{};
+                if (bm_dev_request(&h, 0) != BM_SUCCESS) { ++failures; continue; }
+                bm_device_mem_u64_t mem{};
+                // A reset may retire h between any two calls. A successful
+                // round trip must never access another thread's allocation.
+                uint32_t a = 1 + 100 * i + j, b = 0;
+                if (bm_malloc_device_byte_u64(h, &mem, sizeof(a)) == BM_SUCCESS) {
+                    if (bm_memcpy_s2d_partial_offset_u64(h, mem, &a, sizeof(a), 0) == BM_SUCCESS &&
+                        bm_memcpy_d2s_partial_offset_u64(h, &b, mem, sizeof(b), 0) == BM_SUCCESS &&
+                        b != a) ++failures;
+                    bm_free_device_u64(h, mem);
+                }
+                if (j % 10 == 0 && !cv84x6_sim_get_report_json(nullptr, 0)) ++failures;
+                bm_dev_free(h);
+            }
+        });
+    }
+    go = true;
+    for (int i = 0; i < 10; ++i) {
+        if (cv84x6_sim_reset_from_env() != 0) ++failures;
+    }
+    for (auto& worker : workers) worker.join();
+    ASSERT_EQ(failures.load(), 0);
 }
 
 TEST_CASE(topo_quad_pcie_sw_and_cascade) {

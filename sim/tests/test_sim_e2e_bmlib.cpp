@@ -8,7 +8,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <fstream>
+#include <cstring>
+#include <cerrno>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <vector>
 
 extern "C" {
@@ -26,7 +30,7 @@ namespace {
 void reset_sim(const char* topo, const char* exec_mode, const char* poison = "1") {
     ::setenv("CV84X6_SIM_TOPO", topo, 1);
     ::setenv("CV84X6_SIM_EXEC_MODE", exec_mode, 1);
-    ::setenv("CV84X6_SIM_CUDA", "auto", 1);
+    ::setenv("CV84X6_SIM_CUDA", "auto", 0);
     ::setenv("CV84X6_SIM_CUDA_THRESHOLD", "0", 1);
     ::setenv("CV84X6_SIM_POISON", poison, 1);
     ::unsetenv("TPU_C2C_INI_DIR");
@@ -149,14 +153,31 @@ TEST_CASE(e2e_single_soc_bare_runtime_full_cuda_and_report_cli) {
     ASSERT_TRUE(sum.total_tiu_flops > 0u);
 
     if (!g_report_cli.empty()) {
-        const std::string tmp_json = "/tmp/cv84x6_sim_e2e_report_test.json";
-        {
-            std::ofstream ofs(tmp_json);
-            ofs << jbuf;
-        }
-        const std::string cli_cmd = "\"" + g_report_cli + "\" --json \"" + tmp_json + "\" --lang en > /dev/null";
-        ASSERT_EQ(std::system(cli_cmd.c_str()), 0);
-        std::remove(tmp_json.c_str());
+        char path[] = "sim_report_XXXXXX";
+        int fd = ::mkstemp(path);
+        ASSERT_TRUE(fd >= 0);
+        struct Unlink {
+            const char* path;
+            ~Unlink() { ::unlink(path); }
+        } cleanup{path};
+        const auto n = ::write(fd, jbuf, std::strlen(jbuf));
+        ASSERT_EQ(::close(fd), 0);
+        ASSERT_EQ(n, static_cast<ssize_t>(std::strlen(jbuf)));
+        auto invoke = [&](std::string option, std::string value) {
+            char json[] = "--json";
+            char* argv[] = {g_report_cli.data(), json, path, option.data(), value.data(), nullptr};
+            pid_t pid = -1;
+            ASSERT_EQ(::posix_spawn(&pid, argv[0], nullptr, nullptr, argv, environ), 0);
+            int wstatus = 0;
+            pid_t rc;
+            do { rc = ::waitpid(pid, &wstatus, 0); } while (rc < 0 && errno == EINTR);
+            ASSERT_TRUE(rc == pid && WIFEXITED(wstatus));
+            return WEXITSTATUS(wstatus);
+        };
+        ASSERT_EQ(invoke("--lang", "en"), 0);
+        ASSERT_EQ(invoke("--prefill-tokens", "-1"), 2);
+        ASSERT_EQ(invoke("--decode-tokens", "1x"), 2);
+        if (::access("/dev/full", W_OK) == 0) ASSERT_EQ(invoke("--out-json", "/dev/full"), 1);
     }
 }
 
@@ -207,6 +228,18 @@ TEST_CASE(e2e_dual_c2c_hardware_cdma_allreduce) {
     req0.cdma_cmd_nums[0] = cmd0.cdma().cmd_count();
     req1.cdma_cmd_addrs[0] = cdma1.device_addr();
     req1.cdma_cmd_nums[0] = cmd1.cdma().cmd_count();
+
+    // A bad command on one rank must fail every waiter. The subsequent
+    // valid round on the same handles must not inherit that error.
+    auto bad = req0;
+    bad.cdma_cmd_addrs[0] = 4096;
+    rt0.launch_async(bad);
+    rt1.launch_async(req1);
+    for (auto* rt : {&rt0, &rt1}) {
+        bool failed = false;
+        try { rt->sync(); } catch (const std::runtime_error&) { failed = true; }
+        ASSERT_TRUE(failed);
+    }
 
     grp.parallel_run([&](size_t r) {
         if (r == 0) rt0.launch_sync(req0);
@@ -277,9 +310,11 @@ TEST_CASE(e2e_quad_pcie_sw_ring_and_cascade_mitm_c2c_allreduce) {
         const char* topo;
         C2cTopologyKind expected_kind;
         uint32_t n_elems;
+        bool pairs = false;
     };
     const CaseCfg cases[] = {
         {"quad_pcie_sw",      C2cTopologyKind::QuadSwitch,  4096u},
+        {"quad_pcie_sw",      C2cTopologyKind::QuadSwitch,  128u, true},
         {"quad_pcie_cascade", C2cTopologyKind::QuadCascade, 4096u},
         {"quad_pcie_cascade", C2cTopologyKind::QuadCascade, 2u}, // n_elems < 4 edge fallback
     };
@@ -312,7 +347,8 @@ TEST_CASE(e2e_quad_pcie_sw_ring_and_cascade_mitm_c2c_allreduce) {
             MultiCoreCmdBuffer cmd(kCoreNum, 0u);
             uint16_t msg = 0u;
             uint32_t seq = 0u;
-            emit_c2c_allreduce_bf16_nchip(cmd, 4u, r, grp.c2c_status().topology_kind, 4u, 0ULL, 0ULL, N, msg, seq);
+            if (tc.pairs) emit_c2c_allreduce_bf16_2chip(cmd, 4u, 0ULL, 0ULL, N, msg, seq);
+            else emit_c2c_allreduce_bf16_nchip(cmd, 4u, r, grp.c2c_status().topology_kind, 4u, 0ULL, 0ULL, N, msg, seq);
             cmd.finalize();
 
             ups.push_back(rts[r]->upload_cmd_buffer(cmd));
@@ -322,26 +358,35 @@ TEST_CASE(e2e_quad_pcie_sw_ring_and_cascade_mitm_c2c_allreduce) {
             ups[r].fill_request(reqs[r]);
             reqs[r].inputs.push_back({data_bufs[r].device_addr(), make_tagged_addr(4u, 0ULL),
                                       static_cast<uint32_t>(std::max<size_t>(N * 2u, 64u))});
-            reqs[r].sccl = grp.sccl_info(r);
+            reqs[r].sccl = tc.pairs ? ScclInitInfo{2u, r % 2u, 0u, r & ~1u} : grp.sccl_info(r);
             reqs[r].cdma_cmd_addrs[0] = cdma_bufs[r].device_addr();
             reqs[r].cdma_cmd_nums[0] = cmd.cdma().cmd_count();
         }
 
-        // Launch 2 back-to-back SCCL epochs asynchronously before sync to test barrier re-entry safety
-        for (uint32_t r = 0; r < 4u; ++r) {
-            rts[r]->launch_async(reqs[r]);
-        }
-        for (uint32_t r = 0; r < 4u; ++r) {
-            rts[r]->sync();
+        // Cross the old 16-result ring twice, including multiple outstanding
+        // launches and alternating enqueue order. Repeated sums scale by 4.
+        const unsigned rounds = tc.n_elems < 4 ? 35 : 2;
+        for (unsigned i = 0; i < rounds; ++i) {
+            for (uint32_t k = 0; k < 4u; ++k) {
+                constexpr uint32_t interleaved[] = {0, 2, 1, 3};
+                const auto r = tc.pairs ? interleaved[k] : (k + i) % 4;
+                rts[r]->launch_async(reqs[r]);
+            }
+            if (i % 7 == 6 || i + 1 == rounds) grp.sync_all();
         }
 
         for (uint32_t r = 0; r < 4u; ++r) {
             std::vector<uint16_t> out(N, 0u);
             data_bufs[r].download(out.data(), N * 2u);
             for (uint32_t i = 0; i < N; ++i) {
+                if (tc.pairs) {
+                    const float pair = bf16_to_f32(inputs[r][i]) + bf16_to_f32(inputs[r ^ 1][i]);
+                    ASSERT_EQ(out[i], f32_to_bf16(std::ldexp(pair, rounds - 1)));
+                    continue;
+                }
                 const float exp_f = bf16_to_f32(inputs[0][i]) + bf16_to_f32(inputs[1][i]) +
                                     bf16_to_f32(inputs[2][i]) + bf16_to_f32(inputs[3][i]);
-                ASSERT_NEAR(bf16_to_f32(out[i]), exp_f, 0.05f);
+                ASSERT_EQ(out[i], f32_to_bf16(std::ldexp(exp_f, 2 * (rounds - 1))));
             }
         }
     }
