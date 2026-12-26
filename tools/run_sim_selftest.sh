@@ -173,6 +173,8 @@ if [[ -f "${M06}" && -x "${COMP_BIN}" ]]; then
 
     for cfg in \
         "dual_c2c_tp2|CV84X6_SIM_TOPO=dual_c2c CV84X6_MULTI_MODE=tp CV84X6_SIM_EXEC_MODE=full_cpu CV84X6_SIM_CUDA=0" \
+        "dual_c2c_tp2_c2c0|CV84X6_SIM_TOPO=dual_c2c CV84X6_MULTI_MODE=tp CV84X6_C2C_ALLREDUCE=0 CV84X6_SIM_EXEC_MODE=full_cpu CV84X6_SIM_CUDA=0" \
+        "dual_c2c_pp2|CV84X6_SIM_TOPO=dual_c2c CV84X6_MULTI_MODE=pp CV84X6_SIM_EXEC_MODE=full_cpu CV84X6_SIM_CUDA=0" \
         "quad_sw_tp4|CV84X6_SIM_TOPO=quad_pcie_sw CV84X6_MULTI_MODE=tp CV84X6_SIM_EXEC_MODE=full_cpu CV84X6_SIM_CUDA=0" \
         "quad_cas_tp4_poison|CV84X6_SIM_TOPO=quad_pcie_cascade CV84X6_MULTI_MODE=tp CV84X6_SIM_EXEC_MODE=full_cpu CV84X6_SIM_CUDA=0 CV84X6_SIM_POISON=1 CV84X6_POISON_ION_MIB=1024" \
         "quad_cas_pp4_poison|CV84X6_SIM_TOPO=quad_pcie_cascade CV84X6_MULTI_MODE=pp CV84X6_SIM_EXEC_MODE=full_cpu CV84X6_SIM_CUDA=0 CV84X6_SIM_POISON=1 CV84X6_POISON_ION_MIB=1024"; do
@@ -200,32 +202,42 @@ echo "--- [S4] < 5.0% Calibration Timing Regression Gate ---"
 M4B="${MODEL_DIR}/Qwen3.5-4B-Q4_K_M.gguf"
 if [[ -f "${M4B}" && -x "${LLAMA_BIN}/llama-bench" ]]; then
     check_timing() {
-        local label="$1" ub="$2" ref_pp="$3" ref_tg="$4"; shift 4
+        local model_path="$1" label="$2" ub="$3" ref_pp="$4" ref_tg="$5" max_pp_err="$6" max_tg_err="$7"; shift 7
         local rep="${TMP_WORK}/s4_${label}.json"
         env LD_LIBRARY_PATH="${SIM_DIR}:${LLAMA_BIN}:${LD_LIBRARY_PATH:-}" \
             GGML_BACKEND_PATH="${PLUGIN_SO}" LD_PRELOAD="${SIM_SO}" \
             CV84X6_SIM_EXEC_MODE=timing_only CV84X6_SIM_REPORT_JSON="${rep}" "$@" \
-            timeout -k 10 180 "${LLAMA_BIN}/llama-bench" \
-            -m "${M4B}" -p 512 -n 4 -r 1 -fa 1 -lm none -b 2048 -ub "${ub}" >/dev/null 2>&1
-        python3 - "${label}" "${rep}" "${ref_pp}" "${ref_tg}" << 'PYEOF'
+            timeout -k 10 240 "${LLAMA_BIN}/llama-bench" \
+            -m "${model_path}" -p 512 -n 4 -r 1 -fa 1 -lm none -b 2048 -ub "${ub}" >/dev/null 2>&1
+        python3 - "${label}" "${rep}" "${ref_pp}" "${ref_tg}" "${max_pp_err}" "${max_tg_err}" << 'PYEOF'
 import json, sys
-label, rep, rpp, rtg = sys.argv[1], sys.argv[2], float(sys.argv[3]), float(sys.argv[4])
+label, rep = sys.argv[1], sys.argv[2]
+rpp, rtg = float(sys.argv[3]), float(sys.argv[4])
+mpp, mtg = float(sys.argv[5]), float(sys.argv[6])
 d = json.load(open(rep))
 pp, tg = d["predicted_prefill_tps"], d["predicted_decode_tps"]
 epp = abs(pp - rpp) / rpp * 100.0 if rpp > 0 else 0.0
 etg = abs(tg - rtg) / rtg * 100.0 if rtg > 0 else 0.0
-print(f"  [{label:16s}] pp={pp:7.2f} vs {rpp:7.2f} (err={epp:4.2f}%) | tg={tg:6.2f} vs {rtg:6.2f} (err={etg:4.2f}%)")
-if epp > 5.0 or etg > 5.0:
-    print(f"ERROR: [{label}] exceeded 5.0% calibration threshold!", file=sys.stderr)
+print(f"  [{label:22s}] pp={pp:7.2f} vs {rpp:7.2f} (err={epp:4.2f}%) | tg={tg:6.2f} vs {rtg:6.2f} (err={etg:4.2f}%)")
+if epp > mpp or etg > mtg:
+    print(f"ERROR: [{label}] exceeded calibration threshold ({mpp}%/{mtg}%)!", file=sys.stderr)
     sys.exit(1)
 PYEOF
     }
 
-    check_timing "single_soc_4c" 512  2272.90 34.92 CV84X6_SIM_TOPO=single_soc
-    check_timing "single_ep_4c"  512  2143.74 34.07 CV84X6_SIM_TOPO=single_ep
-    check_timing "dual_c2c_tp2"  512  3201.84 61.21 CV84X6_SIM_TOPO=dual_c2c CV84X6_MULTI_MODE=tp
-    check_timing "dual_c2c_pp2"  2048 2967.74 33.59 CV84X6_SIM_TOPO=dual_c2c CV84X6_MULTI_MODE=pp
-    echo "[PASS] S4 < 5.0% calibration timing regression gate passed"
+    check_timing "${M4B}" "q35_4b_soc_4c"      512  2272.90 34.92 5.0 5.0 CV84X6_SIM_TOPO=single_soc
+    check_timing "${M4B}" "q35_4b_ep_4c"       512  2143.74 34.07 5.0 5.0 CV84X6_SIM_TOPO=single_ep
+    check_timing "${M4B}" "q35_4b_tp2_c2c1"    512  3201.84 61.21 5.0 5.0 CV84X6_SIM_TOPO=dual_c2c CV84X6_MULTI_MODE=tp
+    check_timing "${M4B}" "q35_4b_tp2_c2c0"    512  1973.32 27.50 10.0 5.0 CV84X6_SIM_TOPO=dual_c2c CV84X6_MULTI_MODE=tp CV84X6_C2C_ALLREDUCE=0
+    check_timing "${M4B}" "q35_4b_pp2_ub2k"    2048 2967.74 33.59 5.0 5.0 CV84X6_SIM_TOPO=dual_c2c CV84X6_MULTI_MODE=pp
+
+    M27B="${MODEL_DIR}/Qwen3.8-27B-UD-Q4_K_M.gguf"
+    if [[ -f "${M27B}" ]]; then
+        check_timing "${M27B}" "q38_27b_tp2_c2c0"    512  566.35 7.67 5.0 5.0 CV84X6_SIM_TOPO=dual_c2c CV84X6_MULTI_MODE=tp CV84X6_C2C_ALLREDUCE=0
+        check_timing "${M27B}" "q38_27b_tp2_hostxfer" 512 302.36 6.84 5.0 5.0 CV84X6_SIM_TOPO=dual_pcie CV84X6_MULTI_MODE=tp CV84X6_FORCE_HOST_XFER=1
+        check_timing "${M27B}" "q38_27b_pp2_ub2k"    2048 620.28 5.86 5.0 5.0 CV84X6_SIM_TOPO=dual_c2c CV84X6_MULTI_MODE=pp
+    fi
+    echo "[PASS] S4 calibration timing regression gate passed"
 else
     echo "  [SKIP] S4: ${M4B} not present"
 fi

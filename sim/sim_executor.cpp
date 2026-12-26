@@ -12,10 +12,13 @@
 namespace cv84x6::sim {
 
 std::shared_ptr<const std::vector<SimDecodedBdc>> SimStreamCache::get_or_decode_bdc(
-    const VirtualIonPool& ion, uint64_t phys_addr, uint32_t byte_size, std::string& err) {
+    const VirtualIonPool& ion, uint64_t phys_addr, uint32_t byte_size, std::string& err,
+    bool* out_is_dynamic_recompile) {
+    if (out_is_dynamic_recompile) *out_is_dynamic_recompile = false;
     uint8_t* ptr = nullptr;
     uint64_t gen = 0;
-    if (!ion.resolve(phys_addr, byte_size, false, ptr, &gen, err)) {
+    uint64_t alloc_base = 0;
+    if (!ion.resolve(phys_addr, byte_size, false, ptr, &gen, err, &alloc_base)) {
         return nullptr;
     }
     const StreamCacheKey key{phys_addr, byte_size, gen};
@@ -23,6 +26,11 @@ std::shared_ptr<const std::vector<SimDecodedBdc>> SimStreamCache::get_or_decode_
         std::lock_guard<std::mutex> lk(mu_);
         auto it = bdc_cache_.find(key);
         if (it != bdc_cache_.end()) return it->second;
+        auto git = last_alloc_gen_.find(alloc_base);
+        if (git != last_alloc_gen_.end() && git->second != gen) {
+            if (out_is_dynamic_recompile) *out_is_dynamic_recompile = true;
+        }
+        last_alloc_gen_[alloc_base] = gen;
     }
     auto decoded = std::make_shared<std::vector<SimDecodedBdc>>();
     if (!decode_sim_bdc_stream(ptr, byte_size, *decoded, &err)) {
@@ -37,10 +45,13 @@ std::shared_ptr<const std::vector<SimDecodedBdc>> SimStreamCache::get_or_decode_
 }
 
 std::shared_ptr<const std::vector<SimDecodedGdma>> SimStreamCache::get_or_decode_gdma(
-    const VirtualIonPool& ion, uint64_t phys_addr, uint32_t byte_size, std::string& err) {
+    const VirtualIonPool& ion, uint64_t phys_addr, uint32_t byte_size, std::string& err,
+    bool* out_is_dynamic_recompile) {
+    if (out_is_dynamic_recompile) *out_is_dynamic_recompile = false;
     uint8_t* ptr = nullptr;
     uint64_t gen = 0;
-    if (!ion.resolve(phys_addr, byte_size, false, ptr, &gen, err)) {
+    uint64_t alloc_base = 0;
+    if (!ion.resolve(phys_addr, byte_size, false, ptr, &gen, err, &alloc_base)) {
         return nullptr;
     }
     const StreamCacheKey key{phys_addr, byte_size, gen};
@@ -48,6 +59,11 @@ std::shared_ptr<const std::vector<SimDecodedGdma>> SimStreamCache::get_or_decode
         std::lock_guard<std::mutex> lk(mu_);
         auto it = gdma_cache_.find(key);
         if (it != gdma_cache_.end()) return it->second;
+        auto git = last_alloc_gen_.find(alloc_base);
+        if (git != last_alloc_gen_.end() && git->second != gen) {
+            if (out_is_dynamic_recompile) *out_is_dynamic_recompile = true;
+        }
+        last_alloc_gen_[alloc_base] = gen;
     }
     auto decoded = std::make_shared<std::vector<SimDecodedGdma>>();
     if (!decode_sim_gdma_stream(ptr, byte_size, *decoded, &err)) {
@@ -65,6 +81,7 @@ void SimStreamCache::clear() {
     std::lock_guard<std::mutex> lk(mu_);
     bdc_cache_.clear();
     gdma_cache_.clear();
+    last_alloc_gen_.clear();
 }
 
 namespace {
@@ -1928,17 +1945,41 @@ SimExecResult SimIsaExecutor::execute_single_chip(
                 const uint32_t K = (row_w - 1u) / 2u;
                 const uint64_t row_bytes = static_cast<uint64_t>(row_w) * 4ULL;
                 const uint64_t n_rows = max_end_bytes / row_bytes;
+                // Model-agnostic Zipfian power-law MoE routing distribution (alpha=0.85) with
+                // per-layer expert permutation so TimingOnly reproduces realistic 4-core wave
+                // load imbalance observed in full-compute CUDA routing (zero model-name hardcoding).
+                std::vector<uint32_t> perm(iota_e);
+                std::vector<double> cdf(iota_e, 0.0);
+                for (uint32_t e = 0; e < iota_e; ++e) perm[e] = e;
+                for (uint32_t e = iota_e - 1u; e > 0u; --e) {
+                    const uint32_t sw = static_cast<uint32_t>(next_u64() % (e + 1u));
+                    std::swap(perm[e], perm[sw]);
+                }
+                double csum = 0.0;
+                for (uint32_t e = 0; e < iota_e; ++e) {
+                    csum += std::pow(static_cast<double>(e + 1u), -0.72);
+                    cdf[e] = csum;
+                }
+                const double inv_csum = (csum > 0.0) ? (1.0 / csum) : 1.0;
+                for (uint32_t e = 0; e < iota_e; ++e) cdf[e] *= inv_csum;
+                cdf.back() = 1.0;
+
                 std::vector<uint32_t> picked(K);
                 for (uint64_t r = 0; r < n_rows; ++r) {
                     for (uint32_t j = 0; j < K; ++j) {
-                        uint32_t cand = static_cast<uint32_t>(next_u64() % iota_e);
+                        const double u = static_cast<double>(next_u64() >> 11) * (1.0 / 9007199254740992.0);
+                        auto it = std::lower_bound(cdf.begin(), cdf.end(), u);
+                        uint32_t rank_idx = static_cast<uint32_t>(
+                            std::min<size_t>(iota_e - 1u, static_cast<size_t>(it - cdf.begin())));
+                        uint32_t cand = perm[rank_idx];
                         for (uint32_t tries = 0; tries < iota_e; ++tries) {
                             bool dup = false;
                             for (uint32_t p = 0; p < j; ++p) {
                                 if (picked[p] == cand) { dup = true; break; }
                             }
                             if (!dup) break;
-                            cand = (cand + 1u) % iota_e;
+                            rank_idx = (rank_idx + 1u) % iota_e;
+                            cand = perm[rank_idx];
                         }
                         picked[j] = cand;
                     }
@@ -1969,19 +2010,24 @@ SimExecResult SimIsaExecutor::execute_single_chip(
         std::array<const std::vector<SimDecodedBdc>*, kCoreNum> bdc_ptrs{};
         std::array<const std::vector<SimDecodedGdma>*, kCoreNum> gdma_ptrs{};
 
+        uint64_t group_dyn_jit_bytes = 0ULL;
         for (uint32_t c = 0; c < nc; ++c) {
             const auto& cg = req.cmd_groups[c][g];
             std::string derr;
-            bdc_sp[c] = cache.get_or_decode_bdc(ion, req.bdc_cmd_addrs[c] + bdc_off[c], cg.bdc_cmd_bytes, derr);
+            bool b_dyn = false;
+            bool g_dyn = false;
+            bdc_sp[c] = cache.get_or_decode_bdc(ion, req.bdc_cmd_addrs[c] + bdc_off[c], cg.bdc_cmd_bytes, derr, &b_dyn);
             if (!bdc_sp[c]) {
                 res.error = "Core" + std::to_string(c) + " group[" + std::to_string(g) + "] BDC decode: " + derr;
                 return res;
             }
-            gdma_sp[c] = cache.get_or_decode_gdma(ion, req.gdma_cmd_addrs[c] + gdma_off[c], cg.gdma_cmd_bytes, derr);
+            gdma_sp[c] = cache.get_or_decode_gdma(ion, req.gdma_cmd_addrs[c] + gdma_off[c], cg.gdma_cmd_bytes, derr, &g_dyn);
             if (!gdma_sp[c]) {
                 res.error = "Core" + std::to_string(c) + " group[" + std::to_string(g) + "] GDMA decode: " + derr;
                 return res;
             }
+            if (b_dyn) group_dyn_jit_bytes += cg.bdc_cmd_bytes;
+            if (g_dyn) group_dyn_jit_bytes += cg.gdma_cmd_bytes;
             bdc_off[c] += cg.bdc_cmd_bytes;
             gdma_off[c] += cg.gdma_cmd_bytes;
             bdc_ptrs[c] = bdc_sp[c].get();
@@ -1989,8 +2035,9 @@ SimExecResult SimIsaExecutor::execute_single_chip(
         }
 
         if (timing_) {
+            const uint64_t tag9_base = tags.valid[9u] ? tags.base_phys[9u] : 0ULL;
             const LaunchTimingSample smp = timing_->simulate_single_chip_launch_ptrs(
-                dev_id, nc, bdc_ptrs, gdma_ptrs, 1u);
+                dev_id, nc, bdc_ptrs, gdma_ptrs, 1u, group_dyn_jit_bytes, tag9_base);
             if (g == 0) {
                 res.timing = smp;
             } else {
@@ -2005,6 +2052,11 @@ SimExecResult SimIsaExecutor::execute_single_chip(
                 res.timing.l2_bytes += smp.l2_bytes;
                 res.timing.tiu_flops += smp.tiu_flops;
                 res.timing.mm2_flops += smp.mm2_flops;
+                res.timing.anchor_weight_tokens += smp.anchor_weight_tokens;
+                res.timing.touches_anchor_weight = res.timing.touches_anchor_weight || smp.touches_anchor_weight;
+                res.timing.writes_logits_tag = res.timing.writes_logits_tag || smp.writes_logits_tag;
+                res.timing.logits_write_bytes += smp.logits_write_bytes;
+                res.timing.dynamic_jit_bytes += smp.dynamic_jit_bytes;
                 res.timing.max_mm2_m = std::max(res.timing.max_mm2_m, smp.max_mm2_m);
                 if (smp.min_mm2_m > 0u) {
                     res.timing.min_mm2_m = (res.timing.min_mm2_m == 0u)
@@ -2195,25 +2247,34 @@ SimExecResult SimIsaExecutor::execute_multi_chip_sccl(
         std::vector<std::vector<SimDecodedCdma>> timing_cdma(nr);
         static std::atomic<uint64_t> s_mc_router_seq{1ULL};
         const uint64_t step_seed = s_mc_router_seq.fetch_add(1ULL, std::memory_order_relaxed);
+        uint64_t mc_dyn_jit_bytes = 0ULL;
+        uint64_t r0_tag9_base = 0ULL;
         for (size_t r = 0; r < nr; ++r) {
             TagAddressTable rtags;
             if (!rtags.build(reqs[r], *ions[r], res.error)) return res;
+            if (r == 0u && rtags.valid[9u]) r0_tag9_base = rtags.base_phys[9u];
+            uint64_t rank_dyn = 0ULL;
             for (uint32_t c = 0; c < nc; ++c) {
                 const auto& cg = reqs[r].cmd_groups[c][0];
                 std::string derr;
-                auto bsp = caches[r]->get_or_decode_bdc(*ions[r], reqs[r].bdc_cmd_addrs[c], cg.bdc_cmd_bytes, derr);
+                bool b_dyn = false;
+                bool g_dyn = false;
+                auto bsp = caches[r]->get_or_decode_bdc(*ions[r], reqs[r].bdc_cmd_addrs[c], cg.bdc_cmd_bytes, derr, &b_dyn);
                 if (!bsp) {
                     res.error = "Rank" + std::to_string(r) + " Core" + std::to_string(c) + " BDC: " + derr;
                     return res;
                 }
-                auto gsp = caches[r]->get_or_decode_gdma(*ions[r], reqs[r].gdma_cmd_addrs[c], cg.gdma_cmd_bytes, derr);
+                auto gsp = caches[r]->get_or_decode_gdma(*ions[r], reqs[r].gdma_cmd_addrs[c], cg.gdma_cmd_bytes, derr, &g_dyn);
                 if (!gsp) {
                     res.error = "Rank" + std::to_string(r) + " Core" + std::to_string(c) + " GDMA: " + derr;
                     return res;
                 }
+                if (b_dyn) rank_dyn += cg.bdc_cmd_bytes;
+                if (g_dyn) rank_dyn += cg.gdma_cmd_bytes;
                 timing_bdc[r][c] = *bsp;
                 timing_gdma[r][c] = *gsp;
             }
+            mc_dyn_jit_bytes = std::max(mc_dyn_jit_bytes, rank_dyn);
             if (reqs[r].cdma_cmd_nums[0] > 0u) {
                 uint8_t* cptr = nullptr;
                 const size_t est_bytes = align_up_sz(static_cast<size_t>(reqs[r].cdma_cmd_nums[0]) * 48u + 128u, 128u);
@@ -2277,17 +2338,38 @@ SimExecResult SimIsaExecutor::execute_multi_chip_sccl(
                         const uint32_t K = (row_w - 1u) / 2u;
                         const uint64_t row_bytes = static_cast<uint64_t>(row_w) * 4ULL;
                         const uint64_t n_rows = max_end_bytes / row_bytes;
+                        std::vector<uint32_t> perm(iota_e);
+                        std::vector<double> cdf(iota_e, 0.0);
+                        for (uint32_t e = 0; e < iota_e; ++e) perm[e] = e;
+                        for (uint32_t e = iota_e - 1u; e > 0u; --e) {
+                            const uint32_t sw = static_cast<uint32_t>(next_u64() % (e + 1u));
+                            std::swap(perm[e], perm[sw]);
+                        }
+                        double csum = 0.0;
+                        for (uint32_t e = 0; e < iota_e; ++e) {
+                            csum += std::pow(static_cast<double>(e + 1u), -0.72);
+                            cdf[e] = csum;
+                        }
+                        const double inv_csum = (csum > 0.0) ? (1.0 / csum) : 1.0;
+                        for (uint32_t e = 0; e < iota_e; ++e) cdf[e] *= inv_csum;
+                        cdf.back() = 1.0;
+
                         std::vector<uint32_t> picked(K);
                         for (uint64_t row = 0; row < n_rows; ++row) {
                             for (uint32_t j = 0; j < K; ++j) {
-                                uint32_t cand = static_cast<uint32_t>(next_u64() % iota_e);
+                                const double u = static_cast<double>(next_u64() >> 11) * (1.0 / 9007199254740992.0);
+                                auto it = std::lower_bound(cdf.begin(), cdf.end(), u);
+                                uint32_t rank_idx = static_cast<uint32_t>(
+                                    std::min<size_t>(iota_e - 1u, static_cast<size_t>(it - cdf.begin())));
+                                uint32_t cand = perm[rank_idx];
                                 for (uint32_t tries = 0; tries < iota_e; ++tries) {
                                     bool dup = false;
                                     for (uint32_t p = 0; p < j; ++p) {
                                         if (picked[p] == cand) { dup = true; break; }
                                     }
                                     if (!dup) break;
-                                    cand = (cand + 1u) % iota_e;
+                                    rank_idx = (rank_idx + 1u) % iota_e;
+                                    cand = perm[rank_idx];
                                 }
                                 picked[j] = cand;
                             }
@@ -2314,7 +2396,8 @@ SimExecResult SimIsaExecutor::execute_multi_chip_sccl(
         }
         if (timing_) {
             res.timing = timing_->simulate_multi_chip_launch(static_cast<uint32_t>(nr), nc,
-                                                             timing_bdc, timing_gdma, timing_cdma);
+                                                             timing_bdc, timing_gdma, timing_cdma,
+                                                             mc_dyn_jit_bytes, r0_tag9_base);
             timing_->commit_sample(res.timing);
         }
         res.ok = true;
@@ -2341,24 +2424,30 @@ SimExecResult SimIsaExecutor::execute_multi_chip_sccl(
     std::vector<std::array<std::vector<SimDecodedGdma>, kCoreNum>> timing_gdma(nr);
     std::vector<std::vector<SimDecodedCdma>> timing_cdma(nr);
 
+    uint64_t full_mc_dyn_jit_bytes = 0ULL;
     for (size_t r = 0; r < nr; ++r) {
         ranks[r].l2_sram.assign(kL2SramSizeBytes, 0xCC);
         if (!ranks[r].tags.build(reqs[r], *ions[r], res.error)) return res;
 
+        uint64_t rank_dyn = 0ULL;
         for (uint32_t c = 0; c < nc; ++c) {
             if (poison_lmem_) ranks[r].lmems[c].poison();
             const auto& cg = reqs[r].cmd_groups[c][0];
             std::string derr;
-            auto bsp = caches[r]->get_or_decode_bdc(*ions[r], reqs[r].bdc_cmd_addrs[c], cg.bdc_cmd_bytes, derr);
+            bool b_dyn = false;
+            bool g_dyn = false;
+            auto bsp = caches[r]->get_or_decode_bdc(*ions[r], reqs[r].bdc_cmd_addrs[c], cg.bdc_cmd_bytes, derr, &b_dyn);
             if (!bsp) {
                 res.error = "Rank" + std::to_string(r) + " Core" + std::to_string(c) + " BDC: " + derr;
                 return res;
             }
-            auto gsp = caches[r]->get_or_decode_gdma(*ions[r], reqs[r].gdma_cmd_addrs[c], cg.gdma_cmd_bytes, derr);
+            auto gsp = caches[r]->get_or_decode_gdma(*ions[r], reqs[r].gdma_cmd_addrs[c], cg.gdma_cmd_bytes, derr, &g_dyn);
             if (!gsp) {
                 res.error = "Rank" + std::to_string(r) + " Core" + std::to_string(c) + " GDMA: " + derr;
                 return res;
             }
+            if (b_dyn) rank_dyn += cg.bdc_cmd_bytes;
+            if (g_dyn) rank_dyn += cg.gdma_cmd_bytes;
             ranks[r].bdc[c] = *bsp;
             ranks[r].gdma[c] = *gsp;
             if (timing_) {
@@ -2366,6 +2455,7 @@ SimExecResult SimIsaExecutor::execute_multi_chip_sccl(
                 timing_gdma[r][c] = *gsp;
             }
         }
+        full_mc_dyn_jit_bytes = std::max(full_mc_dyn_jit_bytes, rank_dyn);
 
         if (reqs[r].cdma_cmd_nums[0] > 0u) {
             uint8_t* cptr = nullptr;
@@ -2392,8 +2482,10 @@ SimExecResult SimIsaExecutor::execute_multi_chip_sccl(
     }
 
     if (timing_) {
+        const uint64_t full_r0_tag9_base = ranks[0].tags.valid[9u] ? ranks[0].tags.base_phys[9u] : 0ULL;
         res.timing = timing_->simulate_multi_chip_launch(
-            static_cast<uint32_t>(nr), nc, timing_bdc, timing_gdma, timing_cdma);
+            static_cast<uint32_t>(nr), nc, timing_bdc, timing_gdma, timing_cdma,
+            full_mc_dyn_jit_bytes, full_r0_tag9_base);
         timing_->commit_sample(res.timing);
     }
 

@@ -315,6 +315,8 @@ struct LaunchAndHostProfile {
     double serialize_fullnet_us = 0.33;       // build_multi_fullnet_payload_into (1 KiB)
     double host_bf16_add_rw_gbs = 2.95;       // Single-thread NEON bf16_add_inplace (2R+1W GB/s)
     double host_logits_argmax_ns_per_elem = 3.50; // 248320 vocab BF16->FP32 + argmax = 870 us
+    double host_dynamic_jit_ns_per_byte = 0.25;   // ARM A55 dynamic BDC/GDMA emit + routing + flush (~0.58 cyc/B)
+    double host_cpu_prep_ns_per_byte = 1.60;      // ARM A55 host input/RoPE/mask/PLE generation (~3.7 cyc/B)
     double host_graph_dispatch_us_per_layer = 3.8; // Non-overlapped host prep/dispatch per layer (us)
     double host_decode_step_fixed_us = 140.0; // Non-overlapped GGML host graph build + sampling per token
 
