@@ -11,6 +11,7 @@ struct LlmEmbeddings {
     GgmlType embd_gt{};
     bool use_fused_get_rows = false;
     const int32_t* tok_ids_ptr = nullptr;
+    std::vector<std::vector<uint16_t>> deepstack_bf16;
 
     bool prepare(BackendContext& ctx, const MatchedLlmGraph& g);
 };

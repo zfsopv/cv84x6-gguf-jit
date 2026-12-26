@@ -97,6 +97,7 @@ bool SegmentRun::adaln() {
                     sc_f.resize(mod_elems);
                     download_bf16_from_ion(pool.resident_ion(), sc_res_off, sc_f.data(), mod_elems, mmap);
                 } else {
+                    pool.prepare_cpu_read(seg.adaln_scale);
                     sc_f = fetch_tensor_as_f32_flat(seg.adaln_scale);
                 }
                 stage_f32_to_ion(aux_ion, aux_base + cfg.offset_scale, sc_f.data(), mod_elems, mmap);
@@ -106,6 +107,7 @@ bool SegmentRun::adaln() {
                         sh_f.resize(mod_elems);
                         download_bf16_from_ion(pool.resident_ion(), sh_res_off, sh_f.data(), mod_elems, mmap);
                     } else {
+                        pool.prepare_cpu_read(seg.adaln_shift);
                         sh_f = fetch_tensor_as_f32_flat(seg.adaln_shift);
                     }
                     stage_f32_to_ion(aux_ion, aux_base + cfg.offset_shift, sh_f.data(), mod_elems, mmap);
@@ -191,6 +193,7 @@ bool SegmentRun::gated_residual() {
         if (!st.get_or_stage_static_f32(*rt, seg.gres_gate, g_elems, mmap, gate_aux_dev_addr)) {
             pool.prepare_cpu_read(seg.gres_gate);
             const uint64_t aux_base = pool.alloc_aux(g_elems * sizeof(float));
+            pool.prepare_cpu_read(seg.gres_gate);
             upload_f32_to_ion(pool.aux_ion(), aux_base, fetch_tensor_as_f32_flat(seg.gres_gate).data(), g_elems, mmap);
             gate_aux_dev_addr = pool.aux_ion().device_addr() + aux_base;
         }
@@ -257,10 +260,13 @@ bool SegmentRun::attention() {
     uint64_t off_q_shd = 0, off_k_shd = 0, off_v_shd = 0;
     const size_t q_b_elems = static_cast<size_t>(S_q) * H_q * D;
     const size_t kv_b_elems = static_cast<size_t>(S_kv) * H_kv * D;
+    const bool v_in_res = seg.attn_direct_token_major || seg.attn_v_is_token_major;
     if (!seg.attn_direct_token_major) {
         off_q_shd = soff; soff += align_up_sz(static_cast<size_t>(B) * q_b_elems * 2u, 256u);
         off_k_shd = soff; soff += align_up_sz(static_cast<size_t>(B) * kv_b_elems * 2u, 256u);
-        off_v_shd = soff; soff += align_up_sz(static_cast<size_t>(B) * kv_b_elems * 2u, 256u);
+        if (!v_in_res) {
+            off_v_shd = soff; soff += align_up_sz(static_cast<size_t>(B) * kv_b_elems * 2u, 256u);
+        }
     }
     const uint64_t off_k_scratch = soff; soff += sp_max.k_scratch_bytes;
     const uint64_t off_v_scratch = soff; soff += sp_max.v_scratch_bytes;
@@ -333,7 +339,7 @@ bool SegmentRun::attention() {
         tpk = hash_mix(tpk, (static_cast<uint64_t>(B) << 48) | (static_cast<uint64_t>(H_q) << 32) |
                                 (static_cast<uint64_t>(H_kv) << 16) | D);
         tpk = hash_mix(tpk, (static_cast<uint64_t>(S_q) << 32) | S_kv);
-        tpk = hash_mix(tpk, qr | (kr << 8) | (vr << 16));
+        tpk = hash_mix(tpk, qr | (kr << 8) | ((v_in_res ? 0ULL : vr) << 16) | (v_in_res ? (1ULL << 24) : 0ULL));
         auto& tprog = st.get_or_build_program(*rt, tpk, mmap, [&](MultiCoreCmdBuffer& cmd) {
             TransposeHsdConfig t;
             t.B = B; t.H = H_q; t.S = S_q; t.D = D; t.hsd_to_shd = true;
@@ -342,16 +348,21 @@ bool SegmentRun::attention() {
             emit_transpose_hsd_4core(cmd, t);
             t.H = H_kv; t.S = S_kv;
             t.tag_in = kTagSdIn2; t.offset_in = kr; t.offset_out = off_k_shd;
+            t.emit_end_barrier = v_in_res;
             emit_transpose_hsd_4core(cmd, t);
-            t.tag_in = kTagSdIn3; t.offset_in = vr; t.offset_out = off_v_shd;
-            t.emit_end_barrier = true;
-            emit_transpose_hsd_4core(cmd, t);
+            if (!v_in_res) {
+                t.tag_in = kTagSdIn3; t.offset_in = vr; t.offset_out = off_v_shd;
+                t.emit_end_barrier = true;
+                emit_transpose_hsd_4core(cmd, t);
+            }
         });
         MultiFullnetRequest& req = ctx.launch_req;
         req.reset_keep_capacity();
         req.inputs.push_back({pool.resident_ion().device_addr() + qb, make_tagged_addr(kTagSdIn, 0), 0});
         req.inputs.push_back({pool.resident_ion().device_addr() + kb, make_tagged_addr(kTagSdIn2, 0), 0});
-        req.inputs.push_back({pool.resident_ion().device_addr() + vb, make_tagged_addr(kTagSdIn3, 0), 0});
+        if (!v_in_res) {
+            req.inputs.push_back({pool.resident_ion().device_addr() + vb, make_tagged_addr(kTagSdIn3, 0), 0});
+        }
         req.outputs.push_back({scratch.device_addr(), make_tagged_addr(kTagSdScratch, 0), 0});
         tprog.fill_request(req);
         rt->launch_async(req);
@@ -378,7 +389,7 @@ bool SegmentRun::attention() {
         const uint64_t kb_abs = seg.attn_direct_token_major
                                     ? (k_off + static_cast<uint64_t>(b) * S_kv * k_stride * 2ULL + k_col_b)
                                     : (off_k_shd + static_cast<uint64_t>(b) * kv_b_elems * 2ULL);
-        const uint64_t vb_abs = seg.attn_direct_token_major
+        const uint64_t vb_abs = v_in_res
                                     ? (v_off + static_cast<uint64_t>(b) * S_kv * v_stride * 2ULL + v_col_b)
                                     : (off_v_shd + static_cast<uint64_t>(b) * kv_b_elems * 2ULL);
         const uint64_t kb_base = kb_abs & ~255ULL, kb_rem = kb_abs & 255ULL;
@@ -488,7 +499,7 @@ bool SegmentRun::attention() {
 
             const uint64_t q_dev = (seg.attn_direct_token_major ? pool.resident_ion().device_addr() : scratch.device_addr()) + qb_base;
             const uint64_t k_dev = (seg.attn_direct_token_major ? pool.resident_ion().device_addr() : scratch.device_addr()) + kb_base;
-            const uint64_t v_dev = (seg.attn_direct_token_major ? pool.resident_ion().device_addr() : scratch.device_addr()) + vb_base;
+            const uint64_t v_dev = (v_in_res ? pool.resident_ion().device_addr() : scratch.device_addr()) + vb_base;
 
             MultiFullnetRequest& req = ctx.launch_req;
             req.reset_keep_capacity();

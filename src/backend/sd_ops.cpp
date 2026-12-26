@@ -135,6 +135,8 @@ bool SegmentRun::norm() {
             b_off = 0;
         }
         if (!cached) {
+            if (need_w) pool.prepare_cpu_read(seg.norm_w);
+            if (need_b) pool.prepare_cpu_read(seg.norm_b);
             uint64_t aoff = 0;
             if (need_w) aoff += align_up_sz(H * sizeof(float), 256u);
             if (need_b) { b_off = aoff; aoff += align_up_sz(H * sizeof(float), 256u); }
@@ -571,6 +573,7 @@ bool SegmentRun::fused_dual_linear_glu(bool with_adaln) {
                         sc_f.resize(mod_elems);
                         download_bf16_from_ion(pool.resident_ion(), sc_res_off, sc_f.data(), mod_elems, mmap);
                     } else {
+                        pool.prepare_cpu_read(seg.adaln_scale);
                         sc_f = fetch_tensor_as_f32_flat(seg.adaln_scale);
                     }
                     stage_f32_to_ion(aux_ion, ab + acfg.offset_scale, sc_f.data(), mod_elems, mmap);
@@ -580,6 +583,7 @@ bool SegmentRun::fused_dual_linear_glu(bool with_adaln) {
                             sh_f.resize(mod_elems);
                             download_bf16_from_ion(pool.resident_ion(), sh_res_off, sh_f.data(), mod_elems, mmap);
                         } else {
+                            pool.prepare_cpu_read(seg.adaln_shift);
                             sh_f = fetch_tensor_as_f32_flat(seg.adaln_shift);
                         }
                         stage_f32_to_ion(aux_ion, ab + acfg.offset_shift, sh_f.data(), mod_elems, mmap);
@@ -975,13 +979,13 @@ bool SegmentRun::fused_adaln_linear() {
                 if (sc_is_res) {
                     pool.sync_npu(); sc_f.resize(mod_elems);
                     download_bf16_from_ion(pool.resident_ion(), sc_res_off, sc_f.data(), mod_elems, mmap);
-                } else sc_f = fetch_tensor_as_f32_flat(seg.adaln_scale);
+                } else { pool.prepare_cpu_read(seg.adaln_scale); sc_f = fetch_tensor_as_f32_flat(seg.adaln_scale); }
                 stage_f32_to_ion(aux_ion, aux_base + acfg.offset_scale, sc_f.data(), mod_elems, mmap);
                 if (acfg.has_shift) {
                     if (sh_is_res) {
                         pool.sync_npu(); sh_f.resize(mod_elems);
                         download_bf16_from_ion(pool.resident_ion(), sh_res_off, sh_f.data(), mod_elems, mmap);
-                    } else sh_f = fetch_tensor_as_f32_flat(seg.adaln_shift);
+                    } else { pool.prepare_cpu_read(seg.adaln_shift); sh_f = fetch_tensor_as_f32_flat(seg.adaln_shift); }
                     stage_f32_to_ion(aux_ion, aux_base + acfg.offset_shift, sh_f.data(), mod_elems, mmap);
                 }
             }
@@ -1124,6 +1128,8 @@ bool SegmentRun::fused_linear_norm_gated_res() {
         }
         if (!cached) {
             const uint64_t aux_base = pool.alloc_aux(static_cast<size_t>(aoff));
+            if (seg.norm_w) pool.prepare_cpu_read(seg.norm_w);
+            if (!gate_resident) pool.prepare_cpu_read(seg.gres_gate);
             if (seg.norm_w) stage_f32_to_ion(pool.aux_ion(), aux_base + nw_off, fetch_tensor_as_f32_flat(seg.norm_w).data(), N_out, mmap);
             if (!gate_resident) stage_f32_to_ion(pool.aux_ion(), aux_base + g_aux_off, fetch_tensor_as_f32_flat(seg.gres_gate).data(), g_elems, mmap);
             if (mmap && pool.aux_ion().is_mapped()) pool.aux_ion().flush(static_cast<size_t>(aux_base), static_cast<size_t>(aoff));
@@ -1260,6 +1266,9 @@ bool SegmentRun::fused_norm_linear(bool with_glu) {
             if (has_nb) { nb_off = aoff; aoff += align_up_sz(K * sizeof(float), 256u); }
             if (has_bias) { bias_off = aoff; aoff += align_up_sz(N_proj * sizeof(float), 256u); }
             const uint64_t ab = pool.alloc_aux(static_cast<size_t>(aoff));
+            if (has_nw) pool.prepare_cpu_read(seg.norm_w);
+            if (has_nb) pool.prepare_cpu_read(seg.norm_b);
+            if (has_bias) pool.prepare_cpu_read(seg.bias);
             if (has_nw) stage_f32_to_ion(pool.aux_ion(), ab + nw_off, fetch_tensor_as_f32_flat(seg.norm_w).data(), K, mmap);
             if (has_nb) stage_f32_to_ion(pool.aux_ion(), ab + nb_off, fetch_tensor_as_f32_flat(seg.norm_b).data(), K, mmap);
             if (has_bias) stage_f32_to_ion(pool.aux_ion(), ab + bias_off, fetch_tensor_as_f32_flat(seg.bias).data(), N_proj, mmap);
@@ -1436,6 +1445,8 @@ bool SegmentRun::fused_linear_gated_res() {
             if (has_bias) { bias_off = aoff; aoff += align_up_sz(N_out * sizeof(float), 256u); }
             if (!gate_resident) { gate_aux_off = aoff; aoff += align_up_sz(g_elems * sizeof(float), 256u); }
             const uint64_t ab = pool.alloc_aux(static_cast<size_t>(aoff));
+            if (has_bias) pool.prepare_cpu_read(seg.bias);
+            if (!gate_resident) pool.prepare_cpu_read(seg.gres_gate);
             if (has_bias) stage_f32_to_ion(pool.aux_ion(), ab + bias_off, fetch_tensor_as_f32_flat(seg.bias).data(), N_out, mmap);
             if (!gate_resident) stage_f32_to_ion(pool.aux_ion(), ab + gate_aux_off, fetch_tensor_as_f32_flat(seg.gres_gate).data(), g_elems, mmap);
             if (mmap && pool.aux_ion().is_mapped()) pool.aux_ion().flush(static_cast<size_t>(ab), static_cast<size_t>(aoff));
@@ -1622,13 +1633,13 @@ bool SegmentRun::fused_adaln_linear_glu() {
                 if (sc_is_res) {
                     pool.sync_npu(); sc_f.resize(mod_elems);
                     download_bf16_from_ion(pool.resident_ion(), sc_res_off, sc_f.data(), mod_elems, mmap);
-                } else sc_f = fetch_tensor_as_f32_flat(seg.adaln_scale);
+                } else { pool.prepare_cpu_read(seg.adaln_scale); sc_f = fetch_tensor_as_f32_flat(seg.adaln_scale); }
                 stage_f32_to_ion(aux_ion, ab + acfg.offset_scale, sc_f.data(), mod_elems, mmap);
                 if (acfg.has_shift) {
                     if (sh_is_res) {
                         pool.sync_npu(); sh_f.resize(mod_elems);
                         download_bf16_from_ion(pool.resident_ion(), sh_res_off, sh_f.data(), mod_elems, mmap);
-                    } else sh_f = fetch_tensor_as_f32_flat(seg.adaln_shift);
+                    } else { pool.prepare_cpu_read(seg.adaln_shift); sh_f = fetch_tensor_as_f32_flat(seg.adaln_shift); }
                     stage_f32_to_ion(aux_ion, ab + acfg.offset_shift, sh_f.data(), mod_elems, mmap);
                 }
             }

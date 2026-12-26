@@ -10,8 +10,8 @@ namespace cv84x6::backend::sd_exec {
 bool SegmentRun::conv() {
     const uint32_t IW = static_cast<uint32_t>(seg.input->ne[0]);
     const uint32_t IH = static_cast<uint32_t>(seg.input->ne[1]);
-    const uint32_t IC = static_cast<uint32_t>(seg.input->ne[2]);
-    const uint32_t N = static_cast<uint32_t>(seg.input->ne[3]);
+    const uint32_t IC = seg.conv_ic ? seg.conv_ic : static_cast<uint32_t>(seg.input->ne[2]);
+    const uint32_t N = seg.conv_n ? seg.conv_n : static_cast<uint32_t>(seg.input->ne[3]);
     const uint32_t KW = static_cast<uint32_t>(seg.weight->ne[0]);
     const uint32_t KH = static_cast<uint32_t>(seg.weight->ne[1]);
     const uint32_t OC = static_cast<uint32_t>(seg.weight->ne[3]);
@@ -27,8 +27,8 @@ bool SegmentRun::conv() {
     cfg.N = N; cfg.IC = IC; cfg.IH = IH; cfg.IW = IW;
     cfg.OC = OC; cfg.KH = KH; cfg.KW = KW;
     cfg.stride_h = seg.sh; cfg.stride_w = seg.sw;
-    cfg.pad_top = cfg.pad_bottom = seg.ph;
-    cfg.pad_left = cfg.pad_right = seg.pw;
+    cfg.pad_top = seg.pt; cfg.pad_bottom = seg.pb;
+    cfg.pad_left = seg.pl; cfg.pad_right = seg.pr;
     cfg.dil_h = seg.dh; cfg.dil_w = seg.dw;
     cfg.input_is_nchw = true;
     cfg.output_is_nchw = true;
@@ -76,8 +76,9 @@ bool SegmentRun::conv() {
     pk = hash_mix(pk, (static_cast<uint64_t>(N) << 48) | (static_cast<uint64_t>(IC) << 32) |
                           (static_cast<uint64_t>(IH) << 16) | IW);
     pk = hash_mix(pk, (static_cast<uint64_t>(OC) << 32) | (static_cast<uint64_t>(KH) << 16) | KW);
-    pk = hash_mix(pk, (static_cast<uint64_t>(cfg.stride_h) << 24) | (static_cast<uint64_t>(cfg.stride_w) << 16) |
-                          (static_cast<uint64_t>(cfg.pad_top) << 8) | cfg.pad_left);
+    pk = hash_mix(pk, (static_cast<uint64_t>(cfg.stride_h) << 40) | (static_cast<uint64_t>(cfg.stride_w) << 32) |
+                          (static_cast<uint64_t>(cfg.pad_top) << 24) | (static_cast<uint64_t>(cfg.pad_bottom) << 16) |
+                          (static_cast<uint64_t>(cfg.pad_left) << 8) | cfg.pad_right);
     pk = hash_mix(pk, (cfg.has_bias ? 16ULL : 0ULL) | static_cast<uint64_t>(cfg.post_act) | (in_rem << 8));
 
     auto& prog = st.get_or_build_program(*rt, pk, mmap, [&](MultiCoreCmdBuffer& cmd) {

@@ -1574,6 +1574,286 @@ TEST_CASE(sd_prec_f32_and_small_norm_preserve_f32) {
     }
 }
 
+TEST_CASE(sd_causal_vae_conv_scale_bias_adaln_and_prefix_kv_cpy) {
+    ggml_backend_dev_t dev = load_cv84x6_dev();
+    XorShift rng;
+
+    // 1. Asymmetric spatial PAD + reciprocal SCALE(1/128) -> CONV_2D(reshaped weight) -> SCALE(128) + bias
+    {
+        std::vector<uint8_t> mem(16 * 1024 * 1024, 0);
+        ggml_context* ctx = ggml_init({mem.size(), mem.data(), true});
+        const uint32_t IC = 16, OC = 16, H = 6, W = 6;
+        ggml_tensor* x = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, W, H, 1, IC);
+        ggml_tensor* w_raw = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 3, 3, IC, OC);
+        ggml_tensor* bias = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, OC);
+
+        // Causal-style asymmetric right/bottom pad (pl=0, pr=1, pt=0, pb=1) + T=1 layout reshape
+        ggml_tensor* xp = ggml_pad(ctx, x, 1, 1, 0, 0);
+        ggml_tensor* x4 = ggml_reshape_4d(ctx, xp, W + 1, H + 1, IC, 1);
+        ggml_tensor* xs = ggml_scale(ctx, x4, 1.0f / 128.0f);
+        ggml_tensor* w_r = ggml_reshape_4d(ctx, w_raw, 3, 3, IC, OC);
+        ggml_tensor* c = ggml_conv_2d(ctx, w_r, xs, 2, 2, 0, 0, 1, 1);
+        ggml_tensor* cu = ggml_scale(ctx, c, 128.0f);
+        ggml_tensor* out = ggml_add(ctx, cu, ggml_reshape_4d(ctx, bias, 1, 1, OC, 1));
+
+        auto xv = rand_vec(rng, IC * H * W, -1.0f, 1.0f);
+        auto bv = rand_vec(rng, OC, -0.2f, 0.2f);
+        auto wf = rand_vec(rng, 3 * 3 * IC * OC, -0.2f, 0.2f);
+        std::vector<ggml_fp16_t> wh(wf.size());
+        for (size_t i = 0; i < wf.size(); ++i) {
+            wh[i] = ggml_fp32_to_fp16(wf[i]);
+            wf[i] = ggml_fp16_to_fp32(wh[i]);
+        }
+
+        std::vector<float> got;
+        run_graph_and_read(dev, ctx, out, {{x, xv}, {bias, bv}}, {{w_raw, wh}}, got);
+
+        auto ref = cpu_ref_conv2d_nchw(xv, wf, bv.data(), 1, IC, H, W, OC,
+                                       3, 3, 2, 2, 0, 1, 0, 1);
+        assert_close(ref, got, 5e-2f, "sd_asym_pad_reciprocal_scale_conv");
+        ggml_free(ctx);
+    }
+
+    // 2. Weightless LayerNorm + SCALE_BIAS(s, 1.0, 1.0) AdaLN -> Linear parity
+    {
+        std::vector<uint8_t> mem(16 * 1024 * 1024, 0);
+        ggml_context* ctx = ggml_init({mem.size(), mem.data(), true});
+        const uint32_t H = 64, M = 8, N = 32;
+        ggml_tensor* x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, M);
+        ggml_tensor* scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+        ggml_tensor* w = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, H, N);
+        ggml_tensor* b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, N);
+
+        ggml_tensor* nrm = ggml_norm(ctx, x, 1e-6f);
+        ggml_tensor* mod = ggml_mul(ctx, nrm, ggml_scale_bias(ctx, scale, 1.0f, 1.0f));
+        ggml_tensor* out = ggml_add(ctx, ggml_mul_mat(ctx, w, mod), b);
+
+        auto xv = rand_vec(rng, M * H, -1.0f, 1.0f);
+        auto sv = rand_vec(rng, H, -0.5f, 0.5f);
+        auto bv = rand_vec(rng, N, -0.2f, 0.2f);
+        auto wf = rand_vec(rng, N * H, -0.2f, 0.2f);
+        std::vector<ggml_fp16_t> wh(wf.size());
+        for (size_t i = 0; i < wf.size(); ++i) {
+            wh[i] = ggml_fp32_to_fp16(wf[i]);
+            wf[i] = ggml_fp16_to_fp32(wh[i]);
+        }
+
+        std::vector<float> got;
+        run_graph_and_read(dev, ctx, out, {{x, xv}, {scale, sv}, {b, bv}}, {{w, wh}}, got);
+
+        auto mod_ref = cpu_ref_adaln_zero(xv, nullptr, nullptr, sv.data(), nullptr,
+                                          M, H, DiffusionNormKind::LayerNorm, 1e-6f, false);
+        std::vector<float> ref(M * N, 0.0f);
+        for (uint32_t m = 0; m < M; ++m) {
+            for (uint32_t n = 0; n < N; ++n) {
+                double acc = bv[n];
+                for (uint32_t k = 0; k < H; ++k) {
+                    acc += static_cast<double>(mod_ref[m * H + k]) * static_cast<double>(wf[n * H + k]);
+                }
+                ref[m * N + n] = static_cast<float>(acc);
+            }
+        }
+        assert_close(ref, got, 5e-2f, "sd_scale_bias_adaln_linear");
+        ggml_free(ctx);
+    }
+
+    // 3. Unweighted standalone LayerNorm + (1,2,3,0)/(3,0,1,2) channel-first/last RMSNorm round-trip
+    {
+        std::vector<uint8_t> mem(16 * 1024 * 1024, 0);
+        ggml_context* ctx = ggml_init({mem.size(), mem.data(), true});
+        const uint32_t W = 4, H = 4, C = 64;
+        ggml_tensor* x = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, W, H, 1, C);
+        ggml_tensor* gamma = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, C);
+
+        ggml_tensor* nhwc = ggml_cont(ctx, ggml_permute(ctx, x, 1, 2, 3, 0));
+        ggml_tensor* nrm = ggml_mul(ctx, ggml_rms_norm(ctx, nhwc, 1e-6f), gamma);
+        ggml_tensor* back = ggml_cont(ctx, ggml_permute(ctx, nrm, 3, 0, 1, 2));
+
+        auto xv = rand_vec(rng, C * H * W, -1.0f, 1.0f);
+        auto gv = rand_vec(rng, C, 0.5f, 1.5f);
+        std::vector<float> got;
+        run_graph_and_read(dev, ctx, back, {{x, xv}, {gamma, gv}}, {}, got);
+
+        std::vector<float> ref(C * H * W, 0.0f);
+        for (uint32_t hw = 0; hw < H * W; ++hw) {
+            double ss = 0.0;
+            for (uint32_t c = 0; c < C; ++c) {
+                double v = xv[static_cast<size_t>(c) * H * W + hw];
+                ss += v * v;
+            }
+            double inv = 1.0 / std::sqrt(ss / C + 1e-6);
+            for (uint32_t c = 0; c < C; ++c) {
+                ref[static_cast<size_t>(c) * H * W + hw] =
+                    static_cast<float>(xv[static_cast<size_t>(c) * H * W + hw] * inv * gv[c]);
+            }
+        }
+        assert_close(ref, got, 5e-2f, "sd_vae_permute_rmsnorm_roundtrip");
+        ggml_free(ctx);
+    }
+
+    // 4. Raw head-major FLASH_ATTN_EXT with exclusive CPY(F32 -> F16) on K/V
+    {
+        std::vector<uint8_t> mem(16 * 1024 * 1024, 0);
+        ggml_context* ctx = ggml_init({mem.size(), mem.data(), true});
+        const uint32_t D = 64, S_q = 16, S_kv = 24, H = 4;
+        const float sc = 1.0f / std::sqrt(static_cast<float>(D));
+        ggml_tensor* q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, S_q, H, 1);
+        ggml_tensor* k_f32 = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, S_kv, H, 1);
+        ggml_tensor* v_f32 = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, S_kv, H, 1);
+        ggml_tensor* k_f16 = ggml_cpy(ctx, k_f32, ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D, S_kv, H, 1));
+        ggml_tensor* v_f16 = ggml_cpy(ctx, v_f32, ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D, S_kv, H, 1));
+        ggml_tensor* fa = ggml_flash_attn_ext(ctx, q, k_f16, v_f16, nullptr, sc, 0.0f, 0.0f);
+
+        auto qv = rand_vec(rng, H * S_q * D, -1.0f, 1.0f);
+        auto kv = rand_vec(rng, H * S_kv * D, -1.0f, 1.0f);
+        auto vv = rand_vec(rng, H * S_kv * D, -1.0f, 1.0f);
+        std::vector<float> got;
+        run_graph_and_read(dev, ctx, fa, {{q, qv}, {k_f32, kv}, {v_f32, vv}}, {}, got);
+
+        std::vector<float> q_tok(qv.size()), k_tok(kv.size()), v_tok(vv.size());
+        for (uint32_t h = 0; h < H; ++h) {
+            for (uint32_t s = 0; s < S_q; ++s)
+                std::memcpy(q_tok.data() + (static_cast<size_t>(s) * H + h) * D,
+                            qv.data() + (static_cast<size_t>(h) * S_q + s) * D, D * sizeof(float));
+            for (uint32_t s = 0; s < S_kv; ++s) {
+                std::memcpy(k_tok.data() + (static_cast<size_t>(s) * H + h) * D,
+                            kv.data() + (static_cast<size_t>(h) * S_kv + s) * D, D * sizeof(float));
+                std::memcpy(v_tok.data() + (static_cast<size_t>(s) * H + h) * D,
+                            vv.data() + (static_cast<size_t>(h) * S_kv + s) * D, D * sizeof(float));
+            }
+        }
+        auto ref = cpu_ref_joint_attention(q_tok, k_tok, v_tok, S_q, S_kv, H, H, D, sc);
+        assert_close(ref, got, 5e-2f, "sd_raw_fa_peel_kv_cpy");
+        ggml_free(ctx);
+    }
+
+    // 5. Linear2D Q/K/V -> JointAttention with gallocr-style buffer reuse between Q_proj and K_proj:
+    //    resident-producer fixpoint hazard check must keep JointAttention fused without corrupting output.
+    {
+        std::vector<uint8_t> mem(16 * 1024 * 1024, 0);
+        ggml_context* ctx = ggml_init({mem.size(), mem.data(), true});
+        const uint32_t D = 64, H = 4, C = D * H, S = 16;
+        const float sc = 1.0f / std::sqrt(static_cast<float>(D));
+        ggml_tensor* x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, S);
+        ggml_tensor* wq = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, C, C);
+        ggml_tensor* wk = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, C, C);
+        ggml_tensor* wv = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, C, C);
+
+        ggml_tensor* q_lin = ggml_mul_mat(ctx, wq, x);
+        ggml_tensor* q = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_4d(ctx, q_lin, D, H, S, 1), 0, 2, 1, 3));
+        ggml_tensor* k_lin = ggml_mul_mat(ctx, wk, x);
+        ggml_tensor* k = ggml_cpy(ctx, ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_4d(ctx, k_lin, D, H, S, 1), 0, 2, 1, 3)),
+                                  ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D, S, H, 1));
+        ggml_tensor* v_lin = ggml_mul_mat(ctx, wv, x);
+        ggml_tensor* v = ggml_cpy(ctx, ggml_permute(ctx, ggml_reshape_4d(ctx, v_lin, D, H, S, 1), 0, 2, 1, 3),
+                                  ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D, S, H, 1));
+        ggml_tensor* fa = ggml_flash_attn_ext(ctx, q, k, v, nullptr, sc, 0.0f, 0.0f);
+        ggml_tensor* out = ggml_reshape_2d(ctx, fa, C, S);
+
+        auto xv = rand_vec(rng, S * C, -0.5f, 0.5f);
+        auto make_w = [&](size_t n) {
+            auto wf = rand_vec(rng, n, -0.15f, 0.15f);
+            std::vector<ggml_fp16_t> wh(n);
+            for (size_t i = 0; i < n; ++i) {
+                wh[i] = ggml_fp32_to_fp16(wf[i]);
+                wf[i] = ggml_fp16_to_fp32(wh[i]);
+            }
+            return std::make_pair(wf, wh);
+        };
+        auto [wqf, wqh] = make_w(C * C);
+        auto [wkf, wkh] = make_w(C * C);
+        auto [wvf, wvh] = make_w(C * C);
+
+        std::vector<float> got;
+        run_graph_and_read(dev, ctx, out, {{x, xv}}, {{wq, wqh}, {wk, wkh}, {wv, wvh}}, got);
+
+        auto mm = [&](const std::vector<float>& w) {
+            std::vector<float> y(S * C, 0.0f);
+            for (uint32_t s = 0; s < S; ++s)
+                for (uint32_t o = 0; o < C; ++o) {
+                    double acc = 0.0;
+                    for (uint32_t k0 = 0; k0 < C; ++k0) acc += xv[s * C + k0] * w[o * C + k0];
+                    y[s * C + o] = static_cast<float>(acc);
+                }
+            return y;
+        };
+        auto q_ref = mm(wqf), k_ref = mm(wkf), v_ref = mm(wvf);
+        auto ref = cpu_ref_joint_attention(q_ref, k_ref, v_ref, S, S, H, H, D, sc);
+        assert_close(ref, got, 5e-2f, "sd_qkv_linear_joint_attn_resident_deferral");
+        ggml_free(ctx);
+    }
+
+    // 6. Prefix-cached raw FA with token-major V (RESHAPE<-CPY<-PERMUTE(0,2,1,3)) + dynamic
+    //    resident norm_w feeding FusedNormLinearGlu (verifies prepare_cpu_read & attn_v_is_token_major).
+    {
+        std::vector<uint8_t> mem(16 * 1024 * 1024, 0);
+        ggml_context* ctx = ggml_init({mem.size(), mem.data(), true});
+        const uint32_t D = 64, H = 4, C = D * H, S_q = 16, S_kv = 24;
+        const float sc = 1.0f / std::sqrt(static_cast<float>(D));
+        ggml_tensor* q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, S_q, H, 1);
+        ggml_tensor* k_f32 = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, S_kv, H, 1);
+        ggml_tensor* v_tok = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, H, S_kv, 1);
+        ggml_tensor* k_f16 = ggml_cpy(ctx, k_f32, ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D, S_kv, H, 1));
+        ggml_tensor* v_f16 = ggml_reshape_4d(
+            ctx,
+            ggml_cpy(ctx, ggml_permute(ctx, v_tok, 0, 2, 1, 3),
+                     ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D, S_kv, H, 1)),
+            D, S_kv, H, 1);
+        ggml_tensor* fa = ggml_flash_attn_ext(ctx, q, k_f16, v_f16, nullptr, sc, 0.0f, 0.0f);
+        ggml_tensor* fa2d = ggml_reshape_2d(ctx, fa, C, S_q);
+
+        // Dynamic scale computed via SCALE_BIAS feeding Norm -> MUL -> Linear -> SWIGLU
+        ggml_tensor* s_raw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, C);
+        ggml_tensor* s_dyn = ggml_scale_bias(ctx, s_raw, 1.0f, 1.0f);
+        ggml_tensor* nrm = ggml_mul(ctx, ggml_norm(ctx, fa2d, 1e-6f), s_dyn);
+        ggml_tensor* w_up = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, C, C); // 2 * (C/2) for SwiGLU
+        ggml_tensor* out = ggml_swiglu(ctx, ggml_mul_mat(ctx, w_up, nrm));
+
+        auto qv = rand_vec(rng, H * S_q * D, -1.0f, 1.0f);
+        auto kv = rand_vec(rng, H * S_kv * D, -1.0f, 1.0f);
+        auto vv_tok = rand_vec(rng, S_kv * H * D, -1.0f, 1.0f);
+        auto sv = rand_vec(rng, C, -0.3f, 0.3f);
+        auto wf = rand_vec(rng, C * C, -0.15f, 0.15f);
+        std::vector<ggml_fp16_t> wh(wf.size());
+        for (size_t i = 0; i < wf.size(); ++i) {
+            wh[i] = ggml_fp32_to_fp16(wf[i]);
+            wf[i] = ggml_fp16_to_fp32(wh[i]);
+        }
+
+        std::vector<float> got;
+        run_graph_and_read(dev, ctx, out, {{q, qv}, {k_f32, kv}, {v_tok, vv_tok}, {s_raw, sv}},
+                           {{w_up, wh}}, got);
+
+        std::vector<float> q_tok(qv.size()), k_tok(kv.size());
+        for (uint32_t h = 0; h < H; ++h) {
+            for (uint32_t s = 0; s < S_q; ++s)
+                std::memcpy(q_tok.data() + (static_cast<size_t>(s) * H + h) * D,
+                            qv.data() + (static_cast<size_t>(h) * S_q + s) * D, D * sizeof(float));
+            for (uint32_t s = 0; s < S_kv; ++s)
+                std::memcpy(k_tok.data() + (static_cast<size_t>(s) * H + h) * D,
+                            kv.data() + (static_cast<size_t>(h) * S_kv + s) * D, D * sizeof(float));
+        }
+        auto fa_ref = cpu_ref_joint_attention(q_tok, k_tok, vv_tok, S_q, S_kv, H, H, D, sc);
+        auto nrm_ref = cpu_ref_adaln_zero(fa_ref, nullptr, nullptr, sv.data(), nullptr,
+                                          S_q, C, DiffusionNormKind::LayerNorm, 1e-6f, false);
+        const uint32_t FFN = C / 2u;
+        std::vector<float> ref(S_q * FFN, 0.0f);
+        for (uint32_t s = 0; s < S_q; ++s) {
+            for (uint32_t j = 0; j < FFN; ++j) {
+                double g = 0.0, u = 0.0;
+                for (uint32_t k0 = 0; k0 < C; ++k0) {
+                    g += static_cast<double>(nrm_ref[s * C + k0]) * wf[j * C + k0];
+                    u += static_cast<double>(nrm_ref[s * C + k0]) * wf[(FFN + j) * C + k0];
+                }
+                const double silu = g / (1.0 + std::exp(-g));
+                ref[s * FFN + j] = static_cast<float>(silu * u);
+            }
+        }
+        assert_close(ref, got, 5e-2f, "sd_token_major_v_and_dynamic_norm_glu");
+        ggml_free(ctx);
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "Usage: %s <path-to-libggml-cv84x6.so>\n", argv[0]);

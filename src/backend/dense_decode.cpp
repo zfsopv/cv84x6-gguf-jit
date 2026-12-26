@@ -105,6 +105,7 @@ ggml_status DenseRequest::decode(bool is_single_seq_verify) {
             ctx.neuron_ion.upload(ctx.host_bf16_in.data(), tok_bytes, plan->neuron_layout.hidden);
         }
     }
+    write_deepstack_rows(plan, nullptr, 0u, g.M);
     if (prof && is_dec_fast) {
         ctx.prof.dec_embd_us += us_since(tp_up);
         tp_up = std::chrono::steady_clock::now();

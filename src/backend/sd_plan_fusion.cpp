@@ -178,7 +178,33 @@ bool SegmentPlanner::try_match_pe_rope(const ggml_tensor* root, PeRopeMatch& out
             if (is_unclaimed_node(pe_perm, pp_i) && use_count(pe_perm) == 1) owned.push_back(pp_i);
         }
 
-        out.input = x_rsh->src[0];
+        const ggml_tensor* rope_in = x_rsh->src[0];
+        bool input_tok_major = false;
+        // Optionally absorb feeding token-major -> head-major CONT(PERMUTE(x_tok, 0, 2, 1, 3))
+        // so MultiAxisRope reads token-major resident BF16 directly without a CPU CONT round-trip!
+        {
+            int ci = -1, pi = -1;
+            if (rope_in && rope_in->op == GGML_OP_CONT && is_unclaimed_node(rope_in, ci) &&
+                use_count(rope_in) == 1 && rope_in->src[0] &&
+                rope_in->src[0]->op == GGML_OP_PERMUTE && is_unclaimed_node(rope_in->src[0], pi) &&
+                use_count(rope_in->src[0]) == 1) {
+                const ggml_tensor* pm = rope_in->src[0];
+                if (op_param_i32(pm, 0) == 0 && op_param_i32(pm, 1) == 2 &&
+                    op_param_i32(pm, 2) == 1 && op_param_i32(pm, 3) == 3 &&
+                    pm->src[0] && pm->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(pm->src[0]) &&
+                    pm->src[0]->ne[0] == static_cast<int64_t>(D) &&
+                    pm->src[0]->ne[1] == static_cast<int64_t>(H) &&
+                    pm->src[0]->ne[2] == static_cast<int64_t>(S) &&
+                    pm->src[0]->ne[3] == 1) {
+                    owned.push_back(ci);
+                    owned.push_back(pi);
+                    rope_in = pm->src[0];
+                    input_tok_major = true;
+                }
+            }
+        }
+
+        out.input = rope_in;
         out.pe_leaf = pe_leaf;
         out.pe_tok_offset = pe_tok_off;
         out.D = D;
@@ -186,7 +212,7 @@ bool SegmentPlanner::try_match_pe_rope(const ggml_tensor* root, PeRopeMatch& out
         out.S = S;
         out.H = H;
         out.interleaved = true;
-        out.input_is_token_major = false;
+        out.input_is_token_major = input_tok_major;
         out.owned = std::move(owned);
         return true;
     }
@@ -430,13 +456,24 @@ void SegmentPlanner::match_attention_fused(int i, const ggml_tensor* n) {
             return true;
         };
 
+        auto is_disposable_cpy_dst = [&](const ggml_tensor* cpy) -> bool {
+            if (!cpy || cpy->op != GGML_OP_CPY || !cpy->src[1]) return false;
+            const ggml_tensor* dst = cpy->src[1];
+            if ((cpy->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) return false;
+            if ((dst->flags & (GGML_TENSOR_FLAG_OUTPUT | GGML_TENSOR_FLAG_INPUT)) != 0) return false;
+            if (dst->buffer && dst->buffer->usage != GGML_BACKEND_BUFFER_USAGE_COMPUTE) return false;
+            auto uit = uses.find(dst);
+            if (uit != uses.end() && uit->second != 1) return false;
+            return true;
+        };
+
         // 1. Optional F16 CPY / RESHAPE / anti-overflow SCALE wrappers at FA input boundary
         //    Orders seen across diffusion/DiT models:
         //      K: RESHAPE -> CPY(f16),  SCALE -> CPY(f16),  or  RESHAPE -> SCALE -> CPY(f16)
         //      V: PERMUTE -> CPY(f16) -> RESHAPE
         int guard = 0;
         while (cur && guard++ < 6) {
-            if (cur->op == GGML_OP_CPY && cur->src[0] && take_if_exclusive(cur)) {
+            if (cur->op == GGML_OP_CPY && cur->src[0] && is_disposable_cpy_dst(cur) && take_if_exclusive(cur)) {
                 cur = cur->src[0];
             } else if (allow_scale && tr.absorbed_scale == 1.0f && cur->op == GGML_OP_SCALE && cur->src[0] &&
                        op_param_f32(cur, 1) == 0.0f && take_if_exclusive(cur)) {
@@ -777,27 +814,191 @@ void SegmentPlanner::match_attention_fused(int i, const ggml_tensor* n) {
         seg.attn_rot_dim = tq.rot_dim;
         seg.attn_pe = tq.pe_leaf;
         seg.attn_pe_tok_offset = tq.pe_tok_offset;
-        claim(seg, owned);
-    } else {
-        // Generic raw head-major FLASH_ATTN_EXT (e.g. VAE AttnBlock or standalone test)
+        if (claim(seg, owned)) return;
+        // Direct token-major claim rejected by deferral hazard; fall through to raw head-major FA.
+        seg = SdGraphSegment{};
+        seg.kind = SdGraphSegment::Kind::JointAttention;
+        seg.attn_mask = n->src[3];
+    }
+    {
+        // Generic raw head-major FLASH_ATTN_EXT (e.g. VAE AttnBlock, prefix-cached DiT, or standalone test).
+        // Peel exclusive F32->F16/BF16 CPY wrappers on K/V (e.g. flash-attn cache cast) so NPU reads
+        // resident BF16 K/V directly without a CPU sync + cast round-trip.
+        std::vector<int> owned{i};
+        auto is_disposable_kv_cpy = [&](const ggml_tensor* t, int& ci) -> bool {
+            if (!t || t->op != GGML_OP_CPY || !is_unclaimed_node(t, ci) || uses[t] != 1 ||
+                !t->src[0] || !t->src[1] || t->src[0]->type != GGML_TYPE_F32 ||
+                (t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_BF16)) {
+                return false;
+            }
+            const ggml_tensor* dst = t->src[1];
+            if ((t->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) return false;
+            if ((dst->flags & (GGML_TENSOR_FLAG_OUTPUT | GGML_TENSOR_FLAG_INPUT)) != 0) return false;
+            if (dst->buffer && dst->buffer->usage != GGML_BACKEND_BUFFER_USAGE_COMPUTE) return false;
+            auto uit = uses.find(dst);
+            if (uit != uses.end() && uit->second != 1) return false;
+            return true;
+        };
+        auto peel_k_cpy = [&](const ggml_tensor* t) -> const ggml_tensor* {
+            int ci = -1;
+            if (is_disposable_kv_cpy(t, ci) && ggml_is_contiguous(t->src[0]) &&
+                ggml_are_same_shape(t, t->src[0])) {
+                owned.push_back(ci);
+                return t->src[0];
+            }
+            return t;
+        };
+        bool v_tok_major = false;
+        auto peel_v_cpy = [&](const ggml_tensor* t) -> const ggml_tensor* {
+            const ggml_tensor* cur = t;
+            std::vector<int> extra;
+            int ri = -1;
+            if (cur && cur->op == GGML_OP_RESHAPE && is_unclaimed_node(cur, ri) && uses[cur] == 1 &&
+                cur->src[0] && ggml_are_same_shape(cur, cur->src[0])) {
+                extra.push_back(ri);
+                cur = cur->src[0];
+            }
+            int ci = -1;
+            if (!is_disposable_kv_cpy(cur, ci)) return t;
+            extra.push_back(ci);
+            const ggml_tensor* csrc = cur->src[0];
+            if (ggml_is_contiguous(csrc) && ggml_are_same_shape(cur, csrc)) {
+                owned.insert(owned.end(), extra.begin(), extra.end());
+                return csrc;
+            }
+            // Also peel PERMUTE(0, 2, 1, 3) on contiguous token-major [D, H_kv, S_kv, B] V!
+            int pi = -1;
+            if (csrc->op == GGML_OP_PERMUTE && is_unclaimed_node(csrc, pi) && uses[csrc] == 1 &&
+                op_param_i32(csrc, 0) == 0 && op_param_i32(csrc, 1) == 2 &&
+                op_param_i32(csrc, 2) == 1 && op_param_i32(csrc, 3) == 3 &&
+                csrc->src[0] && csrc->src[0]->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(csrc->src[0]) &&
+                csrc->src[0]->ne[0] == static_cast<int64_t>(D) &&
+                csrc->src[0]->ne[1] == static_cast<int64_t>(H_kv_raw) &&
+                csrc->src[0]->ne[2] == static_cast<int64_t>(S_kv) &&
+                csrc->src[0]->ne[3] == static_cast<int64_t>(B_raw)) {
+                extra.push_back(pi);
+                owned.insert(owned.end(), extra.begin(), extra.end());
+                v_tok_major = true;
+                return csrc->src[0];
+            }
+            return t;
+        };
         seg.output = n;
         seg.attn_q = n->src[0];
-        seg.attn_k = n->src[1];
-        seg.attn_v = n->src[2];
+        seg.attn_k = peel_k_cpy(n->src[1]);
+        seg.attn_v = peel_v_cpy(n->src[2]);
         seg.attn_scale = raw_scale;
         seg.attn_direct_token_major = false;
+        seg.attn_v_is_token_major = v_tok_major;
         seg.attn_batch = B_raw;
         seg.attn_n_heads = H_q_raw;
         seg.attn_n_kv_heads = H_kv_raw;
         seg.attn_head_dim = D;
         seg.attn_s_q = S_q;
         seg.attn_s_kv = S_kv;
-        std::vector<int> owned{i};
-        claim(seg, owned);
+        if (!claim(seg, owned)) {
+            // Even if K/V CPY peel has a deferral hazard, the single-node FA itself has zero deferral.
+            seg.attn_k = n->src[1];
+            seg.attn_v = n->src[2];
+            seg.attn_v_is_token_major = false;
+            std::vector<int> single{i};
+            claim(seg, single);
+        }
     }
 }
 
 bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
+    // Exact fixpoint verification of deferral hazards against actual claimed NPU producers:
+    // any optimistic NPU-resident input that was NOT actually produced by a surviving NPU
+    // segment (or a contiguous alias of one) is not resident in ResidentBf16Pool and must
+    // be protected from intervening GGML-buffer overwrites.
+    {
+        std::vector<uint8_t> alive(raw_segs.size(), 1u);
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            std::unordered_set<const ggml_tensor*> resident_outs;
+            resident_outs.reserve(raw_segs.size() * 2u);
+            for (size_t s = 0; s < raw_segs.size(); ++s) {
+                if (!alive[s] || !raw_segs[s].output) continue;
+                const ggml_tensor* o = raw_segs[s].output;
+                if (o->type == GGML_TYPE_F32 && ggml_is_contiguous(o)) {
+                    resident_outs.insert(o);
+                }
+            }
+            // Propagate through contiguous metadata aliases (matching ResidentBf16Pool::try_propagate_alias)
+            for (int k = 0; k < n_nodes; ++k) {
+                const ggml_tensor* kn = ggml_graph_node(cgraph, k);
+                if (!kn || !kn->src[0]) continue;
+                if ((kn->op == GGML_OP_RESHAPE || kn->op == GGML_OP_VIEW ||
+                     kn->op == GGML_OP_PERMUTE || kn->op == GGML_OP_TRANSPOSE) &&
+                    kn->type == GGML_TYPE_F32 && ggml_is_contiguous(kn) &&
+                    resident_outs.count(kn->src[0]) > 0) {
+                    resident_outs.insert(kn);
+                }
+            }
+            for (size_t s = 0; s < raw_segs.size(); ++s) {
+                if (!alive[s] || raw_segs[s].owned_nodes.size() < 2u) continue;
+                const auto& seg = raw_segs[s];
+                std::unordered_set<const ggml_tensor*> safe_inputs;
+                auto add_if_res = [&](const ggml_tensor* t) {
+                    if (t && resident_outs.count(t) > 0) safe_inputs.insert(t);
+                };
+                add_if_res(seg.input);
+                add_if_res(seg.attn_q);
+                add_if_res(seg.attn_k);
+                add_if_res(seg.attn_v);
+                add_if_res(seg.elem_b);
+                add_if_res(seg.concat_b);
+                add_if_res(seg.glu_up_input);
+                add_if_res(seg.lin_residual);
+                add_if_res(seg.gres_residual);
+                if (has_deferral_hazard(seg.owned_nodes, &safe_inputs)) {
+                    // Downgrade multi-node JointAttention to single-node raw FLASH_ATTN_EXT (0 deferral)
+                    bool downgraded = false;
+                    if (seg.kind == SdGraphSegment::Kind::JointAttention) {
+                        for (int oi : seg.owned_nodes) {
+                            const ggml_tensor* on = ggml_graph_node(cgraph, oi);
+                            if (on && on->op == GGML_OP_FLASH_ATTN_EXT) {
+                                SdGraphSegment raw;
+                                raw.kind = SdGraphSegment::Kind::JointAttention;
+                                raw.output = on;
+                                raw.attn_q = on->src[0];
+                                raw.attn_k = on->src[1];
+                                raw.attn_v = on->src[2];
+                                raw.attn_mask = on->src[3];
+                                float rs = op_param_f32(on, 0);
+                                if (rs == 0.0f) rs = 1.0f / std::sqrt(static_cast<float>(on->src[0]->ne[0]));
+                                raw.attn_scale = rs;
+                                raw.attn_direct_token_major = false;
+                                raw.attn_batch = static_cast<uint32_t>(on->src[0]->ne[3]);
+                                raw.attn_n_heads = static_cast<uint32_t>(on->src[0]->ne[2]);
+                                raw.attn_n_kv_heads = static_cast<uint32_t>(on->src[1]->ne[2]);
+                                raw.attn_head_dim = static_cast<uint32_t>(on->src[0]->ne[0]);
+                                raw.attn_s_q = static_cast<uint32_t>(on->src[0]->ne[1]);
+                                raw.attn_s_kv = static_cast<uint32_t>(on->src[1]->ne[1]);
+                                raw.owned_nodes = {oi};
+                                raw.last_node_idx = oi;
+                                raw_segs[s] = std::move(raw);
+                                downgraded = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!downgraded) alive[s] = 0u;
+                    changed = true;
+                }
+            }
+        }
+        std::vector<SdGraphSegment> kept;
+        kept.reserve(raw_segs.size());
+        for (size_t s = 0; s < raw_segs.size(); ++s) {
+            if (alive[s]) kept.push_back(std::move(raw_segs[s]));
+        }
+        raw_segs = std::move(kept);
+    }
+
     std::unordered_map<const ggml_tensor*, size_t> seg_by_out;
     for (size_t s = 0; s < raw_segs.size(); ++s) {
         seg_by_out[raw_segs[s].output] = s;

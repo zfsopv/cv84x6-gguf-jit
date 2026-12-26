@@ -388,7 +388,10 @@ void ResidentBf16Pool::invalidate_overlapping(const GgmlRange& r, const ggml_ten
 
 bool ResidentBf16Pool::try_propagate_alias(const ggml_tensor* node) {
     if (!node || !node->src[0]) return false;
-    if (node->op != GGML_OP_RESHAPE && node->op != GGML_OP_VIEW) return false;
+    if (node->op != GGML_OP_RESHAPE && node->op != GGML_OP_VIEW &&
+        node->op != GGML_OP_PERMUTE && node->op != GGML_OP_TRANSPOSE) {
+        return false;
+    }
     if (node->type != GGML_TYPE_F32 || !ggml_is_contiguous(node)) return false;
 
     auto it = by_tensor_.find(node->src[0]);

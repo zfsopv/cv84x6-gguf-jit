@@ -84,6 +84,8 @@ struct SdGraphSegment {
     DiffusionActKind act = DiffusionActKind::None;
 
     uint32_t sh = 1, sw = 1, ph = 0, pw = 0, dh = 1, dw = 1;
+    uint32_t pt = 0, pb = 0, pl = 0, pr = 0;
+    uint32_t conv_ic = 0, conv_n = 0;
 
     uint32_t num_groups = 32;
     float eps = 1e-6f;
@@ -110,6 +112,7 @@ struct SdGraphSegment {
     const ggml_tensor* attn_mask = nullptr;
     float attn_scale = 0.0f;
     bool attn_direct_token_major = false; // Q/K/V already [B, S, H, D] token-major
+    bool attn_v_is_token_major = false;   // Raw head-major Q/K, but V already [B, S_kv, H_kv, D] token-major
     uint32_t attn_batch = 1;
     uint32_t attn_n_heads = 0;
     uint32_t attn_n_kv_heads = 0;
