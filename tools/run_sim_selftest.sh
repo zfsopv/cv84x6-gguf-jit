@@ -4,9 +4,9 @@
 # CV84X6 Full-Stack Simulator Self-Test & Calibration Regression Suite
 # Runs entirely on a host machine (no EVB hardware required):
 #   [S1] 6-Topology Probe & Simulator Unit Tests (topologies, timing anchors, 1/2/4-chip C2C E2E)
-#   [S2] CUDA vs CPU Parity Gate (auto-detects GPU; runs CPU-only parity if no GPU present)
+#   [S2] CUDA vs CPU parity when available, plus explicit CPU fallback checks
 #   [S3] 1/2/4-Chip Real-Model Functional & Poison Regression (optional: requires --model-dir & --llama-bin)
-#   [S4] < 5.0% Calibration Timing Regression Gate (optional: requires --model-dir & --llama-bin)
+#   [S4] Calibration timing (5%, except 10% for 4B TP2 C2C-off prefill) (optional: requires --model-dir & --llama-bin)
 #
 # Usage:
 #   tools/run_sim_selftest.sh [--build-dir DIR] [--llama-bin DIR] [--model-dir DIR] [--skip-cuda] [--skip-models]
@@ -28,6 +28,10 @@ SKIP_CUDA=0
 SKIP_MODELS=0
 
 while [[ $# -gt 0 ]]; do
+    if [[ $# -lt 2 && ( $1 == --build-dir || $1 == --llama-bin || $1 == --model-dir ) ]]; then
+        echo "ERROR: missing value for $1" >&2
+        exit 2
+    fi
     case "$1" in
         --build-dir)   BUILD_DIR="$2"; shift 2 ;;
         --llama-bin)   LLAMA_DIR="$2"; shift 2 ;;
@@ -76,9 +80,18 @@ if [[ -n "${LLAMA_DIR}" ]]; then
     fi
 fi
 
+# Isolate the checks from inherited execution modes, tuning, token overrides,
+# profile paths, and report destinations. Keep the requested CUDA policy.
+CUDA_MODE="${CV84X6_SIM_CUDA:-auto}"
+for key in "${!CV84X6_@}"; do unset "$key"; done
+unset TPU_C2C_INI_DIR
+if [[ $SKIP_CUDA -eq 1 ]]; then CUDA_MODE=0; fi
+export CV84X6_SIM_CUDA="$CUDA_MODE"
 TMP_WORK="$(mktemp -d)"
 cleanup() { rm -rf "${TMP_WORK}"; }
 trap cleanup EXIT
+export TMPDIR="$TMP_WORK"
+skipped=0
 
 echo "=== CV84X6 Simulator Selftest Suite ==="
 echo "  BUILD_DIR : ${BUILD_DIR}"
@@ -90,38 +103,48 @@ echo "  MODEL_DIR : ${MODEL_DIR:-<not provided; real-model gates skipped>}"
 # [S1] 6-Topology Probe & Core Simulator Unit Tests
 # ---------------------------------------------------------------------------
 echo "--- [S1] 6-Topology Probe & Simulator Unit Tests ---"
-for ut in test_sim_topologies test_sim_timing test_sim_e2e_bmlib; do
+for ut in test_sim_topologies test_sim_isa test_sim_timing test_sim_e2e_bmlib; do
     BIN="${SIM_DIR}/${ut}"
     if [[ ! -x "${BIN}" ]]; then
         echo "ERROR: missing simulator test binary: ${BIN}" >&2
         exit 1
     fi
-    if [[ "${ut}" == "test_sim_e2e_bmlib" && -x "${SIM_DIR}/cv84x6-sim-report" ]]; then
+    if [[ "${ut}" == "test_sim_e2e_bmlib" ]]; then
+        [[ -x "${SIM_DIR}/cv84x6-sim-report" ]] || { echo "ERROR: missing report CLI" >&2; exit 1; }
         "${BIN}" "${SIM_DIR}/cv84x6-sim-report"
     else
         "${BIN}"
     fi
 done
 
-if [[ -n "${LLAMA_BIN}" && -f "${PLUGIN_SO}" && -x "${LLAMA_BIN}/llama-cli" ]]; then
+if [[ -n "$LLAMA_BIN" ]]; then
+    if [[ ! -f "$PLUGIN_SO" || ! -x "$LLAMA_BIN/llama-cli" ]]; then
+        echo "ERROR: device probes require the plugin and llama-cli" >&2
+        exit 1
+    fi
     for topo in single_soc single_ep dual_c2c dual_pcie quad_pcie_sw quad_pcie_cascade; do
         exp_devs=1
         [[ "${topo}" == dual_* ]] && exp_devs=2
         [[ "${topo}" == quad_* ]] && exp_devs=4
-        PROBE_OUT="$(LD_LIBRARY_PATH="${SIM_DIR}:${LLAMA_BIN}:${LD_LIBRARY_PATH:-}" \
+        PROBE_OUT="$(timeout -k 5 30 env LD_LIBRARY_PATH="${SIM_DIR}:${LLAMA_BIN}:${LD_LIBRARY_PATH:-}" \
             GGML_BACKEND_PATH="${PLUGIN_SO}" LD_PRELOAD="${SIM_SO}" \
             CV84X6_SIM_TOPO="${topo}" CV84X6_SIM_EXEC_MODE=timing_only CV84X6_SIM_CUDA=0 \
-            timeout -k 5 30 "${LLAMA_BIN}/llama-cli" --list-devices < /dev/null 2>&1)"
-        found_devs="$(echo "${PROBE_OUT}" | grep -cE "CV84X6" || true)"
-        if [[ "${found_devs}" -lt "${exp_devs}" ]]; then
-            echo "ERROR: 6-topology probe failed for ${topo}: expected >=${exp_devs} CV84X6 device(s), got ${found_devs}" >&2
+            "${LLAMA_BIN}/llama-cli" --list-devices < /dev/null 2>&1)"
+        found_devs="$(awk '$1 == "CV84X6:" {print "CV84X6:0:"} $1 ~ /^CV84X6:[0-9]+:$/ {print $1}' <<< "$PROBE_OUT" | sort)"
+        expected="$(for ((d=0; d<exp_devs; ++d)); do echo "CV84X6:$d:"; done)"
+        if [[ "$found_devs" != "$expected" ]]; then
+            echo "ERROR: $topo: expected $exp_devs distinct CV84X6 devices" >&2
             echo "${PROBE_OUT}" >&2
             exit 1
         fi
-        echo "  [OK] llama-cli --list-devices (${topo}): ${found_devs} device lines"
+        echo "  [OK] llama-cli --list-devices (${topo}): ${exp_devs} device lines"
     done
+    echo "[PASS] S1 unit tests and six topology probes"
+else
+    echo "[PASS] S1 unit tests"
+    echo "[SKIP] S1 device probes require --llama-bin"
+    skipped=1
 fi
-echo "[PASS] S1 6-topology probe & unit tests passed"
 
 # ---------------------------------------------------------------------------
 # [S2] CUDA vs CPU Parity Gate
@@ -132,16 +155,41 @@ if [[ ! -x "${CUDA_TEST}" ]]; then
     echo "ERROR: missing ${CUDA_TEST}" >&2
     exit 1
 fi
-CV84X6_SIM_CUDA=0 "${CUDA_TEST}"
-if [[ "${SKIP_CUDA}" -eq 0 ]]; then
-    CV84X6_SIM_CUDA=auto "${CUDA_TEST}"
+CV84X6_SIM_CUDA=0 "$CUDA_TEST" | tee "$TMP_WORK/cpu.log"
+grep -q 'Backend init: active=0 ' "$TMP_WORK/cpu.log"
+have_cuda=0
+if [[ "$SKIP_CUDA" -eq 0 ]]; then
+    "$CUDA_TEST" | tee "$TMP_WORK/cuda.log"
+    if grep -q 'Backend init: active=1 ' "$TMP_WORK/cuda.log"; then
+        grep -q 'Speedup=' "$TMP_WORK/cuda.log"
+        have_cuda=1
+    fi
 fi
-echo "[PASS] S2 CUDA vs CPU parity passed"
+if [[ $have_cuda -eq 1 ]]; then
+    echo "[PASS] S2 CUDA parity, speedup and CPU fallback"
+else
+    echo "[PASS] S2 CPU fallback"
+    echo "[SKIP] S2 GPU parity and speedup (disabled or unavailable)"
+    skipped=1
+fi
 
-if [[ "${SKIP_MODELS}" -eq 1 || -z "${MODEL_DIR}" || -z "${LLAMA_BIN}" || ! -f "${PLUGIN_SO}" ]]; then
-    echo "=== Simulator Selftest COMPLETE (S1+S2 passed; S3+S4 skipped: no --model-dir/--llama-bin) ==="
+if [[ "$SKIP_MODELS" -eq 1 || -z "$MODEL_DIR" || -z "$LLAMA_BIN" ]]; then
+    echo "[SKIP] S3+S4 require real models and llama binaries"
     exit 0
 fi
+
+# An idle device also prints fallback=0. Require a real graph and check every
+# stats line, including those for other devices, for CPU fallback.
+check_npu_stats() {
+    if ! awk '/^\[cv84x6-ggml-stats\]/ {
+        if ($0 !~ / fallback=0( |$)/ || $0 !~ / mode=npu( |$)/ || $0 !~ / cpu_fallback_ops=0( |$)/) bad=1
+        if (/ graphs=[1-9]/ && / multi_fullnet=[1-9]/) active=1
+    } END {exit (bad || !active)}' "$1"; then
+        echo "ERROR: expected real NPU launches with zero fallback" >&2
+        tail -n 30 "$1" >&2
+        exit 1
+    fi
+}
 
 # ---------------------------------------------------------------------------
 # [S3] 1/2/4-Chip Real-Model Functional & Poison Regression
@@ -152,72 +200,101 @@ COMP_BIN="${LLAMA_BIN}/llama-completion"
 if [[ -f "${M06}" && -x "${COMP_BIN}" ]]; then
     PROMPT="The capital of France is"
     run_greedy() {
-        local label="$1"; shift
-        local log="${TMP_WORK}/s3_${label}.log"
-        local out
-        out="$(env LD_LIBRARY_PATH="${SIM_DIR}:${LLAMA_BIN}:${LD_LIBRARY_PATH:-}" \
-            GGML_BACKEND_PATH="${PLUGIN_SO}" LD_PRELOAD="${SIM_SO}" \
-            CV84X6_GGML_STATS=1 "$@" \
-            timeout -k 10 300 "${COMP_BIN}" -m "${M06}" -no-cnv -p "${PROMPT}" -n 8 \
-            --temp 0 --seed 42 -fa 1 -lm none --no-display-prompt < /dev/null 2>"${log}")"
-        if ! grep -q "fallback=0" "${log}"; then
-            echo "ERROR: [${label}] expected fallback=0" >&2
-            cat "${log}" >&2
+        local label="$1" backend="$2" topo="$3" parallel="$4" poison="$5"
+        shift 5
+        local log="$TMP_WORK/$label.log" out="$TMP_WORK/$label.out" report="$TMP_WORK/$label.json"
+        local -a opts=("CV84X6_SIM_TOPO=$topo" "CV84X6_SIM_EXEC_MODE=full_$backend")
+        if [[ "$backend" == cuda ]]; then opts+=(CV84X6_SIM_CUDA=1); else opts+=(CV84X6_SIM_CUDA=0); fi
+        if [[ -n "$parallel" ]]; then opts+=("CV84X6_MULTI_MODE=$parallel"); fi
+        if [[ "$poison" == 1 ]]; then
+            opts+=(CV84X6_SIM_POISON=1 CV84X6_POISON_ION_MIB=1024 CV84X6_GGML_DEBUG=1)
+        fi
+        if ! timeout -k 10 300 env LD_LIBRARY_PATH="$SIM_DIR:$LLAMA_BIN:${LD_LIBRARY_PATH:-}" \
+            GGML_BACKEND_PATH="$PLUGIN_SO" LD_PRELOAD="$SIM_SO" CV84X6_SIM_REPORT_JSON="$report" \
+            CV84X6_GGML_STATS=1 "${opts[@]}" "$@" "$COMP_BIN" -m "$M06" -no-cnv -p "$PROMPT" -n 8 \
+            --temp 0 --seed 42 -fa 1 -lm none --no-display-prompt < /dev/null >"$out" 2>"$log" ||
+           ! grep -q '[^[:space:]]' "$out"; then
+            echo "ERROR: $label failed or returned empty output" >&2
+            tail -n 30 "$log" >&2
             exit 1
         fi
-        printf '%s' "${out}" | tr '\n' ' ' | sed 's/^ *//;s/ *$//'
+        check_npu_stats "$log"
+        if [[ "$poison" == 1 ]]; then
+            for d in 0 1 2 3; do
+                if ! grep -Fq "poisoned and released 1024.0 MiB ION on dev=$d " "$log"; then
+                    echo "ERROR: $label missing 1024 MiB poison on dev=$d" >&2
+                    exit 1
+                fi
+            done
+        fi
+        python3 - "$report" "$topo" "$backend" <<'PYEOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+gpu = sys.argv[3] == "cuda"
+kernels = d["counters"]["cuda_kernels_launched"]
+if (d["topology"] != sys.argv[2] or d["exec_mode"] != "full_" + sys.argv[3] or
+        type(d["total_launches"]) is not int or d["total_launches"] <= 0 or d["cuda_active"] is not gpu or
+        type(kernels) is not int or (kernels <= 0 if gpu else kernels != 0)):
+    sys.exit("ERROR: requested simulator mode or kernel execution not observed")
+PYEOF
+        if [[ "$label" != gold ]]; then
+            cmp "$TMP_WORK/gold.out" "$out" || { echo "ERROR: $label greedy mismatch" >&2; exit 1; }
+            echo "  [OK] $label: EXACT_MATCH (fallback=0)"
+        fi
     }
 
-    GOLD="$(run_greedy soc_cpu CV84X6_SIM_TOPO=single_soc CV84X6_SIM_EXEC_MODE=full_cpu CV84X6_SIM_CUDA=0)"
-    echo "  [GOLD] single_soc CPU : ${GOLD}"
-
-    for cfg in \
-        "dual_c2c_tp2|CV84X6_SIM_TOPO=dual_c2c CV84X6_MULTI_MODE=tp CV84X6_SIM_EXEC_MODE=full_cpu CV84X6_SIM_CUDA=0" \
-        "dual_c2c_tp2_c2c0|CV84X6_SIM_TOPO=dual_c2c CV84X6_MULTI_MODE=tp CV84X6_C2C_ALLREDUCE=0 CV84X6_SIM_EXEC_MODE=full_cpu CV84X6_SIM_CUDA=0" \
-        "dual_c2c_pp2|CV84X6_SIM_TOPO=dual_c2c CV84X6_MULTI_MODE=pp CV84X6_SIM_EXEC_MODE=full_cpu CV84X6_SIM_CUDA=0" \
-        "quad_sw_tp4|CV84X6_SIM_TOPO=quad_pcie_sw CV84X6_MULTI_MODE=tp CV84X6_SIM_EXEC_MODE=full_cpu CV84X6_SIM_CUDA=0" \
-        "quad_cas_tp4_poison|CV84X6_SIM_TOPO=quad_pcie_cascade CV84X6_MULTI_MODE=tp CV84X6_SIM_EXEC_MODE=full_cpu CV84X6_SIM_CUDA=0 CV84X6_SIM_POISON=1 CV84X6_POISON_ION_MIB=1024" \
-        "quad_cas_pp4_poison|CV84X6_SIM_TOPO=quad_pcie_cascade CV84X6_MULTI_MODE=pp CV84X6_SIM_EXEC_MODE=full_cpu CV84X6_SIM_CUDA=0 CV84X6_SIM_POISON=1 CV84X6_POISON_ION_MIB=1024"; do
-        name="${cfg%%|*}"
-        env_str="${cfg#*|}"
-        # shellcheck disable=SC2086
-        GOT="$(run_greedy "${name}" ${env_str})"
-        if [[ "${GOT}" != "${GOLD}" ]]; then
-            echo "ERROR: [${name}] greedy mismatch!" >&2
-            echo "  GOLD: ${GOLD}" >&2
-            echo "  GOT : ${GOT}" >&2
-            exit 1
-        fi
-        echo "  [OK]   ${name}: EXACT_MATCH (fallback=0)"
+    run_greedy gold cpu single_soc "" 0
+    printf '  [GOLD] single_soc CPU: '
+    cat "$TMP_WORK/gold.out"
+    echo
+    backends=(cpu)
+    if [[ $have_cuda -eq 1 ]]; then backends+=(cuda); fi
+    for backend in "${backends[@]}"; do
+        run_greedy "${backend}_dual_c2c_tp2" "$backend" dual_c2c tp 0 CV84X6_C2C_ALLREDUCE=1
+        run_greedy "${backend}_dual_c2c_tp2_c2c0" "$backend" dual_c2c tp 0 CV84X6_C2C_ALLREDUCE=0
+        run_greedy "${backend}_dual_c2c_pp2" "$backend" dual_c2c pp 0
+        run_greedy "${backend}_quad_sw_tp4" "$backend" quad_pcie_sw tp 0
+        run_greedy "${backend}_quad_cas_tp4_poison" "$backend" quad_pcie_cascade tp 1
+        run_greedy "${backend}_quad_cas_pp4_poison" "$backend" quad_pcie_cascade pp 1
     done
     echo "[PASS] S3 1/2/4-chip functional & poison regression passed"
 else
+    skipped=1
     echo "  [SKIP] S3: ${M06} or ${COMP_BIN} not present"
 fi
 
 # ---------------------------------------------------------------------------
-# [S4] < 5.0% Calibration Timing Regression Gate
+# [S4] Calibration timing (5%, except 10% for 4B TP2 C2C-off prefill)
 # ---------------------------------------------------------------------------
-echo "--- [S4] < 5.0% Calibration Timing Regression Gate ---"
+echo "--- [S4] Calibration timing (5%, except 10% for 4B TP2 C2C-off prefill) ---"
 M4B="${MODEL_DIR}/Qwen3.5-4B-Q4_K_M.gguf"
 if [[ -f "${M4B}" && -x "${LLAMA_BIN}/llama-bench" ]]; then
     check_timing() {
         local model_path="$1" label="$2" ub="$3" ref_pp="$4" ref_tg="$5" max_pp_err="$6" max_tg_err="$7"; shift 7
         local rep="${TMP_WORK}/s4_${label}.json"
-        env LD_LIBRARY_PATH="${SIM_DIR}:${LLAMA_BIN}:${LD_LIBRARY_PATH:-}" \
+        local log="$TMP_WORK/s4_${label}.log" topo="${1#CV84X6_SIM_TOPO=}"
+        if ! timeout -k 10 240 env LD_LIBRARY_PATH="${SIM_DIR}:${LLAMA_BIN}:${LD_LIBRARY_PATH:-}" \
             GGML_BACKEND_PATH="${PLUGIN_SO}" LD_PRELOAD="${SIM_SO}" \
-            CV84X6_SIM_EXEC_MODE=timing_only CV84X6_SIM_REPORT_JSON="${rep}" "$@" \
-            timeout -k 10 240 "${LLAMA_BIN}/llama-bench" \
-            -m "${model_path}" -p 512 -n 4 -r 1 -fa 1 -lm none -b 2048 -ub "${ub}" >/dev/null 2>&1
-        python3 - "${label}" "${rep}" "${ref_pp}" "${ref_tg}" "${max_pp_err}" "${max_tg_err}" << 'PYEOF'
-import json, sys
+            CV84X6_GGML_STATS=1 CV84X6_SIM_CUDA=0 CV84X6_SIM_EXEC_MODE=timing_only CV84X6_SIM_REPORT_JSON="${rep}" "$@" \
+            "${LLAMA_BIN}/llama-bench" \
+            -m "${model_path}" -p 512 -n 4 -r 1 -fa 1 -lm none -b 2048 -ub "${ub}" >/dev/null 2>"$log"; then
+            tail -n 30 "$log" >&2
+            exit 1
+        fi
+        check_npu_stats "$log"
+        python3 - "${label}" "${rep}" "${ref_pp}" "${ref_tg}" "${max_pp_err}" "${max_tg_err}" "$topo" << 'PYEOF'
+import json, math, sys
 label, rep = sys.argv[1], sys.argv[2]
 rpp, rtg = float(sys.argv[3]), float(sys.argv[4])
 mpp, mtg = float(sys.argv[5]), float(sys.argv[6])
 d = json.load(open(rep))
 pp, tg = d["predicted_prefill_tps"], d["predicted_decode_tps"]
-epp = abs(pp - rpp) / rpp * 100.0 if rpp > 0 else 0.0
-etg = abs(tg - rtg) / rtg * 100.0 if rtg > 0 else 0.0
+if (d["exec_mode"] != "timing_only" or d["topology"] != sys.argv[7] or
+        type(d["total_launches"]) is not int or d["total_launches"] <= 0 or
+        not all(type(x) in (int, float) and math.isfinite(x) and x > 0 for x in (rpp, rtg, pp, tg))):
+    sys.exit(f"ERROR: [{label}] invalid timing report")
+epp = abs(pp - rpp) / rpp * 100.0
+etg = abs(tg - rtg) / rtg * 100.0
 print(f"  [{label:22s}] pp={pp:7.2f} vs {rpp:7.2f} (err={epp:4.2f}%) | tg={tg:6.2f} vs {rtg:6.2f} (err={etg:4.2f}%)")
 if epp > mpp or etg > mtg:
     print(f"ERROR: [{label}] exceeded calibration threshold ({mpp}%/{mtg}%)!", file=sys.stderr)
@@ -236,10 +313,18 @@ PYEOF
         check_timing "${M27B}" "q38_27b_tp2_c2c0"    512  566.35 7.67 5.0 5.0 CV84X6_SIM_TOPO=dual_c2c CV84X6_MULTI_MODE=tp CV84X6_C2C_ALLREDUCE=0
         check_timing "${M27B}" "q38_27b_tp2_hostxfer" 512 302.36 6.84 5.0 5.0 CV84X6_SIM_TOPO=dual_pcie CV84X6_MULTI_MODE=tp CV84X6_FORCE_HOST_XFER=1
         check_timing "${M27B}" "q38_27b_pp2_ub2k"    2048 620.28 5.86 5.0 5.0 CV84X6_SIM_TOPO=dual_c2c CV84X6_MULTI_MODE=pp
+    else
+        skipped=1
+        echo "[SKIP] S4 additional anchors require the 27B model"
     fi
-    echo "[PASS] S4 calibration timing regression gate passed"
+    echo "[PASS] S4 calibration checks for available models"
 else
+    skipped=1
     echo "  [SKIP] S4: ${M4B} not present"
 fi
 
-echo "=== CV84X6 Simulator Selftest Suite ALL PASSED ==="
+if [[ $skipped -eq 0 ]]; then
+    echo "=== CV84X6 Simulator Selftest Suite ALL PASSED ==="
+else
+    echo "=== Simulator checks completed with skips ==="
+fi

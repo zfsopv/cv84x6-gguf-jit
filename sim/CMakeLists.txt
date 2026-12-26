@@ -130,6 +130,10 @@ target_link_libraries(cv84x6-sim-report PRIVATE cv84x6_sim_core)
 target_compile_options(cv84x6-sim-report PRIVATE -Wall -Wextra -Wpedantic)
 
 if(CV84X6_BUILD_TESTS)
+    add_test(NAME test_sim_selftest COMMAND bash
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sim_selftest.sh"
+        "${CMAKE_SOURCE_DIR}/tools/run_sim_selftest.sh")
+
     add_executable(test_sim_topologies tests/test_sim_topologies.cpp)
     target_include_directories(test_sim_topologies PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
