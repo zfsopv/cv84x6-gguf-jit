@@ -2,6 +2,7 @@
 
 #include "llm_batch.hpp"
 #include "next_token.hpp"
+#include "moe/weights.hpp"
 
 namespace cv84x6::backend {
 
@@ -63,7 +64,11 @@ struct MultiDomainRequest {
     std::vector<KvDomain> domains{};
     std::vector<uint32_t> layer_domain{};
     uint32_t max_ffn = 0, max_n_heads = 0, max_n_kv_heads = 0, max_head_dim = 0;
+    uint32_t max_ffn_exp = 0, max_top_k = 0, max_experts = 0;
     bool any_attn_gate = false, any_sep_attn_gate = false;
+    bool all_pmoe_sliced = true;
+    std::vector<ResolvedMoeWeights> pmoe_w{};
+    const MoeAuxPack* pmoe_aux = nullptr;
     bool mrope_used = false;
     std::vector<int32_t> prune_ids_host{}, prune_keep_host{};
     bool prune_is_identity = (g.prune_ids == nullptr);
@@ -104,12 +109,17 @@ struct MultiDomainRequest {
         {22u, 23u, 24u, 25u},
         {7u,  8u,  11u, 13u},
     };
+    static constexpr uint8_t kTagPmoeRouter = 16u;
+    static constexpr uint8_t kTagPmoeAux = 30u;
 
     bool discover();
     bool prepare_masks();
     bool stage_inputs();
     void upload_ple_tok_rows(const NeuronLayout& nl, const std::vector<uint32_t>& tok_list);
     void upload_hidden_rows(const NeuronLayout& nl, const std::vector<uint32_t>& tok_list);
+    void fill_domains_rope_mask(const std::vector<RopeMaskLayout>& dom_layouts, uint64_t total_rope_bytes,
+                                const int32_t* pos_ptr, const std::vector<uint32_t>& tok_list, uint32_t cur_M,
+                                const std::vector<uint32_t>& dom_buckets, bool use_pruned_masks);
     void fill_all_domains_rope_mask(const CachedLlmPlan& plan, const int32_t* pos_ptr,
                                     const std::vector<uint32_t>& tok_list, uint32_t cur_M,
                                     const std::vector<uint32_t>& dom_buckets, bool use_pruned_masks);
@@ -119,6 +129,9 @@ struct MultiDomainRequest {
     CachedLlmPlan build_md_plan(const MultiDomainPlanReq& mreq);
     CachedLlmPlan* lookup_or_build_md_prefill(uint64_t plan_key, const MultiDomainPlanReq& mreq, bool use_lru);
     ggml_status run();
+    ggml_status run_parallel_moe();
+    ggml_status pmoe_decode(bool decode_streams_identity);
+    ggml_status pmoe_prefill();
     ggml_status decode(bool decode_streams_identity);
     ggml_status prefill();
     void prefill_prefix();

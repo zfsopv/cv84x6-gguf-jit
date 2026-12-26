@@ -253,9 +253,12 @@ void MoeRequest::run_prefill_layers(const PrefillConfig& config, CachedMoePrefil
         const float* bias_ptr = aux.layers[i].exp_probs_b_host.empty()
                                     ? nullptr
                                     : aux.layers[i].exp_probs_b_host.data();
+        const float* dscale_ptr = aux.layers[i].down_exps_scale_host.empty()
+                                      ? nullptr
+                                      : aux.layers[i].down_exps_scale_host.data();
         MoeRouteResult route = select_k
-            ? moe_route_selected(scores_ptr, cur_M, rp, 2048u)
-            : moe_route_tokens(scores_ptr, cur_M, rp, npu_gated, bias_ptr, 2048u);
+            ? moe_route_selected(scores_ptr, cur_M, rp, 2048u, dscale_ptr)
+            : moe_route_tokens(scores_ptr, cur_M, rp, npu_gated, bias_ptr, 2048u, dscale_ptr);
         tot_buckets += route.buckets.size();
         if (do_prof) tp_route += now_ms() - tr0;
 

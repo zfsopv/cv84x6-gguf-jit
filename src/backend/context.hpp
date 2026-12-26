@@ -257,6 +257,12 @@ struct BackendContext {
     std::deque<uint64_t> bidir_lru;
     std::unordered_map<uint64_t, CachedShortConvLlmPlan> shortconv_plans;
     std::deque<uint64_t> shortconv_lru;
+    std::unordered_map<uint64_t, CachedParallelMoeDecodePlan> pmoe_decode_plans;
+    std::deque<uint64_t> pmoe_decode_lru;
+    std::unordered_map<uint64_t, CachedParallelMoePrefillPlan> pmoe_prefill_plans;
+    std::deque<uint64_t> pmoe_prefill_lru;
+    uint64_t tail_pmoe_prefill_key = 0;
+    CachedParallelMoePrefillPlan tail_pmoe_prefill_plan;
 #endif
 
     // Reusable host scratch buffers (zero per-token heap churn!)

@@ -263,4 +263,39 @@ struct CachedShortConvLlmPlan {
     UploadedCmdBuffer cmd;
 };
 
+struct CachedParallelMoeDecodePlan {
+    NeuronLayout neuron_layout;
+    MoeScratchLayout moe_scratch;
+    std::vector<RopeMaskLayout> domain_rope_layouts;
+    uint64_t total_rope_bytes = 0;
+    uint64_t off_dense_act = 0;
+    uint64_t off_dense_out = 0;
+    uint64_t off_moe_norm = 0;
+    uint64_t off_router_in = 0;
+    uint64_t off_moe_out = 0;
+    uint64_t total_act_bytes = 0;
+    uint32_t max_experts = 0;
+    bool includes_head = false;
+    detail::StaticProgram cmd;
+};
+
+struct CachedParallelMoePrefillPlan {
+    NeuronLayout neuron_layout;
+    MoeScratchLayout moe_scratch;
+    std::vector<RopeMaskLayout> domain_rope_layouts;
+    uint64_t total_rope_bytes = 0;
+    uint64_t off_dense_act = 0;
+    uint64_t off_dense_out = 0;
+    uint64_t off_moe_norm = 0;
+    uint64_t off_router_in = 0;
+    uint64_t off_moe_out = 0;
+    uint64_t total_act_bytes = 0;
+    uint32_t chunk_M = 1;
+    uint32_t max_experts = 0;
+    std::vector<uint32_t> prefill_selection;
+    uint64_t prefill_iota_offset = 0;
+    std::vector<detail::StaticProgram> pre_cmds;
+    std::vector<MultiCoreCmdBuffer> post_cmds;
+};
+
 } // namespace cv84x6::backend

@@ -17,7 +17,8 @@ bool resolve_moe_layer_weights(const MatchedLlmLayer& l, BufferContext* wbuf0, R
         auto it = wbuf0->repacked_map.find(wbuf0->offset_of(t));
         return it == wbuf0->repacked_map.end() ? nullptr : &it->second;
     };
-    const auto* dm = lookup(l.moe.down_exps_w);
+    const MatchedMoeFfn& moe = l.is_parallel_dense_moe ? l.parallel_moe.moe : l.moe;
+    const auto* dm = lookup(moe.down_exps_w);
     if (!dm) return false;
     out.down_w = dm->w_offset;
     out.down_q = dm->q_offset;
@@ -27,8 +28,8 @@ bool resolve_moe_layer_weights(const MatchedLlmLayer& l, BufferContext* wbuf0, R
     out.down_sliced = dm->moe_sliced;
     out.group_size = dm->group_size;
 
-    if (l.moe.gate_up_exps_w != nullptr) {
-        const auto* gum = lookup(l.moe.gate_up_exps_w);
+    if (moe.gate_up_exps_w != nullptr) {
+        const auto* gum = lookup(moe.gate_up_exps_w);
         if (!gum || gum->group_size != dm->group_size) return false;
         if (gum->weight_bits == 5u || gum->weight_bits == 6u) return false; // split-plane merged unsupported
         const uint32_t p0 = (gum->weight_bits == 8u) ? gum->K : (gum->K / 2u);
@@ -37,8 +38,8 @@ bool resolve_moe_layer_weights(const MatchedLlmLayer& l, BufferContext* wbuf0, R
         out.gate_w = gum->w_offset;
         out.gate_q = gum->q_offset;
         out.stride_gate = gum->expert_stride;
-        out.up_w = gum->w_offset + static_cast<uint64_t>(l.moe.ffn_exp_size) * p0;
-        out.up_q = gum->q_offset + static_cast<uint64_t>(l.moe.ffn_exp_size) * ng * q_eb;
+        out.up_w = gum->w_offset + static_cast<uint64_t>(moe.ffn_exp_size) * p0;
+        out.up_q = gum->q_offset + static_cast<uint64_t>(moe.ffn_exp_size) * ng * q_eb;
         out.stride_up = gum->expert_stride;
         out.gate_bits = gum->weight_bits;
         out.up_bits = gum->weight_bits;
@@ -58,8 +59,8 @@ bool resolve_moe_layer_weights(const MatchedLlmLayer& l, BufferContext* wbuf0, R
             out.up_sliced.q_base += static_cast<uint64_t>(half_s) * gum->moe_sliced.q_slice_stride;
         }
     } else {
-        const auto* gm = lookup(l.moe.gate_exps_w);
-        const auto* um = lookup(l.moe.up_exps_w);
+        const auto* gm = lookup(moe.gate_exps_w);
+        const auto* um = lookup(moe.up_exps_w);
         if (!gm || gm->group_size != dm->group_size || !um || um->group_size != dm->group_size) return false;
         out.gate_w = gm->w_offset;
         out.gate_q = gm->q_offset;
@@ -75,10 +76,10 @@ bool resolve_moe_layer_weights(const MatchedLlmLayer& l, BufferContext* wbuf0, R
         out.up_sliced = um->moe_sliced;
     }
 
-    if (l.moe.has_shared_expert) {
-        const auto* sgm = lookup(l.moe.shexp_gate_w);
-        const auto* sum = lookup(l.moe.shexp_up_w);
-        const auto* sdm = lookup(l.moe.shexp_down_w);
+    if (moe.has_shared_expert) {
+        const auto* sgm = lookup(moe.shexp_gate_w);
+        const auto* sum = lookup(moe.shexp_up_w);
+        const auto* sdm = lookup(moe.shexp_down_w);
         if (!sgm || !sum || !sdm || sgm->group_size != dm->group_size ||
             sum->group_size != dm->group_size || sdm->group_size != dm->group_size) return false;
         out.has_shared = true;
@@ -94,11 +95,11 @@ bool resolve_moe_layer_weights(const MatchedLlmLayer& l, BufferContext* wbuf0, R
         out.sh_down_q = sdm->q_offset;
         out.sh_down_bits = sdm->weight_bits;
         out.sh_down_sym_zp = sdm->sym_zp_bf16;
-        if (l.moe.shexp_gate_inp_w != nullptr) {
-            if (l.moe.shexp_gate_inp_w->buffer != l.attn_norm_w->buffer) return false;
+        if (moe.shexp_gate_inp_w != nullptr) {
+            if (moe.shexp_gate_inp_w->buffer != l.attn_norm_w->buffer) return false;
             out.has_shared_gate = true;
-            out.sh_gate_bf16 = l.moe.shexp_gate_inp_w->type == GGML_TYPE_BF16;
-            out.sh_gate_inp = wbuf0->offset_of(l.moe.shexp_gate_inp_w);
+            out.sh_gate_bf16 = moe.shexp_gate_inp_w->type == GGML_TYPE_BF16;
+            out.sh_gate_inp = wbuf0->offset_of(moe.shexp_gate_inp_w);
         }
     }
     return true;
@@ -121,7 +122,8 @@ const MoeAuxPack& ensure_moe_aux_pack(BufferContext* wbuf0, BareRuntime& rt, con
         mix(static_cast<uint64_t>(t->type));
     };
     for (const auto& l : g.layers) {
-        mix((l.is_gdn ? 1u : 0u) | (l.is_moe ? 2u : 0u) | (l.ple.active ? 4u : 0u));
+        mix((l.is_gdn ? 1u : 0u) | (l.is_moe ? 2u : 0u) | (l.ple.active ? 4u : 0u) |
+            (l.is_parallel_dense_moe ? 8u : 0u));
         if (l.is_gdn) {
             mix_t(l.gdn_conv_w);
             mix_t(l.gdn_wbeta_alpha);
@@ -132,10 +134,12 @@ const MoeAuxPack& ensure_moe_aux_pack(BufferContext* wbuf0, BareRuntime& rt, con
             mix_t(l.ple.ple_conv1d);
             mix(l.ple.conv_kernel);
         }
-        if (l.is_moe) {
-            mix(l.moe.n_experts);
-            mix_t(l.moe.gate_inp_w);
-            mix_t(l.moe.exp_probs_b);
+        if (l.is_moe || l.is_parallel_dense_moe) {
+            const auto& moe = l.is_parallel_dense_moe ? l.parallel_moe.moe : l.moe;
+            mix(moe.n_experts);
+            mix_t(moe.gate_inp_w);
+            mix_t(moe.exp_probs_b);
+            mix_t(moe.down_exps_scale);
         }
     }
     {
@@ -182,16 +186,21 @@ const MoeAuxPack& ensure_moe_aux_pack(BufferContext* wbuf0, BareRuntime& rt, con
             const size_t hc_dim = static_cast<size_t>(g.hc_mult) * g.hidden_size;
             o.ple_conv_w_off = reserve(static_cast<size_t>(l.ple.conv_kernel) * hc_dim * sizeof(float));
         }
-        if (l.is_moe) {
-            max_experts = std::max(max_experts, l.moe.n_experts);
-            if (is_float_w(l.moe.gate_inp_w)) {
+        if (l.is_moe || l.is_parallel_dense_moe) {
+            const auto& moe = l.is_parallel_dense_moe ? l.parallel_moe.moe : l.moe;
+            max_experts = std::max(max_experts, moe.n_experts);
+            if (is_float_w(moe.gate_inp_w)) {
                 o.router_is_bf16 = true;
-                o.router_w_bf16_off = reserve(static_cast<size_t>(l.moe.gate_inp_w->ne[0]) *
-                                              static_cast<size_t>(l.moe.gate_inp_w->ne[1]) * sizeof(uint16_t));
+                o.router_w_bf16_off = reserve(static_cast<size_t>(moe.gate_inp_w->ne[0]) *
+                                              static_cast<size_t>(moe.gate_inp_w->ne[1]) * sizeof(uint16_t));
             }
-            if (l.moe.exp_probs_b != nullptr) {
+            if (moe.exp_probs_b != nullptr) {
                 o.has_exp_probs_b = true;
-                o.exp_probs_b_off = reserve(static_cast<size_t>(l.moe.n_experts) * sizeof(float));
+                o.exp_probs_b_off = reserve(static_cast<size_t>(moe.n_experts) * sizeof(float));
+            }
+            if (moe.down_exps_scale != nullptr) {
+                o.has_down_exps_scale = true;
+                o.down_exps_scale_off = reserve(static_cast<size_t>(moe.n_experts) * sizeof(float));
             }
         }
     }
@@ -243,19 +252,39 @@ const MoeAuxPack& ensure_moe_aux_pack(BufferContext* wbuf0, BareRuntime& rt, con
             }
             aux_ion.upload(tmaj.data(), tmaj.size() * sizeof(float), static_cast<size_t>(o.ple_conv_w_off));
         }
-        if (l.is_moe) {
-            if (o.router_is_bf16) upload_float_as_bf16(l.moe.gate_inp_w, o.router_w_bf16_off);
-            if (l.moe.exp_probs_b != nullptr) {
-                o.exp_probs_b_host = fetch_tensor_as_f32_flat(l.moe.exp_probs_b);
-                if (o.exp_probs_b_host.size() < l.moe.n_experts ||
+        if (l.is_moe || l.is_parallel_dense_moe) {
+            const auto& moe = l.is_parallel_dense_moe ? l.parallel_moe.moe : l.moe;
+            if (o.router_is_bf16) upload_float_as_bf16(moe.gate_inp_w, o.router_w_bf16_off);
+            if (moe.exp_probs_b != nullptr) {
+                o.exp_probs_b_host = fetch_tensor_as_f32_flat(moe.exp_probs_b);
+                if (o.exp_probs_b_host.size() < moe.n_experts ||
                     !std::all_of(o.exp_probs_b_host.begin(), o.exp_probs_b_host.end(),
                                  [](float v) { return std::isfinite(v); })) {
                     throw std::domain_error("invalid MoE router bias");
                 }
                 if (o.has_exp_probs_b) {
                     aux_ion.upload(o.exp_probs_b_host.data(),
-                                   static_cast<size_t>(l.moe.n_experts) * sizeof(float),
+                                   static_cast<size_t>(moe.n_experts) * sizeof(float),
                                    static_cast<size_t>(o.exp_probs_b_off));
+                }
+            }
+            if (moe.down_exps_scale != nullptr) {
+                auto raw_s = fetch_tensor_as_f32_flat(moe.down_exps_scale);
+                if (raw_s.size() == 1u) {
+                    o.down_exps_scale_host.assign(moe.n_experts, raw_s[0]);
+                } else if (raw_s.size() >= moe.n_experts) {
+                    o.down_exps_scale_host.assign(raw_s.begin(), raw_s.begin() + moe.n_experts);
+                } else {
+                    throw std::domain_error("invalid MoE down_exps_scale size");
+                }
+                if (!std::all_of(o.down_exps_scale_host.begin(), o.down_exps_scale_host.end(),
+                                 [](float v) { return std::isfinite(v); })) {
+                    throw std::domain_error("non-finite MoE down_exps_scale");
+                }
+                if (o.has_down_exps_scale) {
+                    aux_ion.upload(o.down_exps_scale_host.data(),
+                                   static_cast<size_t>(moe.n_experts) * sizeof(float),
+                                   static_cast<size_t>(o.down_exps_scale_off));
                 }
             }
         }

@@ -41,6 +41,7 @@ struct MatchedMoeFfn {
     const ggml_tensor* up_exps_w = nullptr;       // [hidden, ffn_exp, n_experts] (when separate)
     const ggml_tensor* gate_up_exps_w = nullptr;  // [hidden, 2*ffn_exp, n_experts] (when merged)
     const ggml_tensor* down_exps_w = nullptr;     // [ffn_exp, hidden, n_experts]
+    const ggml_tensor* down_exps_scale = nullptr; // Optional [n_experts] or [1] F32 per-expert scale (src[3])
 
     uint32_t n_experts = 0;
     uint32_t top_k = 0;

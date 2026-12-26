@@ -530,6 +530,16 @@ ggml_status matmul_id_fallback(const ggml_tensor* node) {
     const size_t top_k = static_cast<size_t>(node->ne[1]);
     const size_t M = static_cast<size_t>(node->ne[2]);
     const size_t x_ne1 = static_cast<size_t>(node->src[1]->ne[1]);
+    std::vector<float> scale_as;
+    bool per_expert_scale = false;
+    if (node->src[3] != nullptr) {
+        scale_as = fetch_tensor_as_f32_flat(node->src[3]);
+        if (scale_as.size() == E) {
+            per_expert_scale = true;
+        } else if (scale_as.size() != 1u) {
+            return GGML_STATUS_FAILED;
+        }
+    }
     std::vector<float> out(M * top_k * N, 0.0f);
     for (size_t m = 0; m < M; ++m) {
         for (size_t s = 0; s < top_k; ++s) {
@@ -541,11 +551,12 @@ ggml_status matmul_id_fallback(const ggml_tensor* node) {
             const size_t xs = s % x_ne1;
             const float* xm = x.data() + (m * x_ne1 + xs) * K;
             float* ym = out.data() + (m * top_k + s) * N;
+            const float sc = scale_as.empty() ? 1.0f : (per_expert_scale ? scale_as[static_cast<size_t>(eid)] : scale_as[0]);
             for (size_t n = 0; n < N; ++n) {
                 const float* wn = we + n * K;
                 double acc = 0.0;
                 for (size_t k = 0; k < K; ++k) acc += static_cast<double>(xm[k]) * wn[k];
-                ym[n] = static_cast<float>(acc);
+                ym[n] = static_cast<float>(acc) * sc;
             }
         }
     }

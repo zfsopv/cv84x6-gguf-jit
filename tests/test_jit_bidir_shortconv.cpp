@@ -992,6 +992,322 @@ TEST_CASE(g3_parallel_dense_moe_geglu_and_swiglu) {
     }
 }
 
+TEST_CASE(g3_moe_geglu_down_exps_scale_decode_and_prefill_1_2_4core) {
+    DetRng rng(0x6E645C01ULL);
+
+    for (uint32_t ncores : {1u, 2u, 4u}) {
+        const uint32_t H = 256u;
+        const uint32_t E_ffn = 128u;
+        const uint32_t n_exp = 8u;
+        const uint32_t top_k = 2u;
+        const uint32_t gs = 32u;
+
+        std::vector<Dq2PackedWeight> mg_pws(n_exp), mu_pws(n_exp), md_pws(n_exp);
+        std::vector<std::vector<float>> mg_f32(n_exp), mu_f32(n_exp), md_f32(n_exp);
+        for (uint32_t e = 0; e < n_exp; ++e) {
+            mg_pws[e] = make_rand_dq2_weight(rng, E_ffn, H, 4u, gs);
+            mu_pws[e] = make_rand_dq2_weight(rng, E_ffn, H, 4u, gs);
+            md_pws[e] = make_rand_dq2_weight(rng, H, E_ffn, 4u, gs);
+            mg_f32[e] = simulate_dq2_to_f32(mg_pws[e]);
+            mu_f32[e] = simulate_dq2_to_f32(mu_pws[e]);
+            md_f32[e] = simulate_dq2_to_f32(md_pws[e]);
+        }
+        MoeSlicedWeightLayout sl_g, sl_u, sl_d;
+        ASSERT_TRUE(plan_moe_sliced_weight_layout(E_ffn, H, n_exp, 4u, gs, 0, sl_g));
+        ASSERT_TRUE(plan_moe_sliced_weight_layout(E_ffn, H, n_exp, 4u, gs, 0, sl_u));
+        ASSERT_TRUE(plan_moe_sliced_weight_layout(H, E_ffn, n_exp, 4u, gs, 0, sl_d));
+        std::vector<uint8_t> sl_g_bytes, sl_u_bytes, sl_d_bytes;
+        pack_moe_sliced_weight(mg_pws, sl_g, sl_g_bytes);
+        pack_moe_sliced_weight(mu_pws, sl_u, sl_u_bytes);
+        pack_moe_sliced_weight(md_pws, sl_d, sl_d_bytes);
+
+        auto router_w_bf = f32_to_bf16_vec(make_rand_f32(rng, static_cast<size_t>(n_exp) * H, -0.5f, 0.5f));
+        auto router_w_f32 = bf16_to_f32_vec(router_w_bf);
+        auto down_scale = make_rand_f32(rng, n_exp, 0.25f, 2.25f);
+        std::vector<uint32_t> iota_u32(n_exp);
+        std::iota(iota_u32.begin(), iota_u32.end(), 0u);
+
+        uint64_t wcur = 0;
+        auto alloc_w = [&](uint64_t b) { uint64_t a = wcur; wcur = align_up(wcur + b, 4096ULL); return a; };
+        const uint64_t off_sl_g = alloc_w(sl_g_bytes.size());
+        const uint64_t off_sl_u = alloc_w(sl_u_bytes.size());
+        const uint64_t off_sl_d = alloc_w(sl_d_bytes.size());
+        sl_g.w0_base += off_sl_g; if (sl_g.p1_kb) sl_g.w1_base += off_sl_g; sl_g.q_base += off_sl_g;
+        sl_u.w0_base += off_sl_u; if (sl_u.p1_kb) sl_u.w1_base += off_sl_u; sl_u.q_base += off_sl_u;
+        sl_d.w0_base += off_sl_d; if (sl_d.p1_kb) sl_d.w1_base += off_sl_d; sl_d.q_base += off_sl_d;
+
+        uint64_t auxcur = 0;
+        auto alloc_aux = [&](uint64_t b) { uint64_t a = auxcur; auxcur = align_up(auxcur + b, 4096ULL); return a; };
+        const uint64_t off_rw = alloc_aux(router_w_bf.size() * 2ULL);
+        const uint64_t off_iota = alloc_aux(iota_u32.size() * 4ULL);
+        const uint64_t off_dscale = alloc_aux(down_scale.size() * 4ULL);
+
+        // 1. On-chip Decode M=2 (emit_moe_routed_rows with separate router_in & moe_in, GeluTanh, down_exps_scale)
+        {
+            const uint32_t M = 2u;
+            auto rin_bf = f32_to_bf16_vec(make_rand_f32(rng, static_cast<size_t>(M) * H, -0.7f, 0.7f));
+            auto min_bf = f32_to_bf16_vec(make_rand_f32(rng, static_cast<size_t>(M) * H, -0.7f, 0.7f));
+            auto rin_ref = bf16_to_f32_vec(rin_bf);
+            auto min_ref = bf16_to_f32_vec(min_bf);
+
+            uint64_t acur = 0;
+            auto alloc_a = [&](uint64_t b) { uint64_t a = acur; acur = align_up(acur + b, 4096ULL); return a; };
+            const uint64_t off_rin = alloc_a(static_cast<uint64_t>(M) * H * 2ULL);
+            const uint64_t off_min = alloc_a(static_cast<uint64_t>(M) * H * 2ULL);
+            const uint64_t off_out = alloc_a(static_cast<uint64_t>(M) * H * 2ULL);
+            const uint64_t off_sw = alloc_a(static_cast<uint64_t>(top_k) * E_ffn * 2ULL);
+            const uint64_t off_scores = alloc_a(static_cast<uint64_t>(M) * n_exp * 4ULL);
+            const uint64_t off_idx = alloc_a(static_cast<uint64_t>(M) * top_k * kEuBytes);
+            const uint64_t off_wt = alloc_a(static_cast<uint64_t>(M) * top_k * kEuBytes);
+
+            MoeRouterTopKConfig rtk;
+            rtk.M = M;
+            rtk.hidden_size = H;
+            rtk.n_experts = n_exp;
+            rtk.top_k = top_k;
+            rtk.gating_func = MoeGatingFunc::Softmax;
+            rtk.normalize_weights = true;
+            rtk.has_down_exps_scale = true;
+            rtk.tag_input = 4u;
+            rtk.offset_input = off_rin;
+            rtk.tag_weight = 30u;
+            rtk.offset_weight = off_rw;
+            rtk.tag_aux = 30u;
+            rtk.offset_iota_u32 = off_iota;
+            rtk.offset_down_exps_scale = off_dscale;
+            rtk.tag_scratch = 4u;
+            rtk.offset_router_scores = off_scores;
+            rtk.offset_top_idx_eu = off_idx;
+            rtk.offset_top_w_eu = off_wt;
+            rtk.emit_end_barrier = true;
+
+            MoeFfnOnChipDecodeConfig omc;
+            omc.hidden_size = H;
+            omc.ffn_exp_size = E_ffn;
+            omc.n_experts = n_exp;
+            omc.top_k = top_k;
+            omc.group_size = gs;
+            omc.gate_bits = 4u; omc.up_bits = 4u; omc.down_bits = 4u;
+            omc.tag_weights = 9u;
+            omc.gate_sliced = sl_g; omc.up_sliced = sl_u; omc.down_sliced = sl_d;
+            omc.tag_routing = 4u;
+            omc.offset_top_idx_eu = off_idx;
+            omc.offset_top_w_eu = off_wt;
+            omc.tag_act = 4u;
+            omc.offset_norm_x = off_min;
+            omc.offset_hidden = off_out;
+            omc.offset_out = off_out;
+            omc.offset_moe_swiglu = off_sw;
+            omc.fuse_residual_add = false;
+            omc.glu_act = GluAct::GeluTanh;
+            omc.emit_start_barrier = false;
+            omc.emit_end_barrier = true;
+
+            MultiCoreCmdBuffer cmd(CoreTopology{0, ncores});
+            uint16_t msg = 0x18;
+            cmd.emit_all_cores_barrier(msg++);
+            emit_moe_routed_rows(cmd, rtk, omc, msg);
+            cmd.finalize();
+
+            IsaEmulator emu;
+            emu.alloc_region(4u, static_cast<size_t>(acur));
+            emu.alloc_region(9u, static_cast<size_t>(wcur));
+            emu.alloc_region(30u, static_cast<size_t>(auxcur));
+            emu.write_region(4u, off_rin, rin_bf.data(), rin_bf.size() * 2u);
+            emu.write_region(4u, off_min, min_bf.data(), min_bf.size() * 2u);
+            emu.write_region(9u, off_sl_g, sl_g_bytes.data(), sl_g_bytes.size());
+            emu.write_region(9u, off_sl_u, sl_u_bytes.data(), sl_u_bytes.size());
+            emu.write_region(9u, off_sl_d, sl_d_bytes.data(), sl_d_bytes.size());
+            emu.write_region(30u, off_rw, router_w_bf.data(), router_w_bf.size() * 2u);
+            emu.write_region(30u, off_iota, iota_u32.data(), iota_u32.size() * 4u);
+            emu.write_region(30u, off_dscale, down_scale.data(), down_scale.size() * 4u);
+
+            run_emu_checked(emu, cmd, "moe_geglu_dscale_decode");
+
+            std::vector<uint16_t> out_bf(static_cast<size_t>(M) * H);
+            emu.read_region(4u, off_out, out_bf.data(), out_bf.size() * 2u);
+            auto got = bf16_to_f32_vec(out_bf);
+
+            std::vector<float> ref(static_cast<size_t>(M) * H, 0.0f);
+            for (uint32_t m = 0; m < M; ++m) {
+                std::vector<float> rx(rin_ref.begin() + m * H, rin_ref.begin() + (m + 1u) * H);
+                std::vector<float> mx(min_ref.begin() + m * H, min_ref.begin() + (m + 1u) * H);
+                auto rlog = matvec_nt(rx, router_w_f32.data(), n_exp, H);
+                float rmax = *std::max_element(rlog.begin(), rlog.end());
+                std::vector<float> probs(n_exp);
+                float sm = 0.0f;
+                for (uint32_t e = 0; e < n_exp; ++e) { probs[e] = std::exp(rlog[e] - rmax); sm += probs[e]; }
+                for (uint32_t e = 0; e < n_exp; ++e) probs[e] /= sm;
+                std::vector<uint32_t> ord(n_exp);
+                std::iota(ord.begin(), ord.end(), 0u);
+                std::sort(ord.begin(), ord.end(), [&](uint32_t a, uint32_t b) { return probs[a] > probs[b]; });
+                float wsum = 0.0f;
+                for (uint32_t k = 0; k < top_k; ++k) wsum += probs[ord[k]];
+                for (uint32_t k = 0; k < top_k; ++k) {
+                    const uint32_t eid = ord[k];
+                    const float wt = (probs[eid] / std::max(wsum, rtk.clamp_min)) * down_scale[eid];
+                    auto mg = matvec_nt(mx, mg_f32[eid].data(), E_ffn, H);
+                    auto mu = matvec_nt(mx, mu_f32[eid].data(), E_ffn, H);
+                    std::vector<float> ma(E_ffn);
+                    for (uint32_t j = 0; j < E_ffn; ++j) ma[j] = eval_glu_act(mg[j], GluAct::GeluTanh) * mu[j];
+                    auto md = matvec_nt(ma, md_f32[eid].data(), H, E_ffn);
+                    for (uint32_t h = 0; h < H; ++h) ref[static_cast<size_t>(m) * H + h] += wt * md[h];
+                }
+            }
+            assert_accuracy_ok(ref, got, 0.998, "moe_geglu_dscale_decode");
+        }
+
+        // 2. Bucketed Prefill M=4 (moe_route_tokens + emit_moe_ffn_prefill_4core with GeluTanh + down_exps_scale)
+        {
+            const uint32_t M = 4u;
+            auto min_bf = f32_to_bf16_vec(make_rand_f32(rng, static_cast<size_t>(M) * H, -0.7f, 0.7f));
+            auto min_ref = bf16_to_f32_vec(min_bf);
+            auto scores = make_rand_f32(rng, static_cast<size_t>(M) * n_exp, -1.5f, 1.5f);
+
+            MoeRoutingParams rp;
+            rp.n_experts = n_exp;
+            rp.top_k = top_k;
+            rp.gating_func = MoeGatingFunc::Softmax;
+            rp.normalize_weights = true;
+            MoeRouteResult route = moe_route_tokens(scores.data(), M, rp, false, nullptr, 2048u, down_scale.data());
+
+            MoeScratchLayout ms = plan_moe_scratch_layout(M, H, E_ffn, top_k, 0u, false);
+            uint64_t acur = 0;
+            auto alloc_a = [&](uint64_t b) { uint64_t a = acur; acur = align_up(acur + b, 4096ULL); return a; };
+            const uint64_t off_min = alloc_a(static_cast<uint64_t>(M) * H * 2ULL);
+            const uint64_t off_out = alloc_a(static_cast<uint64_t>(M) * H * 2ULL);
+            const uint64_t off_ms = alloc_a(ms.total_bytes);
+
+            MoeFfnPrefillConfig pc;
+            pc.M = M;
+            pc.hidden_size = H;
+            pc.ffn_exp_size = E_ffn;
+            pc.group_size = gs;
+            pc.gate_bits = 4u; pc.up_bits = 4u; pc.down_bits = 4u;
+            pc.tag_weights = 9u;
+            pc.gate_sliced = sl_g; pc.up_sliced = sl_u; pc.down_sliced = sl_d;
+            pc.tag_act = 4u;
+            pc.offset_norm_x = off_min;
+            pc.offset_hidden = off_out;
+            pc.offset_packed_in = off_ms + ms.packed_in;
+            pc.offset_packed_swiglu = off_ms + ms.packed_swiglu;
+            pc.offset_packed_out = off_ms + ms.packed_out;
+            pc.fuse_residual_add = false;
+            pc.glu_act = GluAct::GeluTanh;
+            pc.emit_start_barrier = false;
+            pc.emit_end_barrier = true;
+
+            MultiCoreCmdBuffer cmd(CoreTopology{0, ncores});
+            emit_moe_ffn_prefill_4core(cmd, pc, route);
+            cmd.finalize();
+
+            IsaEmulator emu;
+            emu.alloc_region(4u, static_cast<size_t>(acur));
+            emu.alloc_region(9u, static_cast<size_t>(wcur));
+            emu.write_region(4u, off_min, min_bf.data(), min_bf.size() * 2u);
+            emu.write_region(9u, off_sl_g, sl_g_bytes.data(), sl_g_bytes.size());
+            emu.write_region(9u, off_sl_u, sl_u_bytes.data(), sl_u_bytes.size());
+            emu.write_region(9u, off_sl_d, sl_d_bytes.data(), sl_d_bytes.size());
+
+            run_emu_checked(emu, cmd, "moe_geglu_dscale_prefill");
+
+            std::vector<uint16_t> out_bf(static_cast<size_t>(M) * H);
+            emu.read_region(4u, off_out, out_bf.data(), out_bf.size() * 2u);
+            auto got = bf16_to_f32_vec(out_bf);
+
+            std::vector<float> ref(static_cast<size_t>(M) * H, 0.0f);
+            for (uint32_t m = 0; m < M; ++m) {
+                std::vector<float> mx(min_ref.begin() + m * H, min_ref.begin() + (m + 1u) * H);
+                for (uint32_t k = 0; k < top_k; ++k) {
+                    const uint32_t eid = route.expert_ids[static_cast<size_t>(m) * top_k + k];
+                    const float wt = route.expert_weights[static_cast<size_t>(m) * top_k + k];
+                    auto mg = matvec_nt(mx, mg_f32[eid].data(), E_ffn, H);
+                    auto mu = matvec_nt(mx, mu_f32[eid].data(), E_ffn, H);
+                    std::vector<float> ma(E_ffn);
+                    for (uint32_t j = 0; j < E_ffn; ++j) ma[j] = eval_glu_act(mg[j], GluAct::GeluTanh) * mu[j];
+                    auto md = matvec_nt(ma, md_f32[eid].data(), H, E_ffn);
+                    for (uint32_t h = 0; h < H; ++h) ref[static_cast<size_t>(m) * H + h] += wt * md[h];
+                }
+            }
+            assert_accuracy_ok(ref, got, 0.998, "moe_geglu_dscale_prefill");
+        }
+    }
+}
+
+TEST_CASE(g3_rmsnorm_double_buffered_weight_scale_and_unweighted_1_2_4core) {
+    // Regression test for emit_rmsnorm_4core double-buffered 16-lane path (max_m >= 8):
+    // must honor weight_scale != 1.0f, has_weight=false, and out_row_stride_elems across 1/2/4 cores.
+    const uint32_t H = 256u;
+    const float eps = 1e-6f;
+    for (uint32_t nc : {1u, 2u, 4u}) {
+        const uint32_t M = 8u * nc; // Ensures max_m == 8 (triggers double-buffered 16-lane path)
+        for (bool has_w : {true, false}) {
+            const float wscale = has_w ? (1.0f / std::sqrt(static_cast<float>(H))) : 0.375f;
+            uint32_t seed = 7700u + nc * 17u + (has_w ? 1u : 2u);
+            auto next_f = [&](float lo, float hi) {
+                seed = seed * 1664525u + 1013904223u;
+                return lo + (hi - lo) * (static_cast<float>(seed & 0xFFFFu) / 65535.0f);
+            };
+            std::vector<float> x_f32(static_cast<size_t>(M) * H), g_f32(H);
+            for (float& v : x_f32) v = next_f(-1.5f, 1.5f);
+            for (float& v : g_f32) v = next_f(0.5f, 1.5f);
+            auto x_bf = f32_to_bf16_vec(x_f32);
+            auto x_ref = bf16_to_f32_vec(x_bf);
+
+            const uint64_t off_in = 0u;
+            const uint64_t off_out = ((static_cast<uint64_t>(x_bf.size()) * 2u + 512u + 63u) & ~63ULL);
+            const uint64_t off_w = 0u;
+
+            RmsNormConfig rn;
+            rn.M = M;
+            rn.hidden = H;
+            rn.eps = eps;
+            rn.has_weight = has_w;
+            rn.weight_scale = wscale;
+            rn.tag_input = 4u;
+            rn.offset_input = off_in;
+            rn.tag_weight = 9u;
+            rn.offset_weight = off_w;
+            rn.tag_output = 4u;
+            rn.offset_output = off_out;
+            rn.emit_end_barrier = true;
+            rn.barrier_msg_id = 0x18;
+
+            MultiCoreCmdBuffer cmd(CoreTopology{0, nc});
+            emit_rmsnorm_4core(cmd, rn);
+            cmd.finalize();
+
+            IsaEmulator emu;
+            emu.alloc_region(4u, static_cast<size_t>(off_out + x_bf.size() * 2u + 4096u));
+            emu.alloc_region(9u, static_cast<size_t>(H * 4u + 4096u));
+            emu.write_region(4u, off_in, x_bf.data(), x_bf.size() * 2u);
+            if (has_w) emu.write_region(9u, off_w, g_f32.data(), g_f32.size() * 4u);
+
+            run_emu_checked(emu, cmd, "rmsnorm_db_weight_scale");
+
+            std::vector<uint16_t> out_bf(static_cast<size_t>(M) * H);
+            emu.read_region(4u, off_out, out_bf.data(), out_bf.size() * 2u);
+            auto got = bf16_to_f32_vec(out_bf);
+
+            std::vector<float> ref(static_cast<size_t>(M) * H);
+            for (uint32_t m = 0; m < M; ++m) {
+                double ss = 0.0;
+                for (uint32_t h = 0; h < H; ++h) {
+                    double v = x_ref[static_cast<size_t>(m) * H + h];
+                    ss += v * v;
+                }
+                const double inv = 1.0 / std::sqrt(ss / static_cast<double>(H) + static_cast<double>(eps));
+                for (uint32_t h = 0; h < H; ++h) {
+                    const double gw = has_w ? (static_cast<double>(g_f32[h]) * wscale) : static_cast<double>(wscale);
+                    ref[static_cast<size_t>(m) * H + h] =
+                        static_cast<float>(x_ref[static_cast<size_t>(m) * H + h] * inv * gw);
+                }
+            }
+            assert_accuracy_ok(ref, got, 0.9999, "rmsnorm_db_weight_scale");
+        }
+    }
+}
+
 // ============================================================================
 // 5. Pure-Topology GGML Graph Matchers & Zero-Collision Cache Keys
 // ============================================================================
@@ -1322,7 +1638,8 @@ TEST_CASE(ggml_matcher_lfm2_shortconv_parallel_moe_and_embd_norm_swa_zero_collis
     // 5e. Parallel Dense + Sparse MoE (Gemma-4-26B-A4B style) + Weightless embd_norm + SWA Dual-RoPE Zero-Collision
     auto build_and_match_dual_rope_parallel_moe = [&](float embd_eps, float freq_base_l1,
                                                       float freq_scale_l1, int n_dims_l1,
-                                                      bool distinct_mask_l1, MatchedLlmGraph& out_m) {
+                                                      bool distinct_mask_l1, bool with_down_scale,
+                                                      MatchedLlmGraph& out_m) {
         ScopedGgmlCtx sc;
         ggml_context* ctx = sc.ctx;
         const int64_t H = 256, F_d = 512, F_m = 256, E = 8, K = 2, M = 2, nh = 4, nkv = 2, hd = 64, V = 512, max_seq = 64;
@@ -1379,6 +1696,7 @@ TEST_CASE(ggml_matcher_lfm2_shortconv_parallel_moe_and_embd_norm_swa_zero_collis
             ggml_tensor* m_wg = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_K, H, F_m, E);
             ggml_tensor* m_wu = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_K, H, F_m, E);
             ggml_tensor* m_wd = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_K, F_m, H, E);
+            ggml_tensor* m_wd_s = with_down_scale ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, E) : nullptr;
             ggml_tensor* r_in = ggml_mul(ctx, ggml_scale(ctx, ggml_rms_norm(ctx, cur, 1e-6f), 1.0f / std::sqrt(float(H))), r_scale);
             ggml_tensor* probs = ggml_soft_max(ctx, ggml_mul_mat(ctx, r_w, r_in));
             ggml_tensor* sel = ggml_view_2d(ctx, ggml_argsort(ctx, probs, GGML_SORT_ORDER_DESC), K, M, E * 4, 0);
@@ -1386,7 +1704,10 @@ TEST_CASE(ggml_matcher_lfm2_shortconv_parallel_moe_and_embd_norm_swa_zero_collis
             wts = ggml_div(ctx, wts, ggml_sum_rows(ctx, ggml_reshape_2d(ctx, wts, K, M)));
             ggml_tensor* mn = make_rmsn(ctx, cur, m_pnw, 1e-6f);
             ggml_tensor* mn3 = ggml_reshape_3d(ctx, mn, H, 1, M);
-            ggml_tensor* me = ggml_mul_mat_id(ctx, m_wd, ggml_geglu_split(ctx, ggml_mul_mat_id(ctx, m_wg, mn3, sel), ggml_mul_mat_id(ctx, m_wu, mn3, sel)), sel);
+            ggml_tensor* me_act = ggml_geglu_split(ctx, ggml_mul_mat_id(ctx, m_wg, mn3, sel), ggml_mul_mat_id(ctx, m_wu, mn3, sel));
+            ggml_tensor* me = with_down_scale
+                ? ggml_mul_mat_id_ext(ctx, m_wd, me_act, sel, m_wd_s, nullptr)
+                : ggml_mul_mat_id(ctx, m_wd, me_act, sel);
             me = ggml_mul(ctx, me, ggml_reshape_3d(ctx, wts, 1, K, M));
             ggml_tensor* m_sum = ggml_add(ctx, ggml_view_2d(ctx, me, H, M, me->nb[2], 0),
                                           ggml_view_2d(ctx, me, H, M, me->nb[2], me->nb[1]));
@@ -1402,26 +1723,30 @@ TEST_CASE(ggml_matcher_lfm2_shortconv_parallel_moe_and_embd_norm_swa_zero_collis
         ASSERT_TRUE(match_transformer_llm_graph(gf, out_m));
     };
 
-    MatchedLlmGraph m_base, m_eps, m_fb, m_fs, m_nd, m_mask;
-    build_and_match_dual_rope_parallel_moe(1e-6f, 1000000.0f, 1.0f, 64, true, m_base);
+    MatchedLlmGraph m_base, m_eps, m_fb, m_fs, m_nd, m_mask, m_dscale;
+    build_and_match_dual_rope_parallel_moe(1e-6f, 1000000.0f, 1.0f, 64, true, false, m_base);
     ASSERT_TRUE(m_base.has_embd_norm);
     ASSERT_TRUE(m_base.has_parallel_dense_moe);
     ASSERT_EQ(m_base.layers.size(), 2u);
     ASSERT_TRUE(m_base.layers[0].is_parallel_dense_moe);
     ASSERT_TRUE(m_base.layers[0].parallel_moe.moe.router_pre_norm_w != nullptr);
+    ASSERT_TRUE(m_base.layers[0].parallel_moe.moe.down_exps_scale == nullptr);
     ASSERT_EQ(static_cast<int>(m_base.layers[0].parallel_moe.dense_glu_act), static_cast<int>(GluAct::GeluTanh));
 
-    build_and_match_dual_rope_parallel_moe(1e-5f, 1000000.0f, 1.0f, 64, true, m_eps);
-    build_and_match_dual_rope_parallel_moe(1e-6f, 500000.0f, 1.0f, 64, true, m_fb);
-    build_and_match_dual_rope_parallel_moe(1e-6f, 1000000.0f, 0.5f, 64, true, m_fs);
-    build_and_match_dual_rope_parallel_moe(1e-6f, 1000000.0f, 1.0f, 32, true, m_nd);
-    build_and_match_dual_rope_parallel_moe(1e-6f, 1000000.0f, 1.0f, 64, false, m_mask);
+    build_and_match_dual_rope_parallel_moe(1e-5f, 1000000.0f, 1.0f, 64, true, false, m_eps);
+    build_and_match_dual_rope_parallel_moe(1e-6f, 500000.0f, 1.0f, 64, true, false, m_fb);
+    build_and_match_dual_rope_parallel_moe(1e-6f, 1000000.0f, 0.5f, 64, true, false, m_fs);
+    build_and_match_dual_rope_parallel_moe(1e-6f, 1000000.0f, 1.0f, 32, true, false, m_nd);
+    build_and_match_dual_rope_parallel_moe(1e-6f, 1000000.0f, 1.0f, 64, false, false, m_mask);
+    build_and_match_dual_rope_parallel_moe(1e-6f, 1000000.0f, 1.0f, 64, true, true, m_dscale);
+    ASSERT_TRUE(m_dscale.layers[0].parallel_moe.moe.down_exps_scale != nullptr);
 
     ASSERT_TRUE(m_base.structural_hash != m_eps.structural_hash);
     ASSERT_TRUE(m_base.structural_hash != m_fb.structural_hash);
     ASSERT_TRUE(m_base.structural_hash != m_fs.structural_hash);
     ASSERT_TRUE(m_base.structural_hash != m_nd.structural_hash);
     ASSERT_TRUE(m_base.structural_hash != m_mask.structural_hash);
+    ASSERT_TRUE(m_base.structural_hash != m_dscale.structural_hash);
 }
 
 TEST_CASE(bidir_imrope_sections_structural_hash) {

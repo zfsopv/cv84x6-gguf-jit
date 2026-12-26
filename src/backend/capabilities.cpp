@@ -381,7 +381,12 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
 
         case GGML_OP_MUL_MAT_ID: {
             if (!op->src[0] || !op->src[1] || !op->src[2]) return false;
-            if (op->src[3] != nullptr || op->src[4] != nullptr) return false; // No ext scales
+            if (op->src[4] != nullptr) return false; // No input_scale
+            if (op->src[3] != nullptr) {
+                const ggml_tensor* s = op->src[3];
+                if (s->type != GGML_TYPE_F32 || s->view_src != nullptr || !ggml_is_contiguous(s)) return false;
+                if (!(ggml_is_scalar(s) || (ggml_is_vector(s) && s->ne[0] == op->src[0]->ne[2]))) return false;
+            }
             if (op->src[1]->type != GGML_TYPE_F32 || op->src[2]->type != GGML_TYPE_I32) return false;
             return op->src[0]->view_src == nullptr && ggml_is_contiguous(op->src[0]) &&
                    is_repackable_weight(op->src[0]) && op->src[0]->ne[2] >= 2;

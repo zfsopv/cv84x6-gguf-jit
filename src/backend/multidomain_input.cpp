@@ -90,14 +90,15 @@ void MultiDomainRequest::upload_hidden_rows(const NeuronLayout& nl, const std::v
     }
 }
 
-void MultiDomainRequest::fill_all_domains_rope_mask(const CachedLlmPlan& plan, const int32_t* pos_ptr,
-                                                    const std::vector<uint32_t>& tok_list, uint32_t cur_M,
-                                                    const std::vector<uint32_t>& dom_buckets,
-                                                    bool use_pruned_masks) {
+void MultiDomainRequest::fill_domains_rope_mask(const std::vector<RopeMaskLayout>& dom_layouts,
+                                                uint64_t total_rope_bytes, const int32_t* pos_ptr,
+                                                const std::vector<uint32_t>& tok_list, uint32_t cur_M,
+                                                const std::vector<uint32_t>& dom_buckets,
+                                                bool use_pruned_masks) {
     auto fill_into = [&](uint8_t* base_buf) {
         for (size_t d = 0; d < domains.size(); ++d) {
             const auto& dom = domains[d];
-            const auto& rl = plan.domain_rope_layouts[d];
+            const auto& rl = dom_layouts[d];
             auto* cos_p = reinterpret_cast<float*>(base_buf + rl.cos_off);
             auto* sin_p = reinterpret_cast<float*>(base_buf + rl.sin_off);
             auto* mask_p = reinterpret_cast<float*>(base_buf + rl.mask_off);
@@ -133,13 +134,21 @@ void MultiDomainRequest::fill_all_domains_rope_mask(const CachedLlmPlan& plan, c
     uint8_t* m_rope = ctx.opt_mmap_ion ? static_cast<uint8_t*>(ctx.rope_mask_ion.map()) : nullptr;
     if (m_rope) {
         fill_into(m_rope);
-        ctx.rope_mask_ion.flush(0, plan.total_rope_bytes);
+        ctx.rope_mask_ion.flush(0, total_rope_bytes);
     } else {
-        ctx.host_rope_buf.resize(plan.total_rope_bytes);
+        ctx.host_rope_buf.resize(total_rope_bytes);
         fill_into(ctx.host_rope_buf.data());
         ctx.rope_mask_ion.upload(ctx.host_rope_buf.data(), ctx.host_rope_buf.size(), 0);
     }
     ctx.last_mask_kv_bucket = 0;
+}
+
+void MultiDomainRequest::fill_all_domains_rope_mask(const CachedLlmPlan& plan, const int32_t* pos_ptr,
+                                                    const std::vector<uint32_t>& tok_list, uint32_t cur_M,
+                                                    const std::vector<uint32_t>& dom_buckets,
+                                                    bool use_pruned_masks) {
+    fill_domains_rope_mask(plan.domain_rope_layouts, plan.total_rope_bytes, pos_ptr, tok_list, cur_M,
+                           dom_buckets, use_pruned_masks);
 }
 
 std::vector<uint32_t> MultiDomainRequest::compute_dom_buckets(const std::vector<uint32_t>& tok_list,
