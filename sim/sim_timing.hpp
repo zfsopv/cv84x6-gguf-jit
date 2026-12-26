@@ -68,6 +68,7 @@ struct LaunchTimingSample {
     bool writes_logits_tag = false;
     uint64_t logits_write_bytes = 0;
     uint64_t dynamic_jit_bytes = 0;
+    bool valid = true; // False for malformed ranks or an unsatisfiable dependency graph.
 };
 
 struct SimTimingSummary {
@@ -146,7 +147,8 @@ public:
         const std::vector<std::array<std::vector<SimDecodedGdma>, kCoreNum>>& rank_gdma,
         const std::vector<std::vector<SimDecodedCdma>>& rank_cdma,
         uint64_t dynamic_jit_bytes = 0ULL,
-        uint64_t r0_tag9_phys_base = 0ULL);
+        uint64_t r0_tag9_phys_base = 0ULL,
+        uint32_t first_dev = 0u);
 
     // Record an explicit cross-chip interconnect transfer (e.g. DeviceLink d2s/s2d or DirectMmapDma
     // or multi-chip Switch/Cascade point-to-point / AllReduce flow) onto the congestion timeline.
@@ -232,6 +234,7 @@ private:
     std::array<uint64_t, 4> dev_last_flops_ = {0, 0, 0, 0};
     std::array<bool, 4> dev_synced_since_launch_ = {true, true, true, true};
     std::array<uint64_t, 4> last_ar_launch_seq_ = {0, 0, 0, 0};
+    uint64_t host_ar_bytes_ = 0;
     double last_ar_producer_ms_ = 0.0;
     bool last_ar_was_async_ = false;
     std::array<uint64_t, 4> last_s2d_bytes_ = {0, 0, 0, 0};
@@ -248,7 +251,8 @@ private:
         uint32_t d2s_mask = 0;
         uint32_t s2d_mask = 0;
     };
-    std::array<PendingHostAr, 4> pending_host_ar_{};
+    // Several equal-sized tiles may complete downloads before any upload.
+    std::deque<PendingHostAr> pending_host_ar_;
 
     std::vector<std::pair<double, double>> pp_xfer_intervals_;
     std::vector<std::pair<double, double>> tg_xfer_intervals_;
@@ -262,6 +266,10 @@ private:
     std::vector<HostXferEvent> recent_xfers_;
     uint64_t observed_logits_bytes_ = 0;
     int observed_logits_dev_ = 0;
+    std::array<double, 4> logits_read_us_{};
+    uint32_t logits_read_mask_ = 0;
+    double observed_sharded_read_us_ = 0;
+    uint64_t observed_sharded_logits_bytes_ = 0;
     uint64_t observed_isa_logits_bytes_ = 0;
     int observed_isa_logits_dev_ = 0;
     double prefill_host_xfer_ms_ = 0.0;

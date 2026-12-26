@@ -134,9 +134,9 @@ struct TiuProfile {
         if (m == 0u || n == 0u || k == 0u) return 0.0;
         const uint64_t m_pad = ((static_cast<uint64_t>(m) + 15ULL) / 16ULL) * 16ULL;
         const uint64_t n_pad = ((static_cast<uint64_t>(n) + 15ULL) / 16ULL) * 16ULL;
-        const double padded_macs = static_cast<double>(m_pad * n_pad * static_cast<uint64_t>(k));
-        const double m_blk = static_cast<double>((m + 15u) / 16u);
-        const double n_blk = static_cast<double>((n + 63u) / 64u);
+        const double padded_macs = static_cast<double>(m_pad) * n_pad * k;
+        const double m_blk = static_cast<double>(m_pad / 16u);
+        const double n_blk = static_cast<double>((uint64_t{n} + 63u) / 64u);
         // Partial M < 16 fills only m/16 rows of the systolic output tile, reducing drain cycles
         const double m_drain_scale = (m < 16u) ? (0.5 + 0.5 * (static_cast<double>(m) / 16.0)) : 1.0;
         if (is_fp32) {
@@ -314,7 +314,7 @@ struct LaunchAndHostProfile {
     uint32_t host_cpu_cores = 8;
     double serialize_fullnet_us = 0.33;       // build_multi_fullnet_payload_into (1 KiB)
     double host_bf16_add_rw_gbs = 2.95;       // Single-thread NEON bf16_add_inplace (2R+1W GB/s)
-    double host_logits_argmax_ns_per_elem = 3.50; // 248320 vocab BF16->FP32 + argmax = 870 us
+    double host_logits_argmax_ns_per_elem = 3.50; // BF16 -> FP32 + argmax
     double host_dynamic_jit_ns_per_byte = 0.25;   // ARM A55 dynamic BDC/GDMA emit + routing + flush (~0.58 cyc/B)
     double host_cpu_prep_ns_per_byte = 1.60;      // ARM A55 host input/RoPE/mask/PLE generation (~3.7 cyc/B)
     double host_graph_dispatch_us_per_layer = 3.8; // Non-overlapped host prep/dispatch per layer (us)
@@ -438,7 +438,7 @@ struct InterconnectProfile {
         // Cascade daisy-chain: latency scales linearly with hop = |i - j|,
         // and bandwidth degrades proportionally to concurrent flows traversing the shared bottleneck link.
         const double payload_us = std::max(0.0, base_1hop - c2c_hop_fixed_lat_us);
-        const double cong = (flows > 1u) ? (static_cast<double>(flows) / cascade_multi_flow_eff) : 1.0;
+        const double cong = (flows > 1u) ? (static_cast<double>(flows) / std::max(1e-6, cascade_multi_flow_eff)) : 1.0;
         return static_cast<double>(hops) * cascade_per_hop_lat_us + payload_us * cong;
     }
 
@@ -451,7 +451,7 @@ struct InterconnectProfile {
         if (is_switch_topology) {
             // 4-chip Switch Ring Reduce-Scatter (3 steps of N/4) + AllGather (3 steps of N/4):
             // 6 non-blocking 1-hop ring steps, total volume = 2*(N-1)/N = 1.5x payload per port.
-            const size_t slice_b = (bytes + n_chips - 1u) / n_chips;
+            const size_t slice_b = bytes / n_chips + (bytes % n_chips != 0);
             const double step_rs = interp_curve_us(pingpong ? c2c_ar_pp_us : c2c_ar_nopp_us, slice_b) +
                                    switch_hop_overhead_us;
             const double step_ag = interp_curve_us(pingpong ? c2c_sr_pp_us : c2c_sr_nopp_us, slice_b) +
@@ -476,6 +476,7 @@ struct InterconnectProfile {
         // Aggregate PCIe traffic = 2 * n_chips * bytes, throttled by min(n_chips * per_ep_dma, RC_shared).
         const double agg_ep_bw = std::min(static_cast<double>(n_chips) * switch_per_ep_host_dma_gbs,
                                           rc_shared_host_bw_gbs);
+        if (!(agg_ep_bw > 0.) || !std::isfinite(agg_ep_bw)) return 0.;
         const double dma_fixed_us = 25.5 * 2.0 + 40.0; // parallel d2s + s2d sync + thread wake
         const double dma_us = dma_fixed_us +
                               (static_cast<double>(bytes) * static_cast<double>(n_chips) * 2.0) /
@@ -701,21 +702,15 @@ inline InterconnectProfile make_base_interconnect() noexcept {
     ic.host_staging_copy_us = {31.94, 40.27, 66.04, 288.29, 1161.57,  3808.56};
     ic.host_staging_ar_us   = {174.30, 201.98, 281.89, 1247.32, 5006.62, 20040.30};
 
-    for (auto& row : ic.hop_matrix) row.fill(0xFFu);
     return ic;
 }
 
-} // namespace detail
-
-inline HwProfile get_hw_profile(HwTopologyKind kind) noexcept {
-    HwProfile p;
+// Rebind routing without resetting measured bandwidth or latency overrides.
+inline void configure_topology(HwProfile& p, HwTopologyKind kind) noexcept {
     p.kind = kind;
-    p.soc_mem = detail::make_soc_memory_profile();
-    p.ep_mem = detail::make_ep_memory_profile();
-    p.soc_host = detail::make_soc_host_profile();
-    p.ep_host = detail::make_ep_host_profile();
-    p.interconnect = detail::make_base_interconnect();
-
+    p.interconnect.is_switch_topology = false;
+    p.interconnect.is_cascade_topology = false;
+    for (auto& row : p.interconnect.hop_matrix) row.fill(0xFFu);
     switch (kind) {
         case HwTopologyKind::SingleSoc:
             p.name = "single_soc";
@@ -794,6 +789,18 @@ inline HwProfile get_hw_profile(HwTopologyKind kind) noexcept {
             }
             break;
     }
+}
+
+} // namespace detail
+
+inline HwProfile get_hw_profile(HwTopologyKind kind) noexcept {
+    HwProfile p;
+    p.soc_mem = detail::make_soc_memory_profile();
+    p.ep_mem = detail::make_ep_memory_profile();
+    p.soc_host = detail::make_soc_host_profile();
+    p.ep_host = detail::make_ep_host_profile();
+    p.interconnect = detail::make_base_interconnect();
+    detail::configure_topology(p, kind);
     return p;
 }
 

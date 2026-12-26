@@ -1,13 +1,13 @@
 #pragma once
 
 #include "hw_profile.hpp"
+#include "sim_json.hpp"
 
 #include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
-#include <sstream>
+#include <cstdio>
 #include <stdexcept>
 #include <string>
 
@@ -142,8 +142,8 @@ inline SimCudaMemMode parse_cuda_mem_mode(const std::string& raw) {
         else s.push_back(ch);
     }
     if (s.empty() || s == "auto") return SimCudaMemMode::Auto;
-    if (s == "resident" || s == "vram") return SimCudaMemMode::Resident;
-    if (s == "streaming" || s == "pinned" || s == "tile") return SimCudaMemMode::Streaming;
+    if (s == "resident" || s == "vram" || s == "vram_resident") return SimCudaMemMode::Resident;
+    if (s == "streaming" || s == "pinned" || s == "tile" || s == "pinned_host_tile_streaming") return SimCudaMemMode::Streaming;
     throw std::invalid_argument("Invalid CV84X6_SIM_CUDA_MEM_MODE: '" + raw + "'");
 }
 
@@ -298,32 +298,19 @@ struct SimHwProfile {
     }
 };
 
-// Lightweight flat JSON key-value override loader (e.g. {"ddr_bw_scale": 0.98, ...}).
-inline bool apply_profile_json_overrides(const std::string& path, SimHwProfile& prof, std::string* err = nullptr) {
-    std::ifstream ifs(path);
-    if (!ifs.is_open()) {
-        if (err) *err = "Cannot open profile JSON: " + path;
-        return false;
+// Validate the complete flat, numeric document before changing any field.
+inline bool apply_profile_overrides(std::string_view text, SimHwProfile& prof) {
+    detail::JsonValue root;
+    if (!detail::JsonReader(text).read(root)) return false;
+    for (const auto& [key, val] : root.fields) {
+        double n;
+        const bool duration = key.find("_us") != key.npos || key.find("_ns") != key.npos;
+        // Keep headroom for products and reciprocals of rates, scales and byte counts.
+        if (!val.get(n) || (n == 0 && !duration) || (n > 0 && n < 1e-64) || n > 1e64) return false;
     }
-    std::ostringstream oss;
-    oss << ifs.rdbuf();
-    const std::string text = oss.str();
-
     auto parse_key = [&](const char* key, double& target) {
-        const std::string needle = std::string("\"") + key + "\"";
-        size_t pos = text.find(needle);
-        if (pos == std::string::npos) return;
-        pos = text.find(':', pos + needle.size());
-        if (pos == std::string::npos) return;
-        ++pos;
-        while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\n' || text[pos] == '\r')) {
-            ++pos;
-        }
-        char* endp = nullptr;
-        const double val = std::strtod(text.c_str() + pos, &endp);
-        if (endp != text.c_str() + pos) {
-            target = val;
-        }
+        const auto it = root.fields.find(key);
+        if (it != root.fields.end()) target = it->second.number;
     };
 
     parse_key("tiu_freq_ghz", prof.tiu_freq_ghz);
@@ -370,6 +357,23 @@ inline bool apply_profile_json_overrides(const std::string& path, SimHwProfile& 
     parse_key("pcie_sw_hop_lat_us", prof.pcie_sw_hop_lat_us);
     parse_key("pcie_cascade_link_bw_gbps", prof.pcie_cascade_link_bw_gbps);
     parse_key("pcie_cascade_hop_lat_us", prof.pcie_cascade_hop_lat_us);
+    // Explicit overrides apply to both host types. Preserve their distinct
+    // calibrated launch costs for every unspecified setting.
+    for (auto* h : {&prof.hw.soc_host, &prof.hw.ep_host}) {
+        parse_key("fw_launch_us_1c", h->launch_rtt_1c_us);
+        parse_key("fw_launch_us_2c", h->launch_rtt_2c_us);
+        parse_key("fw_launch_us_4c", h->launch_rtt_4c_us);
+        parse_key("sccl_init_extra_us", h->sccl_init_extra_us);
+    }
+    return true;
+}
+
+inline bool apply_profile_json_overrides(const std::string& path, SimHwProfile& prof, std::string* err = nullptr) {
+    std::string text;
+    if (!detail::read_json_file(path, text) || !apply_profile_overrides(text, prof)) {
+        if (err) *err = "Unreadable or invalid simulator profile: " + path;
+        return false;
+    }
     return true;
 }
 
@@ -387,7 +391,10 @@ inline SimHwProfile load_default_profile(SimTopoKind kind = SimTopoKind::SingleS
     prof.sync_from_hw();
     const char* p = std::getenv("CV84X6_SIM_PROFILE_JSON");
     if (p && p[0] != '\0') {
-        apply_profile_json_overrides(p, prof, nullptr);
+        std::string err;
+        if (!apply_profile_json_overrides(p, prof, &err)) {
+            std::fprintf(stderr, "[sim] %s (keeping defaults)\n", err.c_str());
+        }
     }
     return prof;
 }
