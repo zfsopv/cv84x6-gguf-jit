@@ -700,12 +700,20 @@ bool match_moe_ffn(const ggml_tensor* ffn_out,
         return false;
     }
 
-    // 4. Down projection: MUL_MAT_ID(down_exps_w, act, selected_experts)
-    if (!down_node->src[0] || !down_node->src[1] || !down_node->src[2]) return false;
+    // 4. Down projection: MUL_MAT_ID(down_exps_w, act, selected_experts[, down_exps_scale])
+    if (!down_node->src[0] || !down_node->src[1] || !down_node->src[2] || down_node->src[4] != nullptr) return false;
     const ggml_tensor* down_w = down_node->src[0];
     const ggml_tensor* act = unwrap_single_view(down_node->src[1]);
     const ggml_tensor* sel_ids = down_node->src[2];
     if (!is_leaf_weight(down_w) || !is_quantized_mm_weight(down_w) || down_w->ne[2] < 2) return false;
+    if (down_node->src[3] != nullptr) {
+        const ggml_tensor* ds = down_node->src[3];
+        if (!is_leaf_weight(ds) || ds->type != GGML_TYPE_F32 ||
+            !(ggml_is_scalar(ds) || (ggml_is_vector(ds) && ds->ne[0] == down_w->ne[2]))) {
+            return false;
+        }
+        out.down_exps_scale = ds;
+    }
     out.down_exps_w = down_w;
     out.n_experts = static_cast<uint32_t>(down_w->ne[2]);
     if (out.top_k > out.n_experts) return false;
@@ -753,6 +761,10 @@ bool match_moe_ffn(const ggml_tensor* ffn_out,
     const ggml_tensor* g_mm = unwrap_single_view(gate_node);
     const ggml_tensor* u_mm = unwrap_single_view(up_node);
     if (!g_mm || !u_mm || g_mm->op != GGML_OP_MUL_MAT_ID || u_mm->op != GGML_OP_MUL_MAT_ID) return false;
+    if (g_mm->src[3] != nullptr || g_mm->src[4] != nullptr ||
+        u_mm->src[3] != nullptr || u_mm->src[4] != nullptr) {
+        return false;
+    }
     if (g_mm == u_mm) {
         // Merged gate_up_exps [hidden, 2 * ffn_exp, n_experts]
         const ggml_tensor* gu_w = g_mm->src[0];
@@ -4640,12 +4652,22 @@ bool LlmMatcher::match() {
         if (l.is_parallel_dense_moe) {
             hash_combine(h, reinterpret_cast<uintptr_t>(l.parallel_moe.dense_down_w->data));
             hash_combine(h, reinterpret_cast<uintptr_t>(l.parallel_moe.moe.down_exps_w->data));
+            hash_combine(h, l.parallel_moe.moe.down_exps_scale ? 1ULL : 0ULL);
+            if (l.parallel_moe.moe.down_exps_scale) {
+                hash_combine(h, static_cast<uint64_t>(l.parallel_moe.moe.down_exps_scale->ne[0]));
+                hash_combine(h, reinterpret_cast<uintptr_t>(l.parallel_moe.moe.down_exps_scale->data));
+            }
             hash_combine(h, reinterpret_cast<uintptr_t>(l.parallel_moe.moe.gate_inp_w->data));
             hash_combine(h, static_cast<uint64_t>(l.parallel_moe.moe.n_experts));
             hash_combine(h, static_cast<uint64_t>(l.parallel_moe.moe.top_k));
             hash_combine(h, static_cast<uint64_t>(l.parallel_moe.moe.glu_act));
         } else if (l.is_moe) {
             hash_combine(h, reinterpret_cast<uintptr_t>(l.moe.down_exps_w->data));
+            hash_combine(h, l.moe.down_exps_scale ? 1ULL : 0ULL);
+            if (l.moe.down_exps_scale) {
+                hash_combine(h, static_cast<uint64_t>(l.moe.down_exps_scale->ne[0]));
+                hash_combine(h, reinterpret_cast<uintptr_t>(l.moe.down_exps_scale->data));
+            }
             hash_combine(h, reinterpret_cast<uintptr_t>(l.moe.gate_inp_w->data));
             hash_combine(h, static_cast<uint64_t>(l.moe.n_experts));
             hash_combine(h, static_cast<uint64_t>(l.moe.top_k));

@@ -304,6 +304,7 @@ MoeRouterTopKConfig make_router_topk(const MatchedLlmGraph& g, const MoeAuxPack&
     r.clamp_min = moe.clamp_min;
     r.weights_scale = moe.weights_scale;
     r.has_exp_probs_bias = aux.layers[i].has_exp_probs_b;
+    r.has_down_exps_scale = aux.layers[i].has_down_exps_scale;
     r.compensated_norm = r.normalize_weights && !r.has_exp_probs_bias &&
         r.gating_func == MoeGatingFunc::Softmax && r.norm_eps == 0.0f &&
         r.clamp_min * r.n_experts <= 0.5f && consistent_short_gdn(g);
@@ -320,6 +321,7 @@ MoeRouterTopKConfig make_router_topk(const MatchedLlmGraph& g, const MoeAuxPack&
     r.tag_aux = 13u;
     r.offset_iota_u32 = aux.iota_u32_off;
     r.offset_exp_probs_bias = aux.layers[i].exp_probs_b_off;
+    r.offset_down_exps_scale = aux.layers[i].down_exps_scale_off;
     return r;
 }
 

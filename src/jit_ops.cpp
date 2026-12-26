@@ -1293,24 +1293,35 @@ uint32_t emit_rmsnorm_4core(MultiCoreCmdBuffer& cmd_buf, const RmsNormConfig& cf
             for (uint32_t c = 0; c < num_cores; ++c) {
                 if (m_len[c] == 0) continue;
                 auto& st = cmd_buf.core(c);
-                st.emit_dma_tensor(
-                    make_s2l_2d(kNpuNum, w_lane, w_lane, DmaFormat::Fp32,
-                                cfg.tag_weight, cfg.offset_weight, g_16),
-                    cfg.weight_role, PatchRole::None, cfg.patch_slot_id);
+                if (cfg.has_weight) {
+                    st.emit_dma_tensor(
+                        make_s2l_2d(kNpuNum, w_lane, w_lane, DmaFormat::Fp32,
+                                    cfg.tag_weight, cfg.offset_weight, g_16),
+                        cfg.weight_role, PatchRole::None, cfg.patch_slot_id);
+                    if (cfg.weight_scale != 1.0f) {
+                        emit_ar_const(st, ArEuType::Mul, TiuPrec::Fp32, kNpuNum, w_lane,
+                                      g_16, g_16, f32_bits(cfg.weight_scale));
+                    }
+                }
+                const uint32_t out_stride = cfg.out_row_stride_elems ? cfg.out_row_stride_elems : cfg.hidden;
                 const uint32_t n_tiles = div_up(m_len[c], tn_db);
                 auto load_t = [&](uint32_t ti) {
                     const uint32_t lm = ti * tn_db;
                     const uint32_t tn = std::min(tn_db, m_len[c] - lm);
                     const uint64_t row_off = static_cast<uint64_t>(m_start[c] + lm) * cfg.hidden * 2ULL;
-                    st.emit_dma_tensor(make_s2l_3d_16lane(tn, w_lane, DmaFormat::Bf16,
-                                                          cfg.tag_input, cfg.offset_input + row_off, x_bf[ti & 1u]));
+                    st.emit_dma_tensor(
+                        make_s2l_3d_16lane(tn, w_lane, DmaFormat::Bf16,
+                                           cfg.tag_input, cfg.offset_input + row_off, x_bf[ti & 1u]),
+                        cfg.input_role, PatchRole::None, cfg.patch_slot_id);
                 };
                 auto store_t = [&](uint32_t ti) {
                     const uint32_t lm = ti * tn_db;
                     const uint32_t tn = std::min(tn_db, m_len[c] - lm);
-                    const uint64_t row_off = static_cast<uint64_t>(m_start[c] + lm) * cfg.hidden * 2ULL;
-                    st.emit_dma_tensor(make_l2s_3d_16lane(tn, w_lane, DmaFormat::Bf16,
-                                                          y_bf[ti & 1u], cfg.tag_output, cfg.offset_output + row_off));
+                    const uint64_t out_row_off = static_cast<uint64_t>(m_start[c] + lm) * out_stride * 2ULL;
+                    DmaTensorDesc store_d = make_l2s_3d_16lane(
+                        tn, w_lane, DmaFormat::Bf16, y_bf[ti & 1u], cfg.tag_output, cfg.offset_output + out_row_off);
+                    store_d.dst_nstride = out_stride;
+                    st.emit_dma_tensor(store_d, PatchRole::None, cfg.output_role, cfg.patch_slot_id);
                 };
                 load_t(0u);
                 for (uint32_t ti = 0; ti < n_tiles; ++ti) {
@@ -1321,7 +1332,8 @@ uint32_t emit_rmsnorm_4core(MultiCoreCmdBuffer& cmd_buf, const RmsNormConfig& cf
                     if (ti + 1u < n_tiles) load_t(ti + 1u);
                     if (ti > 0u) store_t(ti - 1u);
                     emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, kNpuNum, w_lane, x_f, x_bf[sl], tn);
-                    emit_lmem_rmsnorm_16lane_n_fp32(st, tn, w_lane, cfg.hidden, cfg.eps, x_f, g_16, red16, red1);
+                    emit_lmem_rmsnorm_16lane_n_fp32(st, tn, w_lane, cfg.hidden, cfg.eps, x_f, g_16,
+                                                    red16, red1, cfg.has_weight, cfg.weight_scale);
                     emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, kNpuNum, w_lane, y_bf[sl], x_f, tn);
                     st.parallel_end();
                 }

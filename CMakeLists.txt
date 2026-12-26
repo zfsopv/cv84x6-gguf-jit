@@ -443,6 +443,7 @@ if(CV84X6_BUILD_GGML_BACKEND)
             src/backend/multidomain_plan.cpp
             src/backend/multidomain_prefill.cpp
             src/backend/multidomain_output.cpp
+            src/backend/multidomain_moe.cpp
             src/backend/bidir.cpp
             src/backend/bidir_linear.cpp
             src/backend/bidir_plan.cpp

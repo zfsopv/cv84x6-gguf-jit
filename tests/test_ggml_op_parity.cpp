@@ -665,6 +665,16 @@ void matrices(Suite& s) {
             return ggml_mul_mat_id(f.ctx, f.values(GGML_TYPE_Q8_0, 256, 8, 2), activation(f, 256, 1), f.i32({id}));
         }, Expect::InvalidInput);
     }
+    s.check("MUL_MAT_ID ext per-expert scale", [](Fixture& f) {
+        auto ids = f.i32({2, 3, 0, 1, 0, 2, 1, 3}, 2);
+        return ggml_mul_mat_id_ext(f.ctx, f.values(GGML_TYPE_Q4_0, 256, 8, 4), activation(f, 256, 2, 2), ids,
+                                   f.values(GGML_TYPE_F32, 4), nullptr);
+    });
+    s.check("MUL_MAT_ID ext scalar scale", [](Fixture& f) {
+        auto ids = f.i32({2, 3, 0, 1, 0, 2, 1, 3}, 2);
+        return ggml_mul_mat_id_ext(f.ctx, f.values(GGML_TYPE_Q4_0, 256, 8, 4), activation(f, 256, 2, 2), ids,
+                                   f.values(GGML_TYPE_F32, 1), nullptr);
+    });
     s.check("MUL_MAT tiny F16", [](Fixture& f) {
         return ggml_mul_mat(f.ctx, f.values(GGML_TYPE_F16, 4, 1, 3), f.values(GGML_TYPE_F32, 4, 5, 3));
     });
