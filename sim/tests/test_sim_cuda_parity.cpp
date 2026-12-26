@@ -2,7 +2,12 @@
 #include "cv84x6/types.hpp"
 #include "test_framework.hpp"
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstdlib>
+#include <limits>
+#include <thread>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -13,6 +18,11 @@ using namespace cv84x6;
 using namespace cv84x6::sim;
 
 namespace {
+
+SimCudaMode requested_mode() {
+    const char* env = std::getenv("CV84X6_SIM_CUDA");
+    return parse_cuda_mode(env ? env : "auto");
+}
 
 int bf16_ulp_diff(uint16_t a, uint16_t b) {
     if (a == b) return 0;
@@ -29,9 +39,14 @@ TEST_CASE(cuda_force_off_and_auto_init) {
     ASSERT_TRUE(be.init(SimCudaMode::ForceOff, SimCudaMemMode::Auto, 0, &err));
     ASSERT_TRUE(!be.is_active());
 
-    ASSERT_TRUE(be.init(SimCudaMode::Auto, SimCudaMemMode::Auto, 64ULL * 1024ULL * 1024ULL, &err));
+    ASSERT_TRUE(be.init(requested_mode(), SimCudaMemMode::Auto, 64ULL * 1024ULL * 1024ULL, &err));
     auto st = be.stats();
-    std::printf("[sim-cuda-test] Auto init: active=%d gpu='%s' vram_free=%.1f MiB / %.1f MiB mode=%s\n",
+    ASSERT_TRUE(st.active || requested_mode() != SimCudaMode::ForceOn);
+    if (!st.active && requested_mode() == SimCudaMode::Auto) {
+        ASSERT_TRUE(!be.init(SimCudaMode::ForceOn, SimCudaMemMode::Auto, 0, &err));
+        ASSERT_TRUE(!err.empty() && !be.is_active());
+    }
+    std::printf("[sim-cuda-test] Backend init: active=%d gpu='%s' vram_free=%.1f MiB / %.1f MiB mode=%s\n",
                 st.active ? 1 : 0, st.gpu_name.c_str(),
                 static_cast<double>(st.vram_free_bytes) / (1024.0 * 1024.0),
                 static_cast<double>(st.vram_total_bytes) / (1024.0 * 1024.0),
@@ -41,16 +56,16 @@ TEST_CASE(cuda_force_off_and_auto_init) {
 TEST_CASE(cuda_vs_cpu_all_kernels_ulp_parity_and_dual_mem_modes) {
     SimCudaBackend be;
     std::string err;
-    if (!be.init(SimCudaMode::Auto, SimCudaMemMode::Resident, 64ULL * 1024ULL * 1024ULL, &err) ||
-        !be.is_active()) {
-        std::printf("[sim-cuda-test] No CUDA GPU present; skipping GPU kernel parity checks.\n");
+    ASSERT_TRUE(be.init(requested_mode(), SimCudaMemMode::Resident, 64ULL * 1024ULL * 1024ULL, &err));
+    if (!be.is_active()) {
+        std::printf("[sim-cuda-test] CUDA inactive; skipping GPU kernel parity checks.\n");
         return;
     }
 
     std::mt19937 rng(20261225u);
     std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
 
-    // 1. sMM2 (NT, NN, TT) in BF16 & FP32 across BOTH Resident and Streaming modes
+    // 1. BF16 NT and fused DQ2/MM2 in both memory modes
     for (SimCudaMemMode mm : {SimCudaMemMode::Resident, SimCudaMemMode::Streaming}) {
         ASSERT_TRUE(be.init(SimCudaMode::ForceOn, mm, 32ULL * 1024ULL * 1024ULL * 1024ULL, &err));
         ASSERT_TRUE(be.is_active());
@@ -237,12 +252,168 @@ TEST_CASE(cuda_vs_cpu_all_kernels_ulp_parity_and_dual_mem_modes) {
     }
 }
 
+TEST_CASE(cuda_edge_tiles_packed_rows_and_bounds) {
+    SimCudaBackend be;
+    std::string err;
+    constexpr auto f = TiuPrec::Fp32;
+    constexpr uint32_t m = 3, n = 19, k = 33;
+    for (auto mm : {SimCudaMemMode::Resident, SimCudaMemMode::Streaming}) {
+        ASSERT_TRUE(be.init(requested_mode(), mm, 0, &err));
+        if (!be.is_active()) return;
+        std::vector<float> a(m*k), b(k*n), bias(n, -1), c(m*n);
+        for (size_t i = 0; i < a.size(); ++i) a[i] = static_cast<float>(i % 5);
+        for (size_t i = 0; i < b.size(); ++i) b[i] = static_cast<float>(i % 7);
+        for (unsigned mode : {0u, 1u, 2u}) {
+            std::fill(c.begin(), c.end(), 3.0f);
+            ASSERT_TRUE(be.run_mm2(a.data(), b.data(), bias.data(), c.data(), m, n, k, mode,
+                                   f, f, f, f, true, true, true, true, true, &err));
+            for (unsigned i = 0; i < m; ++i) {
+                for (unsigned j = 0; j < n; ++j) {
+                    float v = 2;
+                    for (unsigned l = 0; l < k; ++l) {
+                        v += a[mode == 2 ? l*m+i : i*k+l] * b[mode == 1 ? l*n+j : j*k+l];
+                    }
+                    ASSERT_EQ(c[i*n+j], v);
+                }
+            }
+        }
+        std::vector<uint8_t> q(n * ((k+1)/2), 0x8f);
+        std::vector<uint32_t> scales(n * 3, 0x3f800000u);
+        std::vector<float> dq(n*k);
+        ASSERT_TRUE(be.run_dq2(q.data(), scales.data(), dq.data(), n, k, 16, 4, true, f, &err));
+        for (size_t i = 0; i < dq.size(); ++i) ASSERT_EQ(dq[i], (i%k)%2 == 0 ? -1.f : -8.f);
+        std::fill(a.begin(), a.end(), 1.f);
+        std::fill(c.begin(), c.end(), 3.f);
+        ASSERT_TRUE(be.run_dq2_mm2_fused(a.data(), q.data(), scales.data(), bias.data(), c.data(),
+                                          m, n, k, 16, 4, true, f, f, true, true, &err));
+        for (float v : c) ASSERT_EQ(v, -143.f);
+        const auto count = be.stats().kernels_launched;
+        ASSERT_TRUE(!be.run_mm2(a.data(), b.data(), nullptr, c.data(), m, n, k, 0,
+                                f, f, f, f, true, true, true, false, false, &err));
+        ASSERT_TRUE(!be.run_mm2(a.data(), b.data(), nullptr, c.data(), 65536*16, n, k, 0,
+                                f, f, f, f, true, true, false, false, false, &err));
+        ASSERT_TRUE(!be.run_dq2(q.data(), scales.data(), dq.data(), n, k, 0, 4, false, f, &err));
+        ASSERT_TRUE(!be.run_dq2(q.data(), scales.data(), dq.data(), 65536, 65536, 32, 4, false, f, &err));
+        ASSERT_TRUE(!be.run_bc(a.data(), c.data(), 1, 1, n, k, 2, 4, &err));
+        ASSERT_TRUE(!be.run_conv(a.data(), b.data(), nullptr, c.data(), UINT32_MAX, 1, 1, 1,
+                                 2, 2, 2, 1, 1, 1, 1, 0, 0, 1, 1, f, false, false, &err));
+        ASSERT_TRUE(!be.run_lin(a.data(), nullptr, nullptr, c.data(), 1, 0, f, false, 0, true, 1, &err));
+        ASSERT_TRUE(!be.run_ar(a.data(), b.data(), nullptr, c.data(), 1, ArEuType::Xor, f, f, f, false, 0, true, 0, &err));
+        ASSERT_TRUE(!be.run_cdma_allreduce(c.data(), a.data(), 1, static_cast<CdmaReduceOp>(7), false, &err));
+        ASSERT_EQ(be.stats().kernels_launched, count);
+    }
+}
+
+TEST_CASE(cuda_strided_gather_holes_and_invalid_indices) {
+    SimCudaBackend be;
+    std::string err;
+    for (auto mm : {SimCudaMemMode::Resident, SimCudaMemMode::Streaming}) {
+        ASSERT_TRUE(be.init(requested_mode(), mm, 0, &err));
+        if (!be.is_active()) return;
+        uint32_t src[] = {1, 2, 3, 4}, idx[] = {11, 10}, dst[] = {9, 9, 9, 9, 9, 9};
+        auto gather = [&](size_t nidx, size_t bytes, bool fill) {
+            return be.run_gdma_gather(src, sizeof(src), idx, nidx, dst, bytes, 1, 2, 2, 1, 2, 1, 2,
+                                      4, 2, 6, 3, 2, 10, 4, fill, 7, &err);
+        };
+        ASSERT_TRUE(gather(2, sizeof(dst), false));
+        ASSERT_EQ(dst[0], 3u);
+        ASSERT_EQ(dst[2], 9u);
+        ASSERT_EQ(dst[4], 2u);
+        ASSERT_EQ(dst[5], 9u);
+        ASSERT_TRUE(!gather(1, sizeof(dst), false));
+        ASSERT_TRUE(!gather(2, sizeof(dst) - 5, false));
+        idx[0] = 9;
+        ASSERT_TRUE(!gather(2, sizeof(dst), false));
+        ASSERT_TRUE(gather(2, sizeof(dst), true));
+        ASSERT_EQ(dst[0], 7u);
+        auto tensor = [&](uint32_t hs, uint32_t width) {
+            return be.run_gdma_tensor(nullptr, 0, dst, sizeof(dst), 1, 1, 2, 2, 0, 0, 0, 0,
+                                      6, 6, hs, 1, width, true, 11, &err);
+        };
+        ASSERT_TRUE(!tensor(UINT32_MAX, 4));
+        ASSERT_TRUE(!tensor(1, 4));
+        ASSERT_TRUE(!tensor(3, 8));
+        ASSERT_TRUE(tensor(3, 4));
+        ASSERT_EQ(dst[2], 9u);
+        ASSERT_EQ(dst[3], 11u);
+    }
+}
+
+TEST_CASE(cuda_numeric_edges_and_opaque_select) {
+    SimCudaBackend be;
+    std::string err;
+    ASSERT_TRUE(be.init(requested_mode(), SimCudaMemMode::Resident, 0, &err));
+    if (!be.is_active()) return;
+    constexpr auto f = TiuPrec::Fp32;
+    constexpr auto i32 = TiuPrec::Int32;
+    const float inf = std::numeric_limits<float>::infinity();
+    float data[] = {0, -0.f, inf, -inf, std::nanf("1"), 1.00390625f, 1.01171875f};
+    uint16_t bf[7]{};
+    ASSERT_TRUE(be.run_ar(data, nullptr, nullptr, bf, 7, ArEuType::Cast, f, f, TiuPrec::Bf16,
+                          false, 0, false, 0, &err));
+    for (unsigned i = 0; i < 7; ++i) ASSERT_EQ(bf[i], f32_to_bf16(data[i]));
+    float y[7]{};
+    ASSERT_TRUE(be.run_sfu(data, y, 7, SfuEuType::Rsqrt, f, f, &err));
+    ASSERT_TRUE(y[0] == inf && y[1] == -inf && y[2] == 0 && std::isnan(y[3]) && std::isnan(y[4]));
+    ASSERT_TRUE(be.run_sfu(data, y, 7, SfuEuType::Taylor, f, f, &err));
+    ASSERT_TRUE(y[2] == inf && y[3] == 0 && std::isnan(y[4]));
+    float half[] = {2.5f, 3.5f, -2.5f, -3.5f, inf, -inf, data[4]};
+    int16_t ints[7]{};
+    ASSERT_TRUE(be.run_ar(half, nullptr, nullptr, ints, 7, ArEuType::Cast, f, f, TiuPrec::Int16,
+                          false, 0, false, 0, &err));
+    const int16_t expected[] = {2, 4, -2, -4, INT16_MAX, INT16_MIN, 0};
+    ASSERT_TRUE(std::equal(ints, ints+7, expected));
+    int32_t a[] = {16777217, INT32_MAX}, z[2]{};
+    ASSERT_TRUE(be.run_ar(a, nullptr, nullptr, z, 2, ArEuType::AddSatu, i32, i32, i32,
+                          true, 1, false, 0, &err));
+    ASSERT_EQ(z[0], 16777218);
+    ASSERT_EQ(z[1], INT32_MAX);
+    ASSERT_TRUE(be.run_cmp(a, nullptr, nullptr, a, z, 2, CmpEuType::Se, i32, i32, true, 16777216,
+                           true, 0, false, 0, &err));
+    ASSERT_TRUE(std::equal(z, z+2, a));
+    uint32_t original[] = {0x80000000u, 0x7fc01234u, 0x40400000u};
+    uint32_t other[] = {0, 0, 0x7fc00000u};
+    ASSERT_TRUE(be.run_cdma_allreduce(original, other, 3, CdmaReduceOp::Max, false, &err));
+    ASSERT_TRUE(original[0] == 0x80000000u && original[1] == 0x7fc01234u && original[2] == 0x40400000u);
+}
+
+TEST_CASE(cuda_concurrent_init_shutdown_and_status) {
+    SimCudaBackend be;
+    std::atomic<bool> ok{true};
+    auto run = [&] {
+        for (int i = 0; i < 10; ++i) {
+            if (!be.init(SimCudaMode::ForceOff, SimCudaMemMode::Auto, 0) || be.is_active() || be.stats().active)
+                ok = false;
+            be.shutdown();
+        }
+    };
+    std::thread a(run), b(run);
+    a.join();
+    b.join();
+    ASSERT_TRUE(ok && !be.is_active());
+}
+
+TEST_CASE(cuda_streaming_crosses_tile_budget) {
+    SimCudaBackend be;
+    std::string err;
+    ASSERT_TRUE(be.init(requested_mode(), SimCudaMemMode::Streaming, 0, &err));
+    if (!be.is_active()) return;
+    constexpr uint32_t n = 500003, k = 33;
+    constexpr auto f = TiuPrec::Fp32;
+    std::vector<float> a(k, 1), b(static_cast<size_t>(n)*k, 1), bias(n, 2), c(n, 3);
+    for (size_t i = 0; i < n; ++i) b[i*k] = static_cast<float>(i % 7);
+    ASSERT_TRUE(be.run_mm2(a.data(), b.data(), bias.data(), c.data(), 1, n, k, 0, f, f, f, f,
+                           true, true, true, true, false, &err));
+    ASSERT_TRUE(be.stats().kernels_launched > 1);
+    for (size_t i = 0; i < n; ++i) ASSERT_EQ(c[i], static_cast<float>(37 + i % 7));
+}
+
 TEST_CASE(cuda_real_gpu_speedup_benchmark) {
     SimCudaBackend be;
     std::string err;
-    if (!be.init(SimCudaMode::Auto, SimCudaMemMode::Resident, 64ULL * 1024ULL * 1024ULL, &err) ||
-        !be.is_active()) {
-        std::printf("[sim-cuda-bench] No CUDA GPU present; skipping speedup benchmark.\n");
+    ASSERT_TRUE(be.init(requested_mode(), SimCudaMemMode::Resident, 64ULL * 1024ULL * 1024ULL, &err));
+    if (!be.is_active()) {
+        std::printf("[sim-cuda-bench] CUDA inactive; skipping speedup benchmark.\n");
         return;
     }
 
@@ -279,8 +450,7 @@ TEST_CASE(cuda_real_gpu_speedup_benchmark) {
     const auto tc1 = std::chrono::steady_clock::now();
     const double cpu_ms = std::chrono::duration<double, std::milli>(tc1 - tc0).count();
 
-    ASSERT_EQ(C_gpu[0], C_cpu[0]);
-    ASSERT_EQ(C_gpu[M * N - 1], C_cpu[M * N - 1]);
+    ASSERT_TRUE(C_gpu == C_cpu);
     const double speedup = cpu_ms / std::max(0.001, gpu_ms);
     const auto st = be.stats();
     std::printf("[sim-cuda-bench] GPU=%s | sMM2(%ux%ux%u BF16): CPU=%.2f ms, CUDA=%.2f ms, Speedup=%.2fx\n",

@@ -143,8 +143,9 @@ public:
 private:
     struct Impl;
     Impl* impl_ = nullptr;
-    bool active_ = false;
-    SimCudaMemMode active_mem_mode_ = SimCudaMemMode::Streaming;
+    void shutdown_locked() noexcept;
+    std::atomic<bool> active_{false};
+    std::atomic<SimCudaMemMode> active_mem_mode_{SimCudaMemMode::Streaming};
     mutable std::mutex mu_;
 };
 

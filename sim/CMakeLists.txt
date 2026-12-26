@@ -25,16 +25,18 @@ if(CUDAToolkit_FOUND AND CV84X6_SIM_NVCC_EXE)
     )
     set(SIM_HAS_PTX ON)
 elseif(CV84X6_SIM_CLANG_EXE)
-    # Verify clang++ supports nvptx64 device-only PTX emission (zero CUDA SDK required)
+    # Probe the compiler independently. A syntax error in a real kernel
+    # must fail the build instead of silently disabling CUDA.
+    set(_sim_probe "${CMAKE_CURRENT_BINARY_DIR}/_probe_sim_kernels.cu")
+    file(WRITE "${_sim_probe}" "__attribute__((global)) void probe() {}\n")
     execute_process(
         COMMAND "${CV84X6_SIM_CLANG_EXE}" -S -O2 --cuda-gpu-arch=${CV84X6_SIM_CUDA_ARCH}
                 -x cuda --cuda-device-only -nocudalib -nocudainc
-                "${CMAKE_CURRENT_SOURCE_DIR}/cuda/sim_kernels.cu"
-                -o "${CMAKE_CURRENT_BINARY_DIR}/_probe_sim_kernels.ptx"
+                "${_sim_probe}" -o "${CMAKE_CURRENT_BINARY_DIR}/_probe_sim_kernels.ptx"
         RESULT_VARIABLE _clang_ptx_rc
         OUTPUT_QUIET ERROR_QUIET
     )
-    file(REMOVE "${CMAKE_CURRENT_BINARY_DIR}/_probe_sim_kernels.ptx")
+    file(REMOVE "${_sim_probe}" "${CMAKE_CURRENT_BINARY_DIR}/_probe_sim_kernels.ptx")
     if(_clang_ptx_rc EQUAL 0)
         message(STATUS "[cv84x6-sim] Using clang nvptx64 (${CV84X6_SIM_CLANG_EXE}) for zero-SDK CUDA PTX (${CV84X6_SIM_CUDA_ARCH})")
         add_custom_command(
