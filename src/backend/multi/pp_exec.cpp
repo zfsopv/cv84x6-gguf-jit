@@ -1969,6 +1969,9 @@ ggml_status execute_multi_pp_graph(BackendContext& ctx, const MatchedLlmGraph& g
     for (size_t r = 0; r < n_ranks; ++r) {
         auto& sc = *ctx.multi_sub_ctxs[r];
         auto& sg = stage_g[r];
+        // Dispatch leaves worker-owned rows untouched while a pipeline exists.
+        // After drain, even an empty selection must replace the previous batch.
+        if (r > 0u) sc.host_outids_buf = ctx.host_outids_buf;
         BareRuntime* rt = sc.dev_ctx->ensure_runtime();
         if (!rt) continue;
         BufferContext* wbuf_r = find_buffer(sg.layers[0].attn_norm_w->buffer);

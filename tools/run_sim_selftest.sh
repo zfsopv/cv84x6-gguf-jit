@@ -181,7 +181,10 @@ fi
 # An idle device also prints fallback=0. Require a real graph and check every
 # stats line, including those for other devices, for CPU fallback.
 check_npu_stats() {
-    if ! awk '/^\[cv84x6-ggml-stats\]/ {
+    # The llama logger can write a timestamp immediately before the plugin
+    # prints its stats on the same stderr line.
+    if ! awk '/\[cv84x6-ggml-stats\]/ {
+        sub(/^.*\[cv84x6-ggml-stats\]/, "")
         if ($0 !~ / fallback=0( |$)/ || $0 !~ / mode=npu( |$)/ || $0 !~ / cpu_fallback_ops=0( |$)/) bad=1
         if (/ graphs=[1-9]/ && / multi_fullnet=[1-9]/) active=1
     } END {exit (bad || !active)}' "$1"; then
@@ -198,7 +201,8 @@ echo "--- [S3] 1/2/4-Chip Functional & Poison Regression ---"
 M06="${MODEL_DIR}/Qwen3-0.6B-Q4_K_M.gguf"
 COMP_BIN="${LLAMA_BIN}/llama-completion"
 if [[ -f "${M06}" && -x "${COMP_BIN}" ]]; then
-    PROMPT="The capital of France is"
+    reference=gold
+    completion_args=(-p "The capital of France is" -n 8)
     run_greedy() {
         local label="$1" backend="$2" topo="$3" parallel="$4" poison="$5"
         shift 5
@@ -211,7 +215,7 @@ if [[ -f "${M06}" && -x "${COMP_BIN}" ]]; then
         fi
         if ! timeout -k 10 300 env LD_LIBRARY_PATH="$SIM_DIR:$LLAMA_BIN:${LD_LIBRARY_PATH:-}" \
             GGML_BACKEND_PATH="$PLUGIN_SO" LD_PRELOAD="$SIM_SO" CV84X6_SIM_REPORT_JSON="$report" \
-            CV84X6_GGML_STATS=1 "${opts[@]}" "$@" "$COMP_BIN" -m "$M06" -no-cnv -p "$PROMPT" -n 8 \
+            CV84X6_GGML_STATS=1 "${opts[@]}" "$@" "$COMP_BIN" -m "$M06" -no-cnv "${completion_args[@]}" \
             --temp 0 --seed 42 -fa 1 -lm none --no-display-prompt < /dev/null >"$out" 2>"$log" ||
            ! grep -q '[^[:space:]]' "$out"; then
             echo "ERROR: $label failed or returned empty output" >&2
@@ -227,18 +231,23 @@ if [[ -f "${M06}" && -x "${COMP_BIN}" ]]; then
                 fi
             done
         fi
-        python3 - "$report" "$topo" "$backend" <<'PYEOF'
+        python3 - "$report" "$topo" "$backend" "$parallel" "$@" <<'PYEOF'
 import json, sys
 d = json.load(open(sys.argv[1]))
 gpu = sys.argv[3] == "cuda"
 kernels = d["counters"]["cuda_kernels_launched"]
+cdma = d["counters"]["cdma_cmds"]
+want_cdma = ("CV84X6_PP_C2C=1" in sys.argv[5:] or
+             (sys.argv[4] == "tp" and "CV84X6_C2C_ALLREDUCE=0" not in sys.argv[5:]))
+if type(cdma) is not int or cdma < 0 or (cdma > 0) != want_cdma:
+    sys.exit("ERROR: unexpected CDMA execution path")
 if (d["topology"] != sys.argv[2] or d["exec_mode"] != "full_" + sys.argv[3] or
         type(d["total_launches"]) is not int or d["total_launches"] <= 0 or d["cuda_active"] is not gpu or
         type(kernels) is not int or (kernels <= 0 if gpu else kernels != 0)):
     sys.exit("ERROR: requested simulator mode or kernel execution not observed")
 PYEOF
-        if [[ "$label" != gold ]]; then
-            cmp "$TMP_WORK/gold.out" "$out" || { echo "ERROR: $label greedy mismatch" >&2; exit 1; }
+        if [[ "$label" != "$reference" ]]; then
+            cmp "$TMP_WORK/$reference.out" "$out" || { echo "ERROR: $label greedy mismatch" >&2; exit 1; }
             echo "  [OK] $label: EXACT_MATCH (fallback=0)"
         fi
     }
@@ -256,6 +265,17 @@ PYEOF
         run_greedy "${backend}_quad_sw_tp4" "$backend" quad_pcie_sw tp 0
         run_greedy "${backend}_quad_cas_tp4_poison" "$backend" quad_pcie_cascade tp 1
         run_greedy "${backend}_quad_cas_pp4_poison" "$backend" quad_pcie_cascade pp 1
+    done
+
+    # Split prefill changes the selected output rows between micro-batches.
+    # Exercise the synchronous PP path after the pipeline has been created.
+    reference=split_gold
+    completion_args=(-b 128 -ub 16 -n 2 -p "Answer the following question using only the name of a city. For example, the capital of Italy is Rome. The capital of France is")
+    run_greedy "$reference" cpu single_soc "" 0
+    for backend in "${backends[@]}"; do
+        run_greedy "${backend}_split_pp2_sync" "$backend" dual_c2c pp 0 CV84X6_NO_PP_ASYNC=1
+        run_greedy "${backend}_split_pp2_c2c" "$backend" dual_c2c pp 0 CV84X6_PP_C2C=1
+        run_greedy "${backend}_split_pp4" "$backend" quad_pcie_sw pp 0
     done
     echo "[PASS] S3 1/2/4-chip functional & poison regression passed"
 else

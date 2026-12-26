@@ -49,6 +49,9 @@ case "${1##*/}" in
     llama-bench)
         printf '{"topology":"%s","exec_mode":"timing_only","total_launches":1,"predicted_prefill_tps":NaN,"predicted_decode_tps":34.92}\n' "$CV84X6_SIM_TOPO" >"$CV84X6_SIM_REPORT_JSON" ;;
     llama-completion)
+        cdma=0
+        if [[ ${CV84X6_MULTI_MODE:-} == tp && ${CV84X6_C2C_ALLREDUCE:-1} == 1 ]]; then cdma=1; fi
+        if [[ ${CV84X6_PP_C2C:-0} == 1 && $FAULT != cdma ]]; then cdma=1; fi
         active=false
         count=0
         if [[ $CV84X6_SIM_CUDA == 1 ]]; then
@@ -56,8 +59,8 @@ case "${1##*/}" in
             if [[ $FAULT != kernels ]]; then count=3; fi
             if [[ $FAULT == mismatch ]]; then printf ' '; fi
         fi
-        printf '{"topology":"%s","exec_mode":"%s","total_launches":2,"cuda_active":%s,"counters":{"cuda_kernels_launched":%d}}\n' \
-            "$CV84X6_SIM_TOPO" "$CV84X6_SIM_EXEC_MODE" "$active" "$count" >"$CV84X6_SIM_REPORT_JSON"
+        printf '{"topology":"%s","exec_mode":"%s","total_launches":2,"cuda_active":%s,"counters":{"cuda_kernels_launched":%d,"cdma_cmds":%d}}\n' \
+            "$CV84X6_SIM_TOPO" "$CV84X6_SIM_EXEC_MODE" "$active" "$count" "$cdma" >"$CV84X6_SIM_REPORT_JSON"
         if [[ ${CV84X6_POISON_ION_MIB:-} == 1024 ]]; then
             for d in 0 1 2 3; do
                 if [[ $FAULT == poison && $d == 3 ]]; then continue; fi
@@ -67,9 +70,11 @@ case "${1##*/}" in
         if [[ $FAULT == empty ]]; then echo '  '; else echo token; fi ;;
     *) exit 2 ;;
 esac
-echo '[cv84x6-ggml-stats] graphs=1 fallback=0 mode=npu multi_fullnet=2 cpu_fallback_ops=0' >&2
+# Simulate llama's timestamp and the plugin writing to the same stderr.
+echo '[cv84x6-ggml-stats] graphs=0 fallback=0 mode=npu multi_fullnet=0 cpu_fallback_ops=0' >&2
+echo '0.47.707.553 [cv84x6-ggml-stats] graphs=1 fallback=0 mode=npu multi_fullnet=2 cpu_fallback_ops=0' >&2
 if [[ $FAULT == fallback ]]; then
-    echo '[cv84x6-ggml-stats] graphs=1 fallback=1 mode=npu multi_fullnet=1 cpu_fallback_ops=1' >&2
+    echo '0.47.707.554 [cv84x6-ggml-stats] graphs=1 fallback=1 mode=npu multi_fullnet=1 cpu_fallback_ops=1' >&2
 fi
 if [[ $FAULT == exit ]]; then exit 9; fi
 EOF
@@ -86,7 +91,8 @@ check() {
         exit 1
     fi
 }
-check ok 0 'cuda_quad_cas_pp4_poison: EXACT_MATCH'
+check ok 0 'cuda_split_pp4: EXACT_MATCH'
+check cdma 1 'unexpected CDMA execution path'
 check duplicate 1 'distinct CV84X6 devices'
 check empty 1 'failed or returned empty output'
 check exit 1 'failed or returned empty output'
