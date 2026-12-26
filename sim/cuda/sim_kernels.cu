@@ -62,20 +62,18 @@ __device__ static inline uint16_t f32_to_bf16_dev(float x) {
 }
 
 __device__ static inline float rsqrt_f32_dev(float x) {
-    float y;
-    asm("rsqrt.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
-    // One Newton-Raphson refinement for IEEE FP32 accuracy matching 1.0f / sqrtf(x)
-    y = y * (1.5f - 0.5f * x * y * y);
-    y = y * (1.5f - 0.5f * x * y * y);
+    // Newton refinement turns both 0 * inf and inf * 0 into NaN. Match
+    // 1 / sqrt(x) including signed zero, infinities and subnormal inputs.
+    float root, y;
+    asm("sqrt.rn.f32 %0, %1;" : "=f"(root) : "f"(x));
+    asm("div.rn.f32 %0, %1, %2;" : "=f"(y) : "f"(1.0f), "f"(root));
     return y;
 }
 
 __device__ static inline float exp_f32_dev(float x) {
-    // exp(x) = 2^(x * log2(e)) using PTX ex2.approx with range clamping
+    // exp(x) = 2^(x * log2(e)) using PTX ex2.approx, preserving infinities
     const float kLog2E = 1.4426950408889634f;
     float t = x * kLog2E;
-    if (t > 126.0f) t = 126.0f;
-    if (t < -126.0f) return 0.0f;
     float y;
     asm("ex2.approx.f32 %0, %1;" : "=f"(y) : "f"(t));
     return y;
@@ -103,16 +101,46 @@ __device__ static inline float load_elem_f32(const uint8_t* ptr, uint64_t idx, u
     return 0.0f;
 }
 
+__device__ static inline uint32_t load_bits(const uint8_t* src, uint32_t i, uint32_t prec) {
+    if (prec == 0) return src[i];
+    if (prec == 1 || prec == 3) return reinterpret_cast<const uint16_t*>(src)[i];
+    return reinterpret_cast<const uint32_t*>(src)[i];
+}
+
+__device__ static inline void store_bits(uint8_t* dst, uint32_t i, uint32_t prec, uint32_t val) {
+    if (prec == 0) dst[i] = static_cast<uint8_t>(val);
+    else if (prec == 1 || prec == 3) reinterpret_cast<uint16_t*>(dst)[i] = static_cast<uint16_t>(val);
+    else reinterpret_cast<uint32_t*>(dst)[i] = val;
+}
+
+__device__ static inline int32_t signed_elem(uint32_t bits, uint32_t prec) {
+    if (prec == 0) return static_cast<int8_t>(bits);
+    if (prec == 3) return static_cast<int16_t>(bits);
+    return static_cast<int32_t>(bits);
+}
+
+__device__ static inline float to_f32(uint32_t bits, uint32_t prec) {
+    if (prec == 2) return u32_as_f32(bits);
+    if (prec == 1) return bf16_to_f32_dev(static_cast<uint16_t>(bits));
+    return static_cast<float>(signed_elem(bits, prec));
+}
+
 __device__ static inline void store_elem_f32(uint8_t* ptr, uint64_t idx, float val, uint32_t prec) {
     if (prec == 2u) {
         reinterpret_cast<float*>(ptr)[idx] = val;
     } else if (prec == 1u) {
         reinterpret_cast<uint16_t*>(ptr)[idx] = f32_to_bf16_dev(val);
-    } else if (prec == 0u) {
-        float c = val < -128.0f ? -128.0f : (val > 127.0f ? 127.0f : val);
-        reinterpret_cast<int8_t*>(ptr)[idx] = static_cast<int8_t>(c);
-    } else if (prec == 4u) {
-        reinterpret_cast<int32_t*>(ptr)[idx] = static_cast<int32_t>(val);
+    } else {
+        // Round to nearest even, saturate, and map NaN to zero (CPU float_to_raw).
+        int32_t i = 0;
+        if (val == val) asm("cvt.rni.s32.f32 %0, %1;" : "=r"(i) : "f"(val));
+        if (prec == 0u) {
+            reinterpret_cast<int8_t*>(ptr)[idx] = static_cast<int8_t>(i < -128 ? -128 : (i > 127 ? 127 : i));
+        } else if (prec == 3u) {
+            reinterpret_cast<int16_t*>(ptr)[idx] = static_cast<int16_t>(i < -32768 ? -32768 : (i > 32767 ? 32767 : i));
+        } else {
+            reinterpret_cast<int32_t*>(ptr)[idx] = i;
+        }
     }
 }
 
@@ -140,7 +168,7 @@ extern "C" __global__ void sim_mm2_kernel(
     uint32_t do_relu)
 {
     __shared__ float As[16][16];
-    __shared__ float Bs[16][16];
+    __shared__ float Bs[16][17];
 
     const uint32_t tx = SIM_TID_X();
     const uint32_t ty = SIM_TID_Y();
@@ -157,7 +185,7 @@ extern "C" __global__ void sim_mm2_kernel(
         }
     }
 
-    const uint32_t num_tiles = (K + 15u) / 16u;
+    const uint32_t num_tiles = K / 16u + (K % 16u != 0);
     for (uint32_t t = 0; t < num_tiles; ++t) {
         const uint32_t k_a = t * 16u + tx;
         const uint32_t k_b = t * 16u + ty;
@@ -172,15 +200,16 @@ extern "C" __global__ void sim_mm2_kernel(
         }
         As[ty][tx] = av;
 
-        float bv = 0.0f;
-        if (col < N && k_b < K) {
-            if (mode == 1u) { // NN: B is [K, N]
-                bv = load_elem_f32(B, static_cast<uint64_t>(k_b) * N + col, b_prec, b_signed);
-            } else {          // NT or TT: B is [N, K]
-                bv = load_elem_f32(B, static_cast<uint64_t>(col) * K + k_b, b_prec, b_signed);
-            }
+        // NT/TT store B with K contiguous. Have adjacent lanes load adjacent
+        // values and transpose inside padded shared memory (including edge tiles).
+        if (mode == 1u) {
+            Bs[ty][tx] = (col < N && k_b < K)
+                ? load_elem_f32(B, static_cast<uint64_t>(k_b) * N + col, b_prec, b_signed) : 0.0f;
+        } else {
+            const uint32_t n = SIM_BID_X() * 16u + ty;
+            Bs[tx][ty] = (n < N && k_a < K)
+                ? load_elem_f32(B, static_cast<uint64_t>(n) * K + k_a, b_prec, b_signed) : 0.0f;
         }
-        Bs[ty][tx] = bv;
 
         __syncthreads();
 
@@ -217,7 +246,7 @@ extern "C" __global__ void sim_dq2_kernel(
 
     const uint32_t r = idx / W;
     const uint32_t w = idx - r * W;
-    const uint32_t ng = (W + gsize - 1u) / gsize;
+    const uint32_t ng = W / gsize + (W % gsize != 0);
     const uint32_t g = w / gsize;
 
     const uint32_t sz_raw = sz_in[static_cast<uint64_t>(r) * ng + g];
@@ -264,14 +293,14 @@ extern "C" __global__ void sim_dq2_mm2_fused_kernel(
     uint32_t res_add)
 {
     __shared__ float As[16][16];
-    __shared__ float Bs[16][16];
+    __shared__ float Bs[16][17];
 
     const uint32_t tx = SIM_TID_X();
     const uint32_t ty = SIM_TID_Y();
     const uint32_t row = SIM_BID_Y() * 16u + ty;
     const uint32_t col = SIM_BID_X() * 16u + tx;
 
-    const uint32_t ng = (K + gsize - 1u) / gsize;
+    const uint32_t ng = K / gsize + (K % gsize != 0);
     const uint64_t w_row_bytes = (q_bits == 4u) ? ((static_cast<uint64_t>(K) + 1ULL) >> 1) : static_cast<uint64_t>(K);
 
     float acc = 0.0f;
@@ -280,38 +309,38 @@ extern "C" __global__ void sim_dq2_mm2_fused_kernel(
         if (has_bias && bias != nullptr) acc += load_elem_f32(bias, col, 2u, 1u);
     }
 
-    const uint32_t num_tiles = (K + 15u) / 16u;
+    const uint32_t num_tiles = K / 16u + (K % 16u != 0);
     for (uint32_t t = 0; t < num_tiles; ++t) {
         const uint32_t k_a = t * 16u + tx;
-        const uint32_t k_b = t * 16u + ty;
+        const uint32_t n = SIM_BID_X() * 16u + ty;
 
         As[ty][tx] = (row < M && k_a < K)
                          ? load_elem_f32(A, static_cast<uint64_t>(row) * K + k_a, a_prec, 1u)
                          : 0.0f;
 
         float wv = 0.0f;
-        if (col < N && k_b < K) {
-            const uint32_t g = k_b / gsize;
-            const uint32_t sz_raw = Wsz[static_cast<uint64_t>(col) * ng + g];
+        if (n < N && k_a < K) {
+            const uint32_t g = k_a / gsize;
+            const uint32_t sz_raw = Wsz[static_cast<uint64_t>(n) * ng + g];
             const float zp = bf16_to_f32_dev(static_cast<uint16_t>(sz_raw & 0xFFFFu));
             const float sc = bf16_to_f32_dev(static_cast<uint16_t>((sz_raw >> 16) & 0xFFFFu));
             float qf = 0.0f;
             if (q_bits == 4u) {
-                const uint8_t packed = Wq[static_cast<uint64_t>(col) * w_row_bytes + (k_b >> 1)];
-                const uint8_t nib = (k_b & 1u) ? ((packed >> 4) & 0x0Fu) : (packed & 0x0Fu);
+                const uint8_t packed = Wq[static_cast<uint64_t>(n) * w_row_bytes + (k_a >> 1)];
+                const uint8_t nib = (k_a & 1u) ? ((packed >> 4) & 0x0Fu) : (packed & 0x0Fu);
                 if (q_signed && (nib & 0x08u)) {
                     qf = static_cast<float>(static_cast<int8_t>(nib | 0xF0u));
                 } else {
                     qf = static_cast<float>(nib);
                 }
             } else {
-                const uint8_t b = Wq[static_cast<uint64_t>(col) * w_row_bytes + k_b];
+                const uint8_t b = Wq[static_cast<uint64_t>(n) * w_row_bytes + k_a];
                 qf = q_signed ? static_cast<float>(static_cast<int8_t>(b)) : static_cast<float>(b);
             }
             // Match exact BF16 intermediate quantization of Dq2 -> Mm2 when desired
             wv = bf16_to_f32_dev(f32_to_bf16_dev((qf - zp) * sc));
         }
-        Bs[ty][tx] = wv;
+        Bs[tx][ty] = wv;
 
         __syncthreads();
         #pragma unroll
@@ -357,13 +386,18 @@ extern "C" __global__ void sim_conv_kernel(
     float acc = (has_bias && bias != nullptr) ? load_elem_f32(bias, oc, 2u, 1u) : 0.0f;
     for (uint32_t ic = 0; ic < IC; ++ic) {
         for (uint32_t kh = 0; kh < KH; ++kh) {
-            const int32_t ih = static_cast<int32_t>(oh * sh + kh * dh) - static_cast<int32_t>(ph);
-            if (ih < 0 || ih >= static_cast<int32_t>(IH)) continue;
+            const uint64_t base_h = static_cast<uint64_t>(oh) * sh;
+            const uint64_t offset_h = static_cast<uint64_t>(kh) * dh;
+            const uint64_t end_h = static_cast<uint64_t>(IH) + ph;
+            if (base_h >= end_h || offset_h >= end_h - base_h || base_h + offset_h < ph) continue;
+            const uint32_t ih = static_cast<uint32_t>(base_h + offset_h - ph);
             for (uint32_t kw = 0; kw < KW; ++kw) {
-                const int32_t iw = static_cast<int32_t>(ow * sw + kw * dw) - static_cast<int32_t>(pw);
-                if (iw < 0 || iw >= static_cast<int32_t>(IW)) continue;
-                const uint64_t x_idx = ((static_cast<uint64_t>(n) * IC + ic) * IH + static_cast<uint32_t>(ih)) * IW +
-                                       static_cast<uint32_t>(iw);
+                const uint64_t base_w = static_cast<uint64_t>(ow) * sw;
+                const uint64_t offset_w = static_cast<uint64_t>(kw) * dw;
+                const uint64_t end_w = static_cast<uint64_t>(IW) + pw;
+                if (base_w >= end_w || offset_w >= end_w - base_w || base_w + offset_w < pw) continue;
+                const uint32_t iw = static_cast<uint32_t>(base_w + offset_w - pw);
+                const uint64_t x_idx = ((static_cast<uint64_t>(n) * IC + ic) * IH + ih) * IW + iw;
                 const uint64_t w_idx = ((static_cast<uint64_t>(oc) * IC + ic) * KH + kh) * KW + kw;
                 acc += load_elem_f32(X, x_idx, prec, 1u) * load_elem_f32(W, w_idx, prec, 1u);
             }
@@ -394,39 +428,55 @@ extern "C" __global__ void sim_ar_kernel(
     const uint32_t i = SIM_BID_X() * SIM_BDIM_X() + SIM_TID_X();
     if (i >= n_elems) return;
 
-    const float a = load_elem_f32(A, i, a_prec, 1u);
-    float b = 0.0f;
-    if (b_is_const) {
-        if (b_prec == 2u) b = u32_as_f32(b_const_raw);
-        else if (b_prec == 1u) b = bf16_to_f32_dev(static_cast<uint16_t>(b_const_raw & 0xFFFFu));
-        else b = static_cast<float>(static_cast<int32_t>(b_const_raw));
-    } else if (B != nullptr) {
-        b = load_elem_f32(B, i, b_prec, 1u);
+    const uint32_t av = load_bits(A, i, a_prec);
+    if (op == 19u) { // Copy preserves all bits, including NaN payloads.
+        store_bits(Y, i, r_prec, av);
+        return;
     }
-
-    float c = 0.0f;
-    if (c_is_const) {
-        c = (a_prec == 1u) ? bf16_to_f32_dev(static_cast<uint16_t>(c_const_raw & 0xFFFFu))
-                           : u32_as_f32(c_const_raw);
-    } else if (C_in != nullptr) {
-        c = load_elem_f32(C_in, i, a_prec, 1u);
+    const uint32_t bv = b_is_const ? b_const_raw : (B ? load_bits(B, i, b_prec) : 0);
+    const uint32_t cv = c_is_const ? c_const_raw : (C_in ? load_bits(C_in, i, a_prec) : 0);
+    if (a_prec != 1u && a_prec != 2u && r_prec != 1u && r_prec != 2u) {
+        // Signed integer arithmetic must not lose low bits through FP32.
+        const int64_t a = signed_elem(av, a_prec);
+        const int64_t b = signed_elem(bv, b_prec);
+        const int64_t c = signed_elem(cv, a_prec);
+        int64_t r = a;
+        if (op == 0 || op == 20 || op == 31) r = a * b;
+        else if (op == 2 || op == 15) r = a + b;
+        else if (op == 3 || op == 16) r = a - b;
+        else if (op == 4) r = a < b ? b : a;
+        else if (op == 5) r = a > b ? b : a;
+        else if (op == 12) r = b ? a / b : 0;
+        else if (op == 17) { r = a < b ? b : a; if (r > c) r = c; }
+        else if (op == 18) r = signed_elem(load_bits(Y, i, r_prec), r_prec) + a * b;
+        else if (op == 26) r = a < 0 ? -a : a;
+        else if (op == 27) r = a < b ? b - a : a - b;
+        if (op == 15 || op == 16 || op == 20) {
+            const int64_t bound = 1LL << (r_prec == 0 ? 7 : r_prec == 3 ? 15 : 31);
+            r = r < -bound ? -bound : (r >= bound ? bound - 1 : r);
+        }
+        store_bits(Y, i, r_prec, static_cast<uint32_t>(r));
+        return;
     }
-
+    const float a = to_f32(av, a_prec);
+    const float b = to_f32(bv, b_prec);
+    const float c = to_f32(cv, a_prec);
     float r = a;
     if (op == 0u || op == 20u || op == 31u) r = a * b;       // Mul / MulSatu / FuseMulCast
     else if (op == 2u || op == 15u)         r = a + b;       // Add / AddSatu
     else if (op == 3u || op == 16u)         r = a - b;       // Sub / SubSatu
-    else if (op == 4u)                      r = (a > b) ? a : b; // Max
-    else if (op == 5u)                      r = (a < b) ? a : b; // Min
+    else if (op == 4u)                      r = (a < b) ? b : a; // Max
+    else if (op == 5u)                      r = (a > b) ? b : a; // Min
     else if (op == 12u)                     r = a / b;       // Div
     else if (op == 17u) {                                    // Clamp
-        r = (a < b) ? b : ((a > c) ? c : a);
+        r = (a < b) ? b : a;
+        if (r > c) r = c;
     } else if (op == 18u) {                                  // Mac: Y = Y + A * B
         float cur = load_elem_f32(Y, i, r_prec, 1u);
         r = cur + a * b;
     } else if (op == 26u)                   r = (a < 0.0f) ? -a : a; // Abs
     else if (op == 27u) { float d = a - b;  r = (d < 0.0f) ? -d : d; } // FsubAbs
-    // op == 14 (Cast) or 19 (Copy) naturally keeps r = a
+    // op == 14 (Cast) keeps r = a
 
     store_elem_f32(Y, i, r, r_prec);
 }
@@ -506,29 +556,20 @@ extern "C" __global__ void sim_cmp_kernel(
     const uint32_t i = SIM_BID_X() * SIM_BDIM_X() + SIM_TID_X();
     if (i >= n_elems) return;
 
-    const float a = load_elem_f32(op0, i, cmp_prec, 1u);
-    float b = 0.0f;
-    if (op1_is_const) {
-        b = (cmp_prec == 1u) ? bf16_to_f32_dev(static_cast<uint16_t>(op1_const_raw & 0xFFFFu))
-                             : u32_as_f32(op1_const_raw);
+    const uint32_t av = load_bits(op0, i, cmp_prec);
+    const uint32_t bv = op1_is_const ? op1_const_raw : load_bits(op1, i, cmp_prec);
+    const bool gt = eu == 22 || eu == 23;
+    bool cond;
+    if (cmp_prec == 1 || cmp_prec == 2) {
+        const float a = to_f32(av, cmp_prec), b = to_f32(bv, cmp_prec);
+        cond = eu == 24 ? a == b : (gt ? a > b : a < b);
     } else {
-        b = load_elem_f32(op1, i, cmp_prec, 1u);
+        const int32_t a = signed_elem(av, cmp_prec), b = signed_elem(bv, cmp_prec);
+        cond = eu == 24 ? a == b : (gt ? a > b : a < b);
     }
-
-    bool cond = false;
-    if (eu == 24u) cond = (a == b);
-    else if (eu == 23u || eu == 22u) cond = (a > b);
-    else if (eu == 26u || eu == 25u) cond = (a < b);
-
-    float sel_true = op2_is_const
-                         ? ((sel_prec == 1u) ? bf16_to_f32_dev(static_cast<uint16_t>(op2_const_raw & 0xFFFFu))
-                                             : u32_as_f32(op2_const_raw))
-                         : load_elem_f32(op2, i, sel_prec, 1u);
-    float sel_false = op3_is_const
-                          ? ((sel_prec == 1u) ? bf16_to_f32_dev(static_cast<uint16_t>(op3_const_raw & 0xFFFFu))
-                                              : u32_as_f32(op3_const_raw))
-                          : load_elem_f32(op3, i, sel_prec, 1u);
-    store_elem_f32(out, i, cond ? sel_true : sel_false, sel_prec);
+    const uint32_t value = cond ? (op2_is_const ? op2_const_raw : load_bits(op2, i, sel_prec))
+                                : (op3_is_const ? op3_const_raw : load_bits(op3, i, sel_prec));
+    store_bits(out, i, sel_prec, value);
 }
 
 // ============================================================================
@@ -684,8 +725,8 @@ extern "C" __global__ void sim_cdma_allreduce_kernel(
         const float b = bf16_to_f32_dev(s[i]);
         float r = a;
         if (reduce_op == 4u) r = a + b;
-        else if (reduce_op == 2u) r = (a > b) ? a : b;
-        else if (reduce_op == 3u) r = (a < b) ? a : b;
+        else if (reduce_op == 2u) r = (a < b) ? b : a;
+        else if (reduce_op == 3u) r = (a > b) ? b : a;
         else if (reduce_op == 1u) r = a * b;
         d[i] = f32_to_bf16_dev(r);
     } else {
@@ -699,8 +740,8 @@ extern "C" __global__ void sim_cdma_allreduce_kernel(
         const float b = s[i];
         float r = a;
         if (reduce_op == 4u) r = a + b;
-        else if (reduce_op == 2u) r = (a > b) ? a : b;
-        else if (reduce_op == 3u) r = (a < b) ? a : b;
+        else if (reduce_op == 2u) r = (a < b) ? b : a;
+        else if (reduce_op == 3u) r = (a > b) ? b : a;
         else if (reduce_op == 1u) r = a * b;
         d[i] = r;
     }

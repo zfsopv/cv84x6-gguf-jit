@@ -1,4 +1,5 @@
 #include "sim_timing.hpp"
+#include "cv84x6/runtime.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -6,12 +7,25 @@
 #include <cstdlib>
 #include <cstring>
 #include <iomanip>
+#include <locale>
 #include <sstream>
 
 namespace cv84x6::sim {
 
+// Per-barrier host multi-device sync wakeup before a new AllReduce.
+static constexpr double kHostMultiSyncUs = 48.0;
+
 SimTimingEngine::SimTimingEngine(const SimHwProfile& profile, const SimTopologyConfig& topo)
     : profile_(profile), topo_(topo) {
+    // Profiles may be reused across device maps. Keep measured rates and
+    // overrides, but use the requested fabric for routing and collective size.
+    const auto kind = to_hw_topology_kind(topo.kind);
+    if (profile_.hw.kind != kind) {
+        auto& hw = profile_.hw;
+        detail::configure_topology(hw, kind);
+        for (size_t d = 0; d < std::min(hw.chip_is_soc.size(), topo.num_devices()); ++d)
+            hw.chip_is_soc[d] = topo.devices[d].is_soc;
+    }
     const char* tr = std::getenv("CV84X6_SIM_TRACE_TIMING");
     trace_enabled_ = (tr && tr[0] != '\0' && std::strcmp(tr, "0") != 0);
     const char* fx = std::getenv("CV84X6_FORCE_HOST_XFER");
@@ -32,6 +46,7 @@ double SimTimingEngine::bdc_op_duration_ns(const SimDecodedBdc& cmd, uint64_t& o
             const uint64_t M = d.res0_c;
             const uint64_t N = d.res0_w;
             const uint64_t K = (d.tsk_eu_typ == Mm2EuType::NN) ? d.opd1_c : d.opd1_w;
+            if (!M || !N || !K) return -1.0;
             const uint64_t macs = M * N * K;
             out_flops = 2ULL * macs;
 
@@ -41,17 +56,21 @@ double SimTimingEngine::bdc_op_duration_ns(const SimDecodedBdc& cmd, uint64_t& o
             double cycles = profile_.hw.tiu.estimate_mm2_cycles(
                 static_cast<uint32_t>(M), static_cast<uint32_t>(N), static_cast<uint32_t>(K),
                 is_fp32, is_int8);
-            // Respect optional JSON profile override ratio if caller tweaked bf16_macs_per_cycle
-            const double peak_ratio =
-                profile_.hw.tiu.mm2_bf16_peak_mac_per_cyc_core /
-                std::max(1.0, profile_.bf16_macs_per_cycle);
-            cycles *= peak_ratio;
+            // Override only the active precision and tile throughput.
+            const auto& hw = profile_.hw.tiu;
+            const auto m = static_cast<uint32_t>(M);
+            const double calibrated = is_fp32 ? hw.mm2_fp32_mac_per_cyc_core :
+                                      is_int8 ? hw.mm2_int8_mac_per_cyc_core : hw.effective_mm2_bf16_mac_per_cyc(m);
+            const double configured = is_fp32 ? profile_.fp32_macs_per_cycle :
+                                      is_int8 ? profile_.int8_macs_per_cycle : profile_.effective_mm2_bf16_mac_per_cyc(m);
+            cycles *= calibrated / std::max(1.0, configured);
             return profile_.tiu_cmd_startup_ns + cycles * ns_per_cycle;
         }
 
         case SimBdcKind::RqDq: {
             const auto& d = cmd.rq_dq;
             const uint64_t elems = static_cast<uint64_t>(d.res0_n) * d.res0_c * d.res0_h * d.res0_w;
+            if (!elems || elems > kAddrMask40) return -1.0;
             out_flops = 2ULL * elems;
             const double c_eff = static_cast<double>(d.res0_c) /
                                  static_cast<double>(align_up(d.res0_c, kNpuNum));
@@ -63,6 +82,7 @@ double SimTimingEngine::bdc_op_duration_ns(const SimDecodedBdc& cmd, uint64_t& o
         case SimBdcKind::Ar: {
             const auto& d = cmd.ar;
             const uint64_t elems = static_cast<uint64_t>(d.res0_n) * d.res0_c * d.res0_h * d.res0_w;
+            if (!elems || elems > kAddrMask40) return -1.0;
             out_flops = elems;
             const double c_eff = static_cast<double>(d.res0_c) /
                                  static_cast<double>(align_up(d.res0_c, kNpuNum));
@@ -101,6 +121,7 @@ double SimTimingEngine::bdc_op_duration_ns(const SimDecodedBdc& cmd, uint64_t& o
         case SimBdcKind::Sfu: {
             const auto& d = cmd.sfu;
             const uint64_t elems = static_cast<uint64_t>(d.res0_n) * d.res0_c * d.res0_h * d.res0_w;
+            if (!elems || elems > kAddrMask40) return -1.0;
             out_flops = 8ULL * elems;
             const double c_eff = static_cast<double>(d.res0_c) /
                                  static_cast<double>(align_up(d.res0_c, kNpuNum));
@@ -112,6 +133,7 @@ double SimTimingEngine::bdc_op_duration_ns(const SimDecodedBdc& cmd, uint64_t& o
         case SimBdcKind::Reduce: {
             const auto& d = cmd.reduce;
             const uint64_t elems = static_cast<uint64_t>(d.opd0_n) * d.opd0_c * d.opd0_h * d.opd0_w;
+            if (!elems || elems > kAddrMask40) return -1.0;
             out_flops = elems;
             const double c_eff = static_cast<double>(d.opd0_c) /
                                  static_cast<double>(align_up(d.opd0_c, kNpuNum));
@@ -123,6 +145,7 @@ double SimTimingEngine::bdc_op_duration_ns(const SimDecodedBdc& cmd, uint64_t& o
         case SimBdcKind::Cmp: {
             const auto& d = cmd.cmp;
             const uint64_t elems = static_cast<uint64_t>(d.res0_n) * d.res0_c * d.res0_h * d.res0_w;
+            if (!elems || elems > kAddrMask40) return -1.0;
             out_flops = elems;
             const double c_eff = static_cast<double>(d.res0_c) /
                                  static_cast<double>(align_up(d.res0_c, kNpuNum));
@@ -134,6 +157,7 @@ double SimTimingEngine::bdc_op_duration_ns(const SimDecodedBdc& cmd, uint64_t& o
         case SimBdcKind::CwBc: {
             const auto& d = cmd.cw_bc;
             const uint64_t elems = static_cast<uint64_t>(d.res0_n) * d.res0_c * d.res0_h * d.res0_w;
+            if (!elems || elems > kAddrMask40) return -1.0;
             const uint64_t elem_b = std::max<uint64_t>(1u, sim_tiu_prec_bits(d.opt_res0_prec) / 8u);
             const double bytes = static_cast<double>(elems * elem_b);
             return profile_.tiu_cmd_startup_ns + bytes / std::max(1.0, profile_.cwbc_gbs_per_core);
@@ -168,6 +192,13 @@ double SimTimingEngine::gdma_op_duration_ns(const SimDecodedGdma& cmd,
     };
 
     uint64_t total_bytes = 0;
+    // A Gather has two 32-bit extents. Validate the product before
+    // multiplying it by the row width or rounding bits up to bytes.
+    auto volume = [&](uint64_t rows, uint64_t width, uint64_t bits) {
+        if (!rows || !width || rows > (kAddrMask40 * 8) / (width * bits)) return false;
+        total_bytes = (rows * width * bits + 7) / 8;
+        return true;
+    };
     uint32_t row_bytes = 256u;
     uint32_t stride_mul = 1u;
     bool is_gather = false;
@@ -197,7 +228,7 @@ double SimTimingEngine::gdma_op_duration_ns(const SimDecodedGdma& cmd,
         const uint64_t s_addr = is_mat ? cmd.matrix.src_addr : cmd.tensor.src_addr;
         const uint64_t d_addr = is_mat ? cmd.matrix.dst_addr : cmd.tensor.dst_addr;
 
-        total_bytes = (dn * dc * dh * dw * elem_bits + 7ULL) / 8ULL;
+        if (!volume(dn * dc * dh, dw, elem_bits)) return -1.0;
         src_sp = fill_en ? 0 : classify_space(s_addr);
         dst_sp = classify_space(d_addr);
 
@@ -241,7 +272,7 @@ double SimTimingEngine::gdma_op_duration_ns(const SimDecodedGdma& cmd,
     } else if (cmd.kind == SimGdmaKind::General) {
         const auto& d = cmd.general;
         const uint64_t elem_bits = sim_dma_format_bits(d.src_data_format);
-        total_bytes = (static_cast<uint64_t>(d.src_nsize) * d.src_csize * d.src_hsize * d.src_wsize * elem_bits + 7ULL) / 8ULL;
+        if (!volume(uint64_t{d.src_nsize} * d.src_csize * d.src_hsize, d.src_wsize, elem_bits)) return -1.0;
         row_bytes = static_cast<uint32_t>(std::min<uint64_t>(total_bytes, 65536ULL));
         stride_mul = 1u;
         src_sp = classify_space(d.src_addr);
@@ -249,13 +280,14 @@ double SimTimingEngine::gdma_op_duration_ns(const SimDecodedGdma& cmd,
     } else if (cmd.kind == SimGdmaKind::Gather) {
         const auto& d = cmd.gather;
         const uint64_t elem_bits = sim_dma_format_bits(d.src_data_format);
-        total_bytes = (static_cast<uint64_t>(d.dst_csize) * d.dst_hsize * d.dst_wsize * elem_bits + 7ULL) / 8ULL;
+        if (!volume(uint64_t{d.dst_csize} * d.dst_hsize, d.dst_wsize, elem_bits)) return -1.0;
         row_bytes = static_cast<uint32_t>(std::max<uint64_t>(1u, (static_cast<uint64_t>(d.dst_wsize) * elem_bits + 7ULL) / 8ULL));
         is_gather = true;
         src_sp = classify_space(d.src_addr);
         dst_sp = classify_space(d.dst_addr);
     }
 
+    if (!total_bytes) return -1.0;
     const auto& mem = profile_.hw.mem_for_chip(chip_rank);
     const bool ddr_src = (src_sp == 2);
     const bool ddr_dst = (dst_sp == 2);
@@ -556,7 +588,12 @@ LaunchTimingSample SimTimingEngine::simulate_single_chip_launch_ptrs(
     out.chip_count = 1u;
     out.is_multi_chip = false;
     out.dynamic_jit_bytes = dynamic_jit_bytes;
-    const uint32_t nc = std::min<uint32_t>(num_cores, kCoreNum);
+    if (!CoreTopology::is_supported_width(num_cores) || dev_id < 0 ||
+        static_cast<size_t>(dev_id) >= topo_.num_devices()) {
+        out.valid = false;
+        return out;
+    }
+    const uint32_t nc = num_cores;
     const uint32_t reps = std::max<uint32_t>(1u, group_repeat);
     const uint32_t chip_rank = static_cast<uint32_t>(std::max(0, dev_id));
     const bool track_anchor_weights = (dev_id == 0);
@@ -661,6 +698,10 @@ LaunchTimingSample SimTimingEngine::simulate_single_chip_launch_ptrs(
                 } else {
                     uint64_t flops = 0;
                     const double dur = bdc_op_duration_ns(b, flops);
+                    if (dur < 0.0 || !std::isfinite(dur)) {
+                        out.valid = false;
+                        return out;
+                    }
                     t_bdc[c] = start + dur;
                     active_bdc[c] += dur;
                     total_flops += flops;
@@ -719,6 +760,10 @@ LaunchTimingSample SimTimingEngine::simulate_single_chip_launch_ptrs(
                     uint64_t ddr_b = 0, l2_b = 0;
                     bool uses_ddr = false;
                     const double dur = gdma_op_duration_ns(g, chip_rank, active_ddr_cores, ddr_b, l2_b, uses_ddr);
+                    if (dur < 0.0 || !std::isfinite(dur)) {
+                        out.valid = false;
+                        return out;
+                    }
                     t_gdma[c] = start + dur;
                     active_gdma[c] += dur;
                     total_ddr_b += ddr_b;
@@ -737,7 +782,11 @@ LaunchTimingSample SimTimingEngine::simulate_single_chip_launch_ptrs(
             }
         }
 
-        if (!any_active || !progressed) break;
+        if (!any_active) break;
+        if (!progressed) {
+            out.valid = false;
+            return out;
+        }
     }
 
     double makespan_ns = 0.0;
@@ -818,16 +867,21 @@ LaunchTimingSample SimTimingEngine::simulate_multi_chip_launch(
     const std::vector<std::array<std::vector<SimDecodedGdma>, kCoreNum>>& rank_gdma,
     const std::vector<std::vector<SimDecodedCdma>>& rank_cdma,
     uint64_t dynamic_jit_bytes,
-    uint64_t r0_tag9_phys_base) {
+    uint64_t r0_tag9_phys_base, uint32_t first_dev) {
     LaunchTimingSample out;
-    out.dev_id = 0;
+    out.dev_id = static_cast<int>(first_dev);
     out.num_cores = num_cores;
     out.is_multi_chip = true;
     out.dynamic_jit_bytes = dynamic_jit_bytes;
-    const uint32_t nr = std::min<uint32_t>(chip_num, static_cast<uint32_t>(rank_bdc.size()));
+    if (!CoreTopology::is_supported_width(num_cores) || (chip_num != 2 && chip_num != 4) ||
+        chip_num > topo_.num_devices() || first_dev > topo_.num_devices() - chip_num ||
+        rank_bdc.size() != chip_num || rank_gdma.size() != chip_num || rank_cdma.size() != chip_num) {
+        out.valid = false;
+        return out;
+    }
+    const uint32_t nr = chip_num;
     out.chip_count = nr;
-    const uint32_t nc = std::min<uint32_t>(num_cores, kCoreNum);
-    if (nr == 0u) return out;
+    const uint32_t nc = num_cores;
     const uint64_t anchor_snapshot = prefill_anchor_w_addr_.load(std::memory_order_relaxed);
     std::array<CoreWeightTracker, kCoreNum> r0_weight_trackers{};
     std::vector<Mm2WeightHit> r0_mm2_weight_hits;
@@ -918,6 +972,10 @@ LaunchTimingSample SimTimingEngine::simulate_multi_chip_launch(
                     } else {
                         uint64_t flops = 0;
                         const double dur = bdc_op_duration_ns(b, flops);
+                        if (dur < 0.0 || !std::isfinite(dur)) {
+                            out.valid = false;
+                            return out;
+                        }
                         rk.t_bdc[c] = start + dur;
                         rk.active_bdc[c] += dur;
                         total_flops += flops;
@@ -965,7 +1023,11 @@ LaunchTimingSample SimTimingEngine::simulate_multi_chip_launch(
                     } else {
                         uint64_t ddr_b = 0, l2_b = 0;
                         bool uses_ddr = false;
-                        const double dur = gdma_op_duration_ns(g, r, nc, ddr_b, l2_b, uses_ddr);
+                        const double dur = gdma_op_duration_ns(g, first_dev + r, nc, ddr_b, l2_b, uses_ddr);
+                        if (dur < 0.0 || !std::isfinite(dur)) {
+                            out.valid = false;
+                            return out;
+                        }
                         rk.t_gdma[c] = start + dur;
                         rk.active_gdma[c] += dur;
                         total_ddr_b += ddr_b;
@@ -991,6 +1053,10 @@ LaunchTimingSample SimTimingEngine::simulate_multi_chip_launch(
                     any_active = true;
                     const auto& cd = rank_cdma[r][rk.cdma_pc];
                     if (cd.kind != SimCdmaKind::Sys) break;
+                    if (!sim_cdma_supported(cd.sys)) {
+                        out.valid = false;
+                        return out;
+                    }
                     if (cd.sys.sp_func == CdmaSysSpFunc::TxWaitMsg) {
                         const uint16_t mid = cd.sys.msg_id;
                         const uint32_t cnt = cd.sys.msg_cnt;
@@ -1037,6 +1103,10 @@ LaunchTimingSample SimTimingEngine::simulate_multi_chip_launch(
                 const auto& ra = rank_cdma[a][ranks[a].cdma_pc + 1u].recv;
                 const auto& sb = rank_cdma[b][ranks[b].cdma_pc].send;
                 const auto& rb = rank_cdma[b][ranks[b].cdma_pc + 1u].recv;
+                if (!sim_cdma_supported(sa, rb) || !sim_cdma_supported(sb, ra)) {
+                    out.valid = false;
+                    return;
+                }
                 const uint64_t ba = static_cast<uint64_t>(sa.n_elems) *
                                     std::max<uint64_t>(1u, sim_dma_format_bits(sa.src_data_format) / 8u);
                 const uint64_t bb = static_cast<uint64_t>(sb.n_elems) *
@@ -1059,13 +1129,16 @@ LaunchTimingSample SimTimingEngine::simulate_multi_chip_launch(
 
             if (at_send_recv(0u) && at_send_recv(1u) && (cascade_round[1] % 3u) != 1u) {
                 time_bidir_pair(0u, 1u);
+                if (!out.valid) return out;
             }
             if (at_send_recv(2u) && at_send_recv(3u) && (cascade_round[2] % 3u) != 1u) {
                 time_bidir_pair(2u, 3u);
+                if (!out.valid) return out;
             }
             if (at_send_recv(1u) && at_send_recv(2u) &&
                 (cascade_round[1] % 3u) == 1u && (cascade_round[2] % 3u) == 1u) {
                 time_bidir_pair(1u, 2u);
+                if (!out.valid) return out;
             }
         } else {
             // Synchronized cross-chip CDMA Send+Recv rendezvous across all ranks (Dual C2C or 4-chip Switch Ring)
@@ -1081,7 +1154,12 @@ LaunchTimingSample SimTimingEngine::simulate_multi_chip_launch(
                     rendezvous_start = std::max(rendezvous_start, ranks[r].t_cdma);
                     const auto& s = rank_cdma[r][ranks[r].cdma_pc].send;
                     const auto& rc = rank_cdma[r][ranks[r].cdma_pc + 1u].recv;
-                    const uint64_t elem_b = std::max<uint64_t>(1u, sim_dma_format_bits(s.src_data_format) / 8u);
+                    const uint32_t dst = (r + 1u) % nr;
+                    if (!sim_cdma_supported(s, rank_cdma[dst][ranks[dst].cdma_pc + 1u].recv)) {
+                        out.valid = false;
+                        return out;
+                    }
+                    const uint64_t elem_b = sim_dma_format_bits(s.src_data_format) / 8u;
                     max_bytes = std::max(max_bytes, static_cast<uint64_t>(s.n_elems) * elem_b);
                     if (rc.reduce_op != CdmaReduceOp::Nop) any_reduce = true;
                 }
@@ -1096,7 +1174,11 @@ LaunchTimingSample SimTimingEngine::simulate_multi_chip_launch(
             }
         }
 
-        if (!any_active || !progressed) break;
+        if (!any_active) break;
+        if (!progressed) {
+            out.valid = false;
+            return out;
+        }
     }
 
     double makespan_ns = 0.0;
@@ -1126,7 +1208,7 @@ LaunchTimingSample SimTimingEngine::simulate_multi_chip_launch(
     // Worst-case rank launch RTT (EP + SCCL rendezvous)
     double max_fw_us = 0.0;
     for (uint32_t r = 0; r < nr; ++r) {
-        max_fw_us = std::max(max_fw_us, profile_.fw_launch_us(nc, r, /*with_sccl=*/true));
+        max_fw_us = std::max(max_fw_us, profile_.fw_launch_us(nc, first_dev + r, /*with_sccl=*/true));
     }
     out.fw_ms = max_fw_us * 1e-3;
 
@@ -1163,7 +1245,9 @@ LaunchTimingSample SimTimingEngine::simulate_multi_chip_launch(
 double SimTimingEngine::record_interconnect_transfer(int src_dev, int dst_dev, uint64_t bytes,
                                                      bool is_direct_mmap, bool is_allreduce,
                                                      uint32_t concurrent_flows) {
-    if (bytes == 0 || src_dev == dst_dev) return 0.0;
+    if (!bytes || src_dev == dst_dev || src_dev < 0 || dst_dev < 0 ||
+        static_cast<size_t>(src_dev) >= topo_.num_devices() ||
+        static_cast<size_t>(dst_dev) >= topo_.num_devices()) return 0.0;
     const uint32_t flows = std::max<uint32_t>(1u, concurrent_flows);
     double dur_us = 0.0;
 
@@ -1197,6 +1281,7 @@ double SimTimingEngine::record_interconnect_transfer(int src_dev, int dst_dev, u
                 dur_us = std::max(dur_us, host_copy_us * rc_scale + ic.switch_hop_overhead_us);
             }
         }
+        if (!(dur_us >= 0.0) || !std::isfinite(dur_us * 1e3)) return 0.0;
         const double dur_ns = dur_us * 1e3;
         const int s_idx = std::clamp(src_dev, 0, 3);
         const int d_idx = std::clamp(dst_dev, 0, 3);
@@ -1215,9 +1300,10 @@ double SimTimingEngine::record_interconnect_transfer(int src_dev, int dst_dev, u
             const double host_copy_us = InterconnectProfile::interp_curve_us(
                 ic.host_staging_copy_us, static_cast<size_t>(bytes));
             const double hop_extra_us = static_cast<double>(hops - 1) * ic.cascade_per_hop_lat_us * 4.0;
-            const double cong = (flows > 1u) ? (static_cast<double>(flows) / ic.cascade_multi_flow_eff) : 1.0;
+            const double cong = (flows > 1u) ? (static_cast<double>(flows) / std::max(1e-6, ic.cascade_multi_flow_eff)) : 1.0;
             dur_us = (host_copy_us + hop_extra_us) * cong;
         }
+        if (!(dur_us >= 0.0) || !std::isfinite(dur_us * 1e3)) return 0.0;
         const double dur_ns = dur_us * 1e3;
         double bottleneck_start = 0.0;
         for (int k = lo; k < hi && k < 3; ++k) {
@@ -1237,15 +1323,17 @@ double SimTimingEngine::record_interconnect_transfer(int src_dev, int dst_dev, u
             static_cast<size_t>(bytes));
     }
 
+    if (!(dur_us >= 0.0) || !std::isfinite(dur_us)) return 0.0;
     const double dur_ms = dur_us * 1e-3;
     extra_interconnect_ms_ += dur_ms;
-    extra_interconnect_bytes_ += bytes;
+    extra_interconnect_bytes_ += std::min(bytes, UINT64_MAX - extra_interconnect_bytes_);
     return dur_ms;
 }
 
 void SimTimingEngine::observe_host_transfer(int dev_id, SimHostXferKind kind, uint64_t bytes,
                                             bool is_repeated_buf) {
-    if (bytes == 0u) return;
+    if (dev_id < 0 || static_cast<size_t>(dev_id) >= topo_.num_devices()) return;
+    if (!bytes || bytes > kAddrMask40) return;
     std::lock_guard<std::mutex> lk(mu_);
     if (!has_any_launch_) return; // Ignore model weight loading before first inference launch
 
@@ -1281,15 +1369,32 @@ void SimTimingEngine::observe_host_transfer(int dev_id, SimHostXferKind kind, ui
                      last_phase_ == SimPhaseKind::Prefill ? "PP" : "TG",
                      dev_inflight_launches_[d], xfer_ms);
     }
-    if (recent_xfers_.size() >= 16u) recent_xfers_.erase(recent_xfers_.begin());
-    recent_xfers_.push_back(HostXferEvent{dev_id, kind, bytes, dev_clock_ms_[d]});
-
+    // A zero-FLOP cache clear can contain SYS commands. Local setup
+    // reads that follow it (e.g. weight packing) are neither AR/PP
+    // downloads nor steady-state Decode transfers.
+    if (!samples_.empty() && samples_.back().dev_id == dev_id && !samples_.back().tiu_flops &&
+        (kind == SimHostXferKind::D2S || kind == SimHostXferKind::Invalidate)) return;
     const uint32_t n_devs_u = static_cast<uint32_t>(std::min<size_t>(4u, topo_.num_devices()));
     const uint32_t all_mask = (n_devs_u >= 1u) ? ((1u << n_devs_u) - 1u) : 1u;
 
     if (kind == SimHostXferKind::S2D) {
         last_s2d_bytes_[d] = bytes;
     }
+    // ReadyMultiIon reads equal-sized Tag-12 shards in parallel. Only
+    // classify a sharded head when every rank actually downloads its part.
+    if (n_devs_u > 1 && !samples_.empty() && samples_.back().writes_logits_tag && xfer_us > 0 &&
+        !dev_inflight_launches_[d] && bytes * n_devs_u == observed_isa_logits_bytes_ &&
+        (kind == SimHostXferKind::D2S || kind == SimHostXferKind::Invalidate)) {
+        logits_read_mask_ |= 1u << d;
+        logits_read_us_[d] = xfer_us;
+        if (logits_read_mask_ == all_mask) {
+            observed_sharded_logits_bytes_ = observed_isa_logits_bytes_;
+            observed_sharded_read_us_ = *std::max_element(logits_read_us_.begin(), logits_read_us_.end());
+        }
+        return;
+    }
+    if (recent_xfers_.size() >= 16u) recent_xfers_.erase(recent_xfers_.begin());
+    recent_xfers_.push_back(HostXferEvent{dev_id, kind, bytes, dev_clock_ms_[d]});
 
     // Track concurrent downloads across ranks for HostStaging AllReduce (pure EP or FORCE_HOST_XFER=1).
     // On SoC+EP with FORCE_HOST_XFER=1, rank 0 downloads via Invalidate+mmap while EP ranks use D2S.
@@ -1306,20 +1411,7 @@ void SimTimingEngine::observe_host_transfer(int dev_id, SimHostXferKind kind, ui
                 break;
             }
         }
-        if (!placed) {
-            for (auto& slot : pending_host_ar_) {
-                if (slot.bytes == 0u) {
-                    slot.bytes = bytes;
-                    slot.d2s_mask = (1u << d);
-                    slot.s2d_mask = 0u;
-                    placed = true;
-                    break;
-                }
-            }
-            if (!placed) {
-                pending_host_ar_[0] = PendingHostAr{bytes, (1u << d), 0u};
-            }
-        }
+        if (!placed) pending_host_ar_.push_back({bytes, 1u << d, 0u});
     }
 
     // Detect cross-device handoff (PP) or Host AllReduce (TP C2C=0) from exact DeviceLink protocol:
@@ -1407,7 +1499,7 @@ void SimTimingEngine::observe_host_transfer(int dev_id, SimHostXferKind kind, ui
             tg_xfer_intervals_.emplace_back(start, done);
         }
         extra_interconnect_ms_ += link_ms;
-        extra_interconnect_bytes_ += bytes;
+        extra_interconnect_bytes_ += std::min(bytes, UINT64_MAX - extra_interconnect_bytes_);
     };
 
     if (topo_.num_devices() > 1u && (kind == SimHostXferKind::S2D || kind == SimHostXferKind::Flush) &&
@@ -1420,25 +1512,35 @@ void SimTimingEngine::observe_host_transfer(int dev_id, SimHostXferKind kind, ui
             (kind == SimHostXferKind::S2D) ||
             (kind == SimHostXferKind::Flush && force_host_xfer_env_);
         if (is_host_ar_ul && (matched_tp_sibling_ever_ || force_host_xfer_env_) && !saw_pp_handoff_) {
-            for (auto& slot : pending_host_ar_) {
+            for (auto it = pending_host_ar_.begin(); it != pending_host_ar_.end(); ++it) {
+                auto& slot = *it;
                 if (slot.bytes == bytes && (slot.d2s_mask & all_mask) == all_mask &&
                     ((slot.s2d_mask & (1u << d)) == 0u)) {
                     slot.s2d_mask |= (1u << d);
                     handled = true;
                     if ((slot.s2d_mask & all_mask) == all_mask) {
-                        const double scale_n = (n_devs_u > 2u) ? (static_cast<double>(n_devs_u) / 2.0) : 1.0;
-                        const bool is_cont = (saw_tp_ar_ && dev_enqueued_seq_ == last_ar_launch_seq_);
-                        const double sync_extra_us = is_cont ? 0.0 : 48.0;
-                        double raw_us = InterconnectProfile::interp_curve_us(
-                            ic.host_staging_ar_us, static_cast<size_t>(bytes));
-                        // Continuation tiles of a chunked HostStaging AR do not pay fixed per-call
-                        // barrier/wakeup floor again; charge marginal bandwidth time only.
-                        if (is_cont) {
-                            raw_us = std::max(0.0, raw_us - ic.host_staging_ar_us.front() * 0.65);
-                        }
-                        const double link_us = raw_us * scale_n + sync_extra_us;
+                        // DeviceLink tiles a *single* measured collective. Charge the
+                        // marginal cost on its size curve, including the shorter tail.
+                        // Two small independent ARs can share a launch sequence.
+                        constexpr size_t tile = DeviceLink::kAllReduceChunkElems * sizeof(uint16_t);
+                        const bool is_cont = host_ar_bytes_ && host_ar_bytes_ <= kAddrMask40 - bytes;
+                        const uint64_t prefix = is_cont ? host_ar_bytes_ : 0;
+                        const uint64_t span = prefix + bytes;
+                        const double delta = ic.estimate_host_allreduce_us(span, false)
+                                           - ic.estimate_host_allreduce_us(prefix, false);
+                        host_ar_bytes_ = bytes == tile ? span : 0;
+                        const double link_us = std::max(0.0, delta) + (is_cont ? 0.0 : kHostMultiSyncUs);
                         apply_tp_allreduce(link_us * 1e-3, all_mask, is_cont, /*is_direct_mmap=*/false);
-                        slot = PendingHostAr{};
+                        pending_host_ar_.erase(it);
+                        uint32_t consumed = 0;
+                        for (auto& ev : recent_xfers_) {
+                            const uint32_t bit = 1u << ev.dev_id;
+                            if (ev.bytes == bytes && !(consumed & bit) &&
+                                (ev.kind == SimHostXferKind::D2S || ev.kind == SimHostXferKind::Invalidate)) {
+                                ev.bytes = 0;
+                                consumed |= bit;
+                            }
+                        }
                     }
                     break;
                 }
@@ -1466,14 +1568,16 @@ void SimTimingEngine::observe_host_transfer(int dev_id, SimHostXferKind kind, ui
                 // plus per-barrier host multi-device sync wakeup overhead (~48 us for non-continuation tiles).
                 const uint32_t src_d = static_cast<uint32_t>(std::clamp(flush_src, 0, 3));
                 const bool is_cont = (saw_tp_ar_ && dev_enqueued_seq_ == last_ar_launch_seq_);
-                const double sync_extra_us = is_cont ? 0.0 : 48.0;
+                const double sync_extra_us = is_cont ? 0.0 : kHostMultiSyncUs;
                 double base_us = InterconnectProfile::interp_curve_us(
                     ic.direct_mmap_ar_us, static_cast<size_t>(bytes));
                 if (is_cont) {
                     base_us = std::max(0.0, base_us - ic.direct_mmap_ar_us.front() * 0.65);
                 }
                 const double link_us = base_us + sync_extra_us;
+                host_ar_bytes_ = 0;
                 apply_tp_allreduce(link_us * 1e-3, (1u << src_d) | (1u << d), is_cont, /*is_direct_mmap=*/true);
+                recent_xfers_[d2s_idx].bytes = recent_xfers_[flush_idx].bytes = 0;
                 handled = true;
             }
         }
@@ -1510,7 +1614,7 @@ void SimTimingEngine::observe_host_transfer(int dev_id, SimHostXferKind kind, ui
                         dev_input_ready_fifo_[d].push_back(done);
                     }
                     extra_interconnect_ms_ += link_ms;
-                    extra_interconnect_bytes_ += bytes;
+                    extra_interconnect_bytes_ += std::min(bytes, UINT64_MAX - extra_interconnect_bytes_);
                     if (last_phase_ == SimPhaseKind::Prefill) {
                         prefill_interconnect_ms_ += link_ms;
                         pp_xfer_intervals_.emplace_back(start, done);
@@ -1518,19 +1622,24 @@ void SimTimingEngine::observe_host_transfer(int dev_id, SimHostXferKind kind, ui
                         decode_interconnect_ms_ += link_ms;
                         tg_xfer_intervals_.emplace_back(start, done);
                     }
+                    recent_xfers_[idx].bytes = 0; // each download can feed just one PP handoff
                     handled = true;
                     break;
                 }
             }
-        } else if (!handled && kind == SimHostXferKind::Flush && !saw_tp_ar_ && !force_host_xfer_env_) {
+        } else if (!handled && kind == SimHostXferKind::Flush && !saw_tp_ar_ &&
+                   !matched_tp_sibling_ever_ && !force_host_xfer_env_) {
+            // In tiled DirectMmapDma AR, one large invalidate precedes
+            // D2S -> Flush -> S2D tiles. Do not consume the D2S as PP.
             // Case 4: DirectMmapDma PP Copy (EP->SoC): D2S(src!=dev, B) -> FLUSH(dst=dev, B)
-            const auto& prev = recent_xfers_[recent_xfers_.size() - 2u];
+            auto& prev = recent_xfers_[recent_xfers_.size() - 2u];
             if (prev.bytes == bytes && prev.dev_id != dev_id && prev.kind == SimHostXferKind::D2S) {
                 const uint32_t src_d = static_cast<uint32_t>(std::clamp(prev.dev_id, 0, 3));
                 const double link_us = InterconnectProfile::interp_curve_us(
                     ic.direct_mmap_copy_us, static_cast<size_t>(bytes));
                 const double link_ms = link_us * 1e-3;
                 saw_pp_handoff_ = true;
+                prev.bytes = 0;
                 double producer_ready_ms = (dev_synced_clock_ms_[src_d] > 0.0)
                                                ? dev_synced_clock_ms_[src_d]
                                                : dev_clock_ms_[src_d];
@@ -1543,7 +1652,7 @@ void SimTimingEngine::observe_host_transfer(int dev_id, SimHostXferKind kind, ui
                 xfer_bus_clock_ms_ = done;
                 dev_input_ready_fifo_[d].push_back(done);
                 extra_interconnect_ms_ += link_ms;
-                extra_interconnect_bytes_ += bytes;
+                extra_interconnect_bytes_ += std::min(bytes, UINT64_MAX - extra_interconnect_bytes_);
                 if (last_phase_ == SimPhaseKind::Prefill) {
                     prefill_interconnect_ms_ += link_ms;
                     pp_xfer_intervals_.emplace_back(start, done);
@@ -1557,7 +1666,7 @@ void SimTimingEngine::observe_host_transfer(int dev_id, SimHostXferKind kind, ui
     }
 
     // Fallback logits readback detection (only during Decode phase when ISA Tag 12 was not observed;
-    // never polluted by Prefill PP handoffs or multi-MiB activation transfers, and allows 131072B for 65536-vocab models).
+    // exclude Prefill handoffs and multi-MiB activation transfers).
     if (!handled && last_phase_ == SimPhaseKind::Decode && dev_inflight_launches_[d] == 0u &&
         (kind == SimHostXferKind::D2S || (kind == SimHostXferKind::Invalidate && host_p.supports_mmap)) &&
         bytes >= 100000u && bytes <= 1536ULL * 1024ULL && bytes != last_s2d_bytes_[d]) {
@@ -1572,7 +1681,8 @@ void SimTimingEngine::observe_host_transfer(int dev_id, SimHostXferKind kind, ui
     // (e.g. Host PLE FLUSH, QSA index FLUSH, RoPE/Mask S2D/FLUSH, dynamic MoE cmd uploads).
     // Strictly requires `is_repeated_buf == true` so one-time StaticProgram::upload transfers never
     // pollute steady-state Prefill/Decode timings.
-    if (!handled && !is_logits_readback && is_repeated_buf && xfer_ms > 0.0 && dev_inflight_launches_[d] == 0u) {
+    if (!handled && !is_logits_readback && is_repeated_buf &&
+        xfer_ms > 0.0 && dev_inflight_launches_[d] == 0u) {
         bool account_host_xfer = false;
         if (topo_.num_devices() <= 1u) {
             account_host_xfer = true;
@@ -1601,7 +1711,7 @@ void SimTimingEngine::observe_host_transfer(int dev_id, SimHostXferKind kind, ui
                 cpu_prep_ms = static_cast<double>(bytes) * profile_.hw.soc_host.host_cpu_prep_ns_per_byte * 1e-6;
             }
             const double tot_host_ms = xfer_ms + cpu_prep_ms;
-            const double t0 = dev_clock_ms_[d];
+            const double t0 = std::max(dev_clock_ms_[d], dev_input_ready_ms_[d]);
             const double t1 = t0 + tot_host_ms;
             dev_clock_ms_[d] = t1;
             if (last_phase_ == SimPhaseKind::Prefill) {
@@ -1616,7 +1726,8 @@ void SimTimingEngine::observe_host_transfer(int dev_id, SimHostXferKind kind, ui
 }
 
 void SimTimingEngine::observe_device_d2d(int dev_id, uint64_t bytes) {
-    if (bytes == 0u) return;
+    if (dev_id < 0 || static_cast<size_t>(dev_id) >= topo_.num_devices()) return;
+    if (!bytes || bytes > kAddrMask40) return;
     std::lock_guard<std::mutex> lk(mu_);
     if (!has_any_launch_) return;
 
@@ -1651,13 +1762,21 @@ void SimTimingEngine::observe_device_d2d(int dev_id, uint64_t bytes) {
 }
 
 void SimTimingEngine::notify_device_launch(int dev_id) {
+    if (dev_id < 0 || static_cast<size_t>(dev_id) >= topo_.num_devices()) return;
     std::lock_guard<std::mutex> lk(mu_);
     const uint32_t d = static_cast<uint32_t>(std::clamp(dev_id, 0, 3));
+    // Host-staged AR joins both transfer phases before the next launch.
+    // Expire stale downloads in both matchers, including the PP fallback.
+    logits_read_mask_ = 0;
+    host_ar_bytes_ = 0;
+    pending_host_ar_.clear();
+    if (!saw_pp_handoff_) recent_xfers_.clear();
     dev_inflight_launches_[d]++;
     dev_enqueued_seq_[d]++;
 }
 
 void SimTimingEngine::notify_device_sync(int dev_id) {
+    if (dev_id < 0 || static_cast<size_t>(dev_id) >= topo_.num_devices()) return;
     std::lock_guard<std::mutex> lk(mu_);
     const uint32_t d = static_cast<uint32_t>(std::clamp(dev_id, 0, 3));
     dev_synced_since_launch_[d] = true;
@@ -1666,24 +1785,27 @@ void SimTimingEngine::notify_device_sync(int dev_id) {
     if (dev_post_inflight_ready_ms_[d] > dev_input_ready_ms_[d]) {
         dev_input_ready_ms_[d] = dev_post_inflight_ready_ms_[d];
     }
+    dev_post_inflight_ready_ms_[d] = 0.0;
 }
 
 void SimTimingEngine::commit_sample(const LaunchTimingSample& sample_in) {
     std::lock_guard<std::mutex> lk(mu_);
+    if (!sample_in.valid || sample_in.dev_id < 0 ||
+        static_cast<size_t>(sample_in.dev_id) >= topo_.num_devices()) return;
+    for (double t : {sample_in.tiu_ms, sample_in.gdma_ms, sample_in.interconnect_ms, sample_in.fw_ms,
+                     sample_in.host_ms, sample_in.total_ms, sample_in.bubble_ms}) {
+        if (!(t >= 0.0) || !std::isfinite(t * 1e6)) return;
+    }
+    const size_t first = static_cast<size_t>(sample_in.dev_id);
+    const size_t limit = first + (sample_in.is_multi_chip ? sample_in.chip_count : 1u);
+    if (limit <= first || limit > topo_.num_devices() || limit > dev_clock_ms_.size()) return;
     LaunchTimingSample sample = sample_in;
     has_any_launch_ = true;
     last_phase_ = sample.phase;
 
     const size_t n_devs = std::min<size_t>(4u, std::max<size_t>(1u, topo_.num_devices()));
-    const bool prev_synced_dev =
-        sample.is_multi_chip
-            ? dev_synced_since_launch_[0]
-            : dev_synced_since_launch_[static_cast<uint32_t>(std::clamp(sample.dev_id, 0, 3))];
-    if (sample.is_multi_chip) {
-        for (size_t r = 0; r < n_devs; ++r) dev_synced_since_launch_[r] = false;
-    } else {
-        dev_synced_since_launch_[static_cast<uint32_t>(std::clamp(sample.dev_id, 0, 3))] = false;
-    }
+    const bool prev_synced_dev = dev_synced_since_launch_[first];
+    for (size_t r = first; r < limit; ++r) dev_synced_since_launch_[r] = false;
 
     const double dyn_jit_ms =
         static_cast<double>(sample.dynamic_jit_bytes) *
@@ -1692,7 +1814,7 @@ void SimTimingEngine::commit_sample(const LaunchTimingSample& sample_in) {
     if (sample.is_multi_chip) {
         double t_start = 0.0;
         double synced_base = 0.0;
-        for (size_t r = 0; r < n_devs; ++r) {
+        for (size_t r = first; r < limit; ++r) {
             t_start = std::max(t_start, std::max(dev_clock_ms_[r], dev_input_ready_ms_[r]));
             synced_base = std::max(synced_base,
                                    prev_synced_dev ? dev_clock_ms_[r]
@@ -1702,30 +1824,30 @@ void SimTimingEngine::commit_sample(const LaunchTimingSample& sample_in) {
         }
         if (dyn_jit_ms > 0.0) {
             const double raw_start = t_start;
-            dev_host_cpu_clock_ms_[0] = std::max(dev_host_cpu_clock_ms_[0], synced_base) + dyn_jit_ms;
-            if (dev_host_cpu_clock_ms_[0] > t_start) {
-                const double exposed = dev_host_cpu_clock_ms_[0] - raw_start;
+            dev_host_cpu_clock_ms_[first] = std::max(dev_host_cpu_clock_ms_[first], synced_base) + dyn_jit_ms;
+            if (dev_host_cpu_clock_ms_[first] > t_start) {
+                const double exposed = dev_host_cpu_clock_ms_[first] - raw_start;
                 sample.host_ms += exposed;
                 if (sample.phase == SimPhaseKind::Prefill) {
-                    pp_xfer_intervals_.emplace_back(raw_start, dev_host_cpu_clock_ms_[0]);
+                    pp_xfer_intervals_.emplace_back(raw_start, dev_host_cpu_clock_ms_[first]);
                 } else {
-                    tg_xfer_intervals_.emplace_back(raw_start, dev_host_cpu_clock_ms_[0]);
+                    tg_xfer_intervals_.emplace_back(raw_start, dev_host_cpu_clock_ms_[first]);
                 }
-                t_start = dev_host_cpu_clock_ms_[0];
+                t_start = dev_host_cpu_clock_ms_[first];
             }
-            for (size_t r = 1; r < n_devs; ++r) {
-                dev_host_cpu_clock_ms_[r] = std::max(dev_host_cpu_clock_ms_[r], dev_host_cpu_clock_ms_[0]);
+            for (size_t r = first + 1; r < limit; ++r) {
+                dev_host_cpu_clock_ms_[r] = std::max(dev_host_cpu_clock_ms_[r], dev_host_cpu_clock_ms_[first]);
             }
         }
         sample.start_ms = t_start;
         sample.end_ms = t_start + sample.total_ms;
-        for (size_t r = 0; r < n_devs; ++r) {
+        for (size_t r = first; r < limit; ++r) {
             dev_clock_ms_[r] = sample.end_ms;
             dev_input_ready_ms_[r] = sample.end_ms;
         }
         if (sample.writes_logits_tag && sample.logits_write_bytes > 0u) {
             observed_isa_logits_bytes_ = std::max(observed_isa_logits_bytes_, sample.logits_write_bytes);
-            observed_isa_logits_dev_ = 0;
+            observed_isa_logits_dev_ = sample.dev_id;
         }
     } else {
         const uint32_t d = static_cast<uint32_t>(std::clamp(sample.dev_id, 0, 3));
@@ -1789,7 +1911,7 @@ void SimTimingEngine::commit_sample(const LaunchTimingSample& sample_in) {
                     std::abs(dev_last_start_ms_[r] - t_start) <= 5.0) {
                     matched_tp_sibling = true;
                     matched_tp_sibling_ever_ = true;
-                    t_start = std::max(dev_clock_ms_[d], dev_last_start_ms_[r]);
+                    t_start = std::max(t_start, dev_last_start_ms_[r]);
                     break;
                 }
             }
@@ -1811,6 +1933,8 @@ void SimTimingEngine::commit_sample(const LaunchTimingSample& sample_in) {
             // In PP mode, lm_head on the final stage marks a pipe.drain() + logits materialization
             // boundary (e.g. end of warmup pass / end of prefill pass) so Pass 2 never overlaps Pass 1.
             if (n_devs > 1u && saw_pp_handoff_ && !saw_tp_ar_) {
+                recent_xfers_.clear();
+                pending_host_ar_.clear();
                 double drain_ms = 0.0;
                 for (size_t r = 0; r < n_devs; ++r) drain_ms = std::max(drain_ms, dev_clock_ms_[r]);
                 for (size_t r = 0; r < n_devs; ++r) {
@@ -1822,11 +1946,6 @@ void SimTimingEngine::commit_sample(const LaunchTimingSample& sample_in) {
             }
         }
 
-        if (sample.tiu_flops == 0) {
-            dev_post_inflight_ready_ms_.fill(0.0);
-            last_ar_producer_ms_ = 0.0;
-            last_ar_was_async_ = false;
-        }
     }
 
     if (trace_enabled_) {
@@ -1861,13 +1980,20 @@ void SimTimingEngine::set_runtime_meta(SimExecMode exec_mode, bool cuda_active,
     cuda_gpu_name_ = gpu_name;
     cuda_mem_mode_ = cuda_mem_mode;
     cuda_kernels_launched_ = cuda_kernels;
-    cuda_kernel_ms_ = cuda_kernel_ms;
+    cuda_kernel_ms_ = std::isfinite(cuda_kernel_ms) && cuda_kernel_ms >= 0 ? cuda_kernel_ms : 0;
     peak_ion_bytes_ = peak_ion_bytes;
 }
 
 void SimTimingEngine::reset() {
     std::lock_guard<std::mutex> lk(mu_);
     samples_.clear();
+    exec_mode_ = SimExecMode::FullCuda;
+    cuda_active_ = false;
+    cuda_gpu_name_.clear();
+    cuda_mem_mode_ = "cpu_fallback";
+    cuda_kernels_launched_ = 0;
+    cuda_kernel_ms_ = 0;
+    peak_ion_bytes_ = 0;
     prefill_anchor_w_addr_.store(0ULL, std::memory_order_relaxed);
     extra_interconnect_ms_ = 0.0;
     extra_interconnect_bytes_ = 0;
@@ -1888,6 +2014,7 @@ void SimTimingEngine::reset() {
     dev_last_flops_.fill(0);
     dev_synced_since_launch_.fill(true);
     last_ar_launch_seq_.fill(0);
+    host_ar_bytes_ = 0;
     last_ar_producer_ms_ = 0.0;
     last_ar_was_async_ = false;
     last_s2d_bytes_.fill(0);
@@ -1897,13 +2024,17 @@ void SimTimingEngine::reset() {
     saw_pp_handoff_ = false;
     saw_tp_ar_ = false;
     matched_tp_sibling_ever_ = false;
-    pending_host_ar_.fill(PendingHostAr{});
+    pending_host_ar_.clear();
     last_phase_ = SimPhaseKind::Decode;
     recent_xfers_.clear();
     pp_xfer_intervals_.clear();
     tg_xfer_intervals_.clear();
     observed_logits_bytes_ = 0;
     observed_logits_dev_ = 0;
+    logits_read_mask_ = 0;
+    observed_sharded_logits_bytes_ = 0;
+    observed_sharded_read_us_ = 0;
+    logits_read_us_.fill(0);
     observed_isa_logits_bytes_ = 0;
     observed_isa_logits_dev_ = 0;
     prefill_host_xfer_ms_ = 0.0;
@@ -2127,6 +2258,8 @@ SimTimingSummary SimTimingEngine::summarize(uint64_t override_prefill_tokens,
     // Exact physical decode token count: prefer exact ISA Tag-12 (kTagLogitsOut) lm_head count
     // (100% invariant across fused/QSA-split/MoE/PP/C2C=0-TP transitions); fall back to signature
     // matching for synthetic unit tests that do not emit Tag 12.
+    // Explicit token counts also drive per-token host time and prefill inference.
+    s.decode_tokens = override_decode_tokens;
     if (override_decode_tokens == 0 && s.decode_launches > 0) {
         if (isa_decode_logits_tokens > 0) {
             s.decode_tokens = isa_decode_logits_tokens;
@@ -2142,7 +2275,7 @@ SimTimingSummary SimTimingEngine::summarize(uint64_t override_prefill_tokens,
                         const uint64_t mx = std::max(x, y);
                         if (mx == 0) return true;
                         const uint64_t diff = (x > y) ? (x - y) : (y - x);
-                        return diff * 20ULL <= mx; // within 5%
+                        return diff <= mx / 20ULL; // within 5%
                     };
                     return close_u64(a->ddr_bytes, b->ddr_bytes) && close_u64(a->tiu_flops, b->tiu_flops);
                 };
@@ -2183,14 +2316,14 @@ SimTimingSummary SimTimingEngine::summarize(uint64_t override_prefill_tokens,
     // Allow explicit environment overrides when caller knows exact benchmark token counts
     if (override_prefill_tokens == 0) {
         if (const char* ep = std::getenv("CV84X6_SIM_PREFILL_TOKENS"); ep && ep[0] != '\0') {
-            const uint64_t v = std::strtoull(ep, nullptr, 10);
-            if (v > 0) s.prefill_tokens = v;
+            uint64_t v;
+            if (detail::parse_u64(ep, v) && v > 0) s.prefill_tokens = v;
         }
     }
     if (override_decode_tokens == 0) {
         if (const char* ed = std::getenv("CV84X6_SIM_DECODE_TOKENS"); ed && ed[0] != '\0') {
-            const uint64_t v = std::strtoull(ed, nullptr, 10);
-            if (v > 0) s.decode_tokens = v;
+            uint64_t v;
+            if (detail::parse_u64(ed, v) && v > 0) s.decode_tokens = v;
         }
     }
 
@@ -2205,9 +2338,12 @@ SimTimingSummary SimTimingEngine::summarize(uint64_t override_prefill_tokens,
         const auto& host_l = profile_.hw.host_for_chip(static_cast<uint32_t>(std::clamp(eff_logits_dev, 0, 3)));
         per_tok_host_ms = (profile_.host_dispatch_us + 220.0) * 1e-3;
         if (eff_logits_bytes > 0) {
-            const double read_us = InterconnectProfile::interp_curve_us(
-                host_l.supports_mmap ? host_l.mmap_d2s_us : host_l.dma_d2s_us,
-                static_cast<size_t>(eff_logits_bytes));
+            // parallel_run joins the actual rank reads. The slowest one
+            // gates sampling, not a serial read of the entire head on rank 0.
+            const double read_us = observed_sharded_logits_bytes_ == eff_logits_bytes
+                ? observed_sharded_read_us_
+                : InterconnectProfile::interp_curve_us(host_l.supports_mmap ? host_l.mmap_d2s_us : host_l.dma_d2s_us,
+                                                       static_cast<size_t>(eff_logits_bytes));
             // Logits tensor on CV84X6 is BF16 (2 bytes/elem), matching hw_profile host_logits_argmax_ns_per_elem
             const double vocab_elems = static_cast<double>(eff_logits_bytes) / 2.0;
             const double argmax_us = vocab_elems * host_l.host_logits_argmax_ns_per_elem * 1e-3;
@@ -2223,7 +2359,6 @@ SimTimingSummary SimTimingEngine::summarize(uint64_t override_prefill_tokens,
     s.total_ms = std::max(s.total_ms, s.prefill_total_ms + s.decode_total_ms);
 
     if (override_prefill_tokens > 0) s.prefill_tokens = override_prefill_tokens;
-    if (override_decode_tokens > 0) s.decode_tokens = override_decode_tokens;
 
     if (s.prefill_total_ms > 0.0 && s.prefill_tokens > 0) {
         s.predicted_prefill_tps = static_cast<double>(s.prefill_tokens) / (s.prefill_total_ms * 1e-3);
@@ -2256,7 +2391,12 @@ std::string json_escape(const std::string& in) {
         if (c == '\\') out += "\\\\";
         else if (c == '"') out += "\\\"";
         else if (c == '\n') out += "\\n";
-        else out.push_back(c);
+        else if (static_cast<unsigned char>(c) < 32u) {
+            const char* hex = "0123456789abcdef";
+            out += "\\u00";
+            out += hex[c >> 4];
+            out += hex[c & 15];
+        } else out.push_back(c);
     }
     return out;
 }
@@ -2265,6 +2405,7 @@ std::string json_escape(const std::string& in) {
 
 std::string SimTimingEngine::to_json(const SimTimingSummary& s) {
     std::ostringstream oss;
+    oss.imbue(std::locale::classic());
     oss << std::fixed << std::setprecision(4);
     oss << "{\n"
         << "  \"topology\": \"" << topo_name(s.topo) << "\",\n"
@@ -2311,108 +2452,81 @@ std::string SimTimingEngine::to_json(const SimTimingSummary& s) {
 }
 
 bool SimTimingEngine::from_json(const std::string& json_text, SimTimingSummary& out, std::string* err) {
-    out = SimTimingSummary{};
-    auto find_val_pos = [&](const char* key) -> size_t {
-        const std::string needle = std::string("\"") + key + "\"";
-        size_t p = json_text.find(needle);
-        if (p == std::string::npos) return std::string::npos;
-        p = json_text.find(':', p + needle.size());
-        if (p == std::string::npos) return std::string::npos;
-        ++p;
-        while (p < json_text.size() && (json_text[p] == ' ' || json_text[p] == '\t' ||
-                                        json_text[p] == '\n' || json_text[p] == '\r')) {
-            ++p;
-        }
-        return p;
-    };
-    auto parse_str = [&](const char* key, std::string& dst) -> bool {
-        size_t p = find_val_pos(key);
-        if (p == std::string::npos || p >= json_text.size() || json_text[p] != '"') return false;
-        ++p;
-        std::string v;
-        while (p < json_text.size() && json_text[p] != '"') {
-            if (json_text[p] == '\\' && p + 1u < json_text.size()) {
-                ++p;
-            }
-            v.push_back(json_text[p++]);
-        }
-        dst = std::move(v);
-        return true;
-    };
-    auto parse_num = [&](const char* key, double& dst) -> bool {
-        size_t p = find_val_pos(key);
-        if (p == std::string::npos) return false;
-        char* endp = nullptr;
-        double val = std::strtod(json_text.c_str() + p, &endp);
-        if (endp == json_text.c_str() + p) return false;
-        dst = val;
-        return true;
-    };
-    auto parse_u64 = [&](const char* key, uint64_t& dst) -> bool {
-        size_t p = find_val_pos(key);
-        if (p == std::string::npos) return false;
-        char* endp = nullptr;
-        unsigned long long val = std::strtoull(json_text.c_str() + p, &endp, 10);
-        if (endp == json_text.c_str() + p) return false;
-        dst = static_cast<uint64_t>(val);
-        return true;
-    };
-    auto parse_bool = [&](const char* key, bool& dst) -> bool {
-        size_t p = find_val_pos(key);
-        if (p == std::string::npos) return false;
-        if (json_text.compare(p, 4, "true") == 0) { dst = true; return true; }
-        if (json_text.compare(p, 5, "false") == 0) { dst = false; return true; }
+    detail::JsonValue root;
+    if (!detail::JsonReader(json_text).read(root, 1)) {
+        if (err) *err = "Malformed simulator report JSON";
         return false;
+    }
+    bool ok = true;
+    auto section = [&](const char* name) -> const detail::JsonValue& {
+        static const detail::JsonValue empty;
+        const auto it = root.fields.find(name);
+        if (it == root.fields.end()) return empty;
+        if (it->second.kind != detail::JsonValue::Object) ok = false;
+        return it->second;
+    };
+    auto read = [&](const detail::JsonValue& obj, const char* key, auto& dst) {
+        const auto it = obj.fields.find(key);
+        if (it != obj.fields.end() && !it->second.get(dst)) ok = false;
     };
 
-    std::string topo_s, mode_s;
-    if (!parse_str("topology", topo_s)) {
-        if (err) *err = "Missing 'topology' field in simulator report JSON";
+    SimTimingSummary parsed{};
+    std::string topo, mode;
+    read(root, "topology", topo);
+    read(root, "exec_mode", mode);
+    if (topo.empty() || !ok) {
+        if (err) *err = "Missing or invalid topology or execution mode";
         return false;
     }
     try {
-        out.topo = parse_topo_kind(topo_s);
-        if (parse_str("exec_mode", mode_s)) {
-            out.exec_mode = parse_exec_mode(mode_s);
-        }
-    } catch (const std::exception& e) {
+        parsed.topo = parse_topo_kind(topo);
+        if (root.fields.count("exec_mode")) parsed.exec_mode = parse_exec_mode(mode);
+    } catch (const std::invalid_argument& e) {
         if (err) *err = e.what();
         return false;
     }
-
-    parse_bool("cuda_active", out.cuda_active);
-    parse_str("cuda_gpu_name", out.cuda_gpu_name);
-    parse_str("cuda_mem_mode", out.cuda_mem_mode);
-    parse_u64("total_launches", out.total_launches);
-    parse_u64("prefill_launches", out.prefill_launches);
-    parse_u64("decode_launches", out.decode_launches);
-    parse_u64("prefill_tokens", out.prefill_tokens);
-    parse_u64("decode_tokens", out.decode_tokens);
-    parse_num("prefill_total_ms", out.prefill_total_ms);
-    parse_num("decode_total_ms", out.decode_total_ms);
-    parse_num("predicted_prefill_tps", out.predicted_prefill_tps);
-    parse_num("predicted_decode_tps", out.predicted_decode_tps);
-    parse_num("tiu", out.tiu_ms);
-    parse_num("gdma", out.gdma_ms);
-    parse_num("interconnect", out.interconnect_ms);
-    parse_num("fw", out.fw_ms);
-    parse_num("host", out.host_ms);
-    parse_num("bubble", out.bubble_ms);
-    parse_num("total", out.total_ms);
-    parse_num("core", out.core_utilization_pct);
-    parse_num("ddr_bandwidth", out.ddr_bw_utilization_pct);
-    parse_u64("bdc_cmds", out.total_bdc_cmds);
-    parse_u64("gdma_cmds", out.total_gdma_cmds);
-    parse_u64("cdma_cmds", out.total_cdma_cmds);
-    parse_u64("ddr_bytes", out.total_ddr_bytes);
-    parse_u64("interconnect_bytes", out.total_interconnect_bytes);
-    parse_u64("tiu_flops", out.total_tiu_flops);
-    parse_u64("cuda_kernels_launched", out.cuda_kernels_launched);
-    parse_num("cuda_kernel_ms", out.cuda_kernel_ms);
-    parse_u64("peak_ion_bytes", out.peak_ion_bytes);
-    if (out.total_ms > 0.0) {
-        out.bubble_pct = std::min(100.0, (out.bubble_ms / out.total_ms) * 100.0);
+    read(root, "cuda_active", parsed.cuda_active);
+    read(root, "cuda_gpu_name", parsed.cuda_gpu_name);
+    read(root, "cuda_mem_mode", parsed.cuda_mem_mode);
+    read(root, "total_launches", parsed.total_launches);
+    read(root, "prefill_launches", parsed.prefill_launches);
+    read(root, "decode_launches", parsed.decode_launches);
+    read(root, "prefill_tokens", parsed.prefill_tokens);
+    read(root, "decode_tokens", parsed.decode_tokens);
+    read(root, "prefill_total_ms", parsed.prefill_total_ms);
+    read(root, "decode_total_ms", parsed.decode_total_ms);
+    read(root, "predicted_prefill_tps", parsed.predicted_prefill_tps);
+    read(root, "predicted_decode_tps", parsed.predicted_decode_tps);
+    const auto& breakdown_ms = section("breakdown_ms");
+    read(breakdown_ms, "tiu", parsed.tiu_ms);
+    read(breakdown_ms, "gdma", parsed.gdma_ms);
+    read(breakdown_ms, "interconnect", parsed.interconnect_ms);
+    read(breakdown_ms, "fw", parsed.fw_ms);
+    read(breakdown_ms, "host", parsed.host_ms);
+    read(breakdown_ms, "bubble", parsed.bubble_ms);
+    read(breakdown_ms, "total", parsed.total_ms);
+    const auto& utilization_pct = section("utilization_pct");
+    read(utilization_pct, "core", parsed.core_utilization_pct);
+    read(utilization_pct, "ddr_bandwidth", parsed.ddr_bw_utilization_pct);
+    read(utilization_pct, "bubble", parsed.bubble_pct);
+    if (!utilization_pct.fields.count("bubble") && parsed.total_ms > 0.0) {
+        parsed.bubble_pct = std::min(100.0, (parsed.bubble_ms / parsed.total_ms) * 100.0);
     }
+    const auto& counters = section("counters");
+    read(counters, "bdc_cmds", parsed.total_bdc_cmds);
+    read(counters, "gdma_cmds", parsed.total_gdma_cmds);
+    read(counters, "cdma_cmds", parsed.total_cdma_cmds);
+    read(counters, "ddr_bytes", parsed.total_ddr_bytes);
+    read(counters, "interconnect_bytes", parsed.total_interconnect_bytes);
+    read(counters, "tiu_flops", parsed.total_tiu_flops);
+    read(counters, "cuda_kernels_launched", parsed.cuda_kernels_launched);
+    read(counters, "cuda_kernel_ms", parsed.cuda_kernel_ms);
+    read(counters, "peak_ion_bytes", parsed.peak_ion_bytes);
+    if (!ok) {
+        if (err) *err = "Invalid simulator report field type or range";
+        return false;
+    }
+    out = std::move(parsed);
     return true;
 }
 

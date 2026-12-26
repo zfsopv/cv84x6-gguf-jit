@@ -1,11 +1,13 @@
 #include "cv84x6/isa.hpp"
 #include "cv84x6/jit_matmul.hpp"
+#include "cv84x6/runtime.hpp"
 #include "sim_isa_decode.hpp"
 #include "sim_timing.hpp"
 #include "test_framework.hpp"
 
 #include <cmath>
 #include <cstdio>
+#include <limits>
 
 using namespace cv84x6;
 using namespace cv84x6::sim;
@@ -104,6 +106,11 @@ TEST_CASE(timing_interconnect_all_multi_chip_topologies) {
     const double t_hop1 = e_cas.record_interconnect_transfer(0, 1, bytes, false, false, 1u);
     const double t_hop3 = e_cas.record_interconnect_transfer(0, 3, bytes, false, false, 1u);
     ASSERT_TRUE(t_hop3 > t_hop1);
+    // The caller can reuse one set of clocks with different device maps.
+    // A single-chip default must never turn a multi-rank collective into a no-op.
+    ASSERT_TRUE(e_c2c.record_interconnect_transfer(0, 1, bytes, false, true) > 0);
+    const double sw_ar = e_sw.record_interconnect_transfer(0, 1, bytes, false, true);
+    ASSERT_TRUE(sw_ar > 0 && e_cas.record_interconnect_transfer(0, 1, bytes, false, true) > sw_ar);
 }
 
 TEST_CASE(timing_json_roundtrip_and_bilingual_report) {
@@ -299,6 +306,22 @@ TEST_CASE(timing_tp_c2c0_sync_vs_async_and_host_staging) {
         eng.notify_device_sync(0);
         eng.notify_device_sync(1);
 
+        // More than four downloads can be pending. Finish them in reverse
+        // size order, with one rank getting ahead of the other.
+        uint64_t pending = 0;
+        for (unsigned i = 1; i <= 7; ++i) {
+            const uint64_t bytes = i * 32768ULL;
+            pending += bytes;
+            eng.observe_host_transfer(1, SimHostXferKind::D2S, bytes, true);
+            eng.observe_host_transfer(0, SimHostXferKind::D2S, bytes, true);
+        }
+        for (int rank : {0, 1}) {
+            for (unsigned i = 7; i > 0; --i) {
+                eng.observe_host_transfer(rank, SimHostXferKind::S2D, i * 32768ULL, true);
+            }
+            ASSERT_EQ(eng.summarize().total_interconnect_bytes, rank == 0 ? 0u : pending);
+        }
+
         // 4 x 256 KiB tiles of a single 1 MiB HostStaging AR (zero launches between tiles)
         const uint64_t tile_b = 256ULL * 1024ULL;
         for (int t = 0; t < 4; ++t) {
@@ -314,9 +337,126 @@ TEST_CASE(timing_tp_c2c0_sync_vs_async_and_host_staging) {
 
         const auto sum_hs = eng.summarize();
         // 1 MiB HostStaging AR is ~2.5ms (strictly slower than DirectMmapDma ~1.2ms)
+        ASSERT_EQ(sum_hs.total_interconnect_bytes, pending + 4 * tile_b);
         ASSERT_TRUE(sum_hs.interconnect_ms > 2.0);
         ASSERT_TRUE(sum_hs.prefill_total_ms > 6.0);
     }
+}
+
+TEST_CASE(timing_host_allreduce_charges_the_whole_payload_once) {
+    constexpr size_t tile = DeviceLink::kAllReduceChunkElems * sizeof(uint16_t);
+    for (auto kind : {SimTopoKind::DualPcie, SimTopoKind::QuadPcieSw, SimTopoKind::QuadPcieCascade}) {
+        const auto topo = build_topology_config(kind, SimMemTier::Mem32G, true);
+        const auto prof = load_default_profile(kind, true);
+        SimTimingEngine eng(prof, topo);
+        auto launch = [&]() {
+            for (size_t d = 0; d < topo.num_devices(); ++d) {
+                LaunchTimingSample sample{};
+                sample.dev_id = static_cast<int>(d);
+                sample.tiu_flops = 64;
+                sample.total_ms = 1;
+                eng.notify_device_launch(sample.dev_id);
+                eng.commit_sample(sample);
+                eng.notify_device_sync(sample.dev_id);
+            }
+        };
+        auto transfer = [&](size_t bytes) {
+            for (size_t d = 0; d < topo.num_devices(); ++d)
+                eng.observe_host_transfer(static_cast<int>(d), SimHostXferKind::D2S, bytes, true);
+            for (size_t d = topo.num_devices(); d-- > 0;)
+                eng.observe_host_transfer(static_cast<int>(d), SimHostXferKind::S2D, bytes, true);
+        };
+        auto curve = [&](size_t bytes) {
+            return prof.hw.interconnect.estimate_host_allreduce_us(bytes, false) * 1e-3;
+        };
+        launch();
+        transfer(tile);
+        const double sync = eng.summarize().interconnect_ms - curve(tile);
+        ASSERT_TRUE(sync > 0);
+        transfer(tile);
+        transfer(tile / 2);
+        const double span = curve(2 * tile + tile / 2) + sync;
+        ASSERT_TRUE(std::abs(eng.summarize().interconnect_ms - span) < 1e-9);
+        // A short final tile closes the span, as does the next launch.
+        transfer(tile);
+        launch();
+        transfer(tile);
+        ASSERT_TRUE(std::abs(eng.summarize().interconnect_ms - span - 2 * (curve(tile) + sync)) < 1e-9);
+        eng.reset();
+        launch();
+        transfer(tile);
+        ASSERT_TRUE(std::abs(eng.summarize().interconnect_ms - curve(tile) - sync) < 1e-9);
+    }
+}
+
+TEST_CASE(timing_transfer_groups_and_decode_overrides) {
+    const auto prof = load_default_profile(SimTopoKind::DualC2c);
+    SimTimingEngine eng(prof, build_topology_config(SimTopoKind::DualC2c));
+    LaunchTimingSample compute{};
+    compute.tiu_flops = 32;
+    compute.bdc_cmds = 1;
+    compute.tiu_ms = compute.total_ms = 1;
+    for (int dev : {0, 1}) {
+        compute.dev_id = dev;
+        eng.commit_sample(compute);
+    }
+    const auto automatic = eng.summarize();
+    const auto explicit_count = eng.summarize(0, automatic.decode_tokens);
+    ASSERT_TRUE(automatic.host_ms > 0);
+    ASSERT_EQ(explicit_count.host_ms, automatic.host_ms);
+    ASSERT_EQ(explicit_count.decode_total_ms, automatic.decode_total_ms);
+
+    constexpr uint64_t tile = 2u << 20;
+    eng.observe_host_transfer(1, SimHostXferKind::D2S, tile, true);
+    eng.notify_device_launch(0);
+    eng.notify_device_sync(0);
+    eng.observe_host_transfer(0, SimHostXferKind::S2D, tile, true);
+    ASSERT_EQ(eng.summarize().total_interconnect_bytes, 0u);
+    // DirectMmapDma invalidates the whole span, then copies one tile at a time.
+    eng.observe_host_transfer(0, SimHostXferKind::Invalidate, 2 * tile, true);
+    for (uint32_t i = 1; i <= 2; ++i) {
+        eng.observe_host_transfer(1, SimHostXferKind::D2S, tile, true);
+        eng.observe_host_transfer(0, SimHostXferKind::Flush, tile, true);
+        ASSERT_EQ(eng.summarize().total_interconnect_bytes, (i - 1) * tile);
+        eng.observe_host_transfer(1, SimHostXferKind::S2D, tile, true);
+        eng.observe_host_transfer(0, SimHostXferKind::S2D, tile, true);
+        ASSERT_EQ(eng.summarize().total_interconnect_bytes, i * tile);
+    }
+    eng.reset();
+    LaunchTimingSample clear{};
+    clear.tiu_ms = clear.total_ms = 0.000004;
+    eng.commit_sample(clear);
+    eng.observe_host_transfer(0, SimHostXferKind::Invalidate, tile, true);
+    eng.observe_host_transfer(1, SimHostXferKind::S2D, tile, false);
+    ASSERT_EQ(eng.summarize().total_interconnect_bytes, 0u);
+}
+
+TEST_CASE(timing_tag12_shards_join_at_the_slowest_rank) {
+    const auto prof = load_default_profile(SimTopoKind::DualC2c);
+    SimTimingEngine eng(prof, build_topology_config(SimTopoKind::DualC2c));
+    constexpr size_t shard = 256 * 1024;
+    LaunchTimingSample s{};
+    s.tiu_flops = s.bdc_cmds = 1;
+    s.tiu_ms = s.total_ms = 1;
+    s.writes_logits_tag = true;
+    s.logits_write_bytes = shard;
+    for (int dev : {1, 0}) {
+        s.dev_id = dev;
+        eng.commit_sample(s);
+    }
+    const auto before = eng.summarize();
+    ASSERT_EQ(before.decode_tokens, 1u);
+    eng.observe_host_transfer(1, SimHostXferKind::D2S, shard, true);
+    ASSERT_EQ(eng.summarize().host_ms, before.host_ms);
+    eng.observe_host_transfer(0, SimHostXferKind::Invalidate, shard, true);
+    const auto& h = prof.hw;
+    const auto single = InterconnectProfile::interp_curve_us(h.soc_host.mmap_d2s_us, 2 * shard);
+    const auto dual = InterconnectProfile::interp_curve_us(h.ep_host.dma_d2s_us, shard);
+    ASSERT_TRUE(std::abs(eng.summarize().host_ms - before.host_ms - (dual - single) * 1e-3) < 1e-9);
+    eng.reset();
+    s.logits_write_bytes *= 2;
+    eng.commit_sample(s);
+    ASSERT_EQ(eng.summarize().host_ms, before.host_ms);
 }
 
 TEST_CASE(timing_pp2_chunk_d2d_handoff_and_cross_pass_drain) {
@@ -348,6 +488,9 @@ TEST_CASE(timing_pp2_chunk_d2d_handoff_and_cross_pass_drain) {
     eng.observe_host_transfer(0, SimHostXferKind::Invalidate, 512ULL * 1024ULL, true);
     eng.observe_host_transfer(1, SimHostXferKind::S2D, 512ULL * 1024ULL, true);
 
+    const uint64_t bytes = eng.summarize().total_interconnect_bytes;
+    eng.observe_host_transfer(1, SimHostXferKind::S2D, 512ULL * 1024ULL, true);
+    ASSERT_EQ(eng.summarize().total_interconnect_bytes, bytes);
     eng.commit_sample(make_pp(1, 10.0, 0u));
     // Tail lm_head on Stage 1 (writes Tag 12) triggers cross-pass PP drain boundary!
     LaunchTimingSample head{};
@@ -358,7 +501,10 @@ TEST_CASE(timing_pp2_chunk_d2d_handoff_and_cross_pass_drain) {
     head.total_ms = 2.0;
     head.ddr_bytes = 100ULL * 1024ULL * 1024ULL;
     head.tiu_flops = 1ULL * 1000ULL * 1000ULL * 1000ULL;
+    eng.observe_host_transfer(0, SimHostXferKind::Invalidate, 256ULL * 1024ULL, true);
     eng.commit_sample(head);
+    eng.observe_host_transfer(1, SimHostXferKind::S2D, 256ULL * 1024ULL, true);
+    ASSERT_EQ(eng.summarize().total_interconnect_bytes, bytes);
 
     // Pass 2 on Stage 0 MUST NOT overlap Pass 1's Stage 1 + lm_head (must start >= 22.0 ms).
     eng.commit_sample(make_pp(0, 10.0, 256u));
@@ -442,6 +588,149 @@ TEST_CASE(timing_isa_anchor_weight_tokens_and_logits_tag12) {
 
     const auto sum = eng.summarize();
     ASSERT_EQ(sum.prefill_tokens, 512u);
+}
+
+TEST_CASE(timing_cdma_checks_peer_shape_and_operation_before_counting) {
+    const auto prof = load_default_profile(SimTopoKind::DualC2c);
+    SimTimingEngine eng(prof, build_topology_config(SimTopoKind::DualC2c));
+    SimDecodedCdma send{}, recv{}, sys{};
+    send.kind = SimCdmaKind::Send;
+    recv.kind = SimCdmaKind::Recv;
+    sys.kind = SimCdmaKind::Sys;
+    send.send.n_elems = recv.recv.n_elems = 512;
+    auto run = [&] {
+        return eng.simulate_multi_chip_launch(2, 1, {{}, {}}, {{}, {}},
+                                              {{send, recv, sys}, {send, recv, sys}});
+    };
+    ASSERT_TRUE(run().valid);
+    recv.recv.n_elems /= 2;
+    recv.recv.dst_data_format = DmaFormat::Fp32; // same byte length, wrong shape
+    ASSERT_TRUE(!run().valid);
+    recv.recv.n_elems *= 2;
+    ASSERT_TRUE(!run().valid);
+    recv.recv.dst_data_format = DmaFormat::Bf16;
+    send.send.psum_op = 2;
+    ASSERT_TRUE(!run().valid);
+    send.send.psum_op = 0;
+    recv.recv.reduce_op = CdmaReduceOp::Nop;
+    ASSERT_TRUE(run().valid);
+    sys.sys.sp_func = static_cast<CdmaSysSpFunc>(2);
+    ASSERT_TRUE(!run().valid);
+    sys.sys.sp_func = CdmaSysSpFunc::TxWaitMsg;
+    ASSERT_TRUE(!run().valid);
+}
+
+TEST_CASE(timing_rejects_bad_graphs_and_resets_all_metadata) {
+    const auto prof = load_default_profile(SimTopoKind::DualC2c);
+    SimTimingEngine eng(prof, build_topology_config(SimTopoKind::DualC2c));
+    ASSERT_TRUE(!eng.simulate_multi_chip_launch(2, 1, {}, {}, {}).valid);
+    std::array<std::vector<SimDecodedBdc>, kCoreNum> bdc;
+    std::array<std::vector<SimDecodedGdma>, kCoreNum> gdma;
+    ASSERT_TRUE(!eng.simulate_single_chip_launch(2, 1, bdc, gdma).valid);
+    ASSERT_TRUE(!eng.simulate_single_chip_launch(0, kCoreNum + 1, bdc, gdma).valid);
+    SimDecodedGdma too_big{};
+    too_big.kind = SimGdmaKind::Gather;
+    too_big.gather.dst_csize = too_big.gather.dst_hsize = UINT32_MAX;
+    too_big.gather.dst_wsize = UINT16_MAX;
+    gdma[0].push_back(too_big);
+    ASSERT_TRUE(!eng.simulate_single_chip_launch(0, 1, bdc, gdma).valid);
+    ASSERT_TRUE(!eng.simulate_multi_chip_launch(2, 1, {bdc, bdc}, {gdma, gdma}, {{}, {}}).valid);
+    gdma[0].clear();
+    SimDecodedBdc zero{};
+    zero.kind = SimBdcKind::Ar;
+    zero.ar.res0_c = 0;
+    bdc[0].push_back(zero);
+    ASSERT_TRUE(!eng.simulate_single_chip_launch(0, 1, bdc, gdma).valid);
+    bdc[0].clear();
+    SimDecodedBdc wait{};
+    wait.kind = SimBdcKind::Sys;
+    wait.sys.tsk_eu_typ = SysEuType::WaitMsg;
+    wait.sys.imm = 1u << 16;
+    bdc[0].push_back(wait);
+    ASSERT_TRUE(!eng.simulate_single_chip_launch(0, 1, bdc, gdma).valid);
+    ASSERT_TRUE(!eng.simulate_multi_chip_launch(2, 1, {bdc, bdc}, {gdma, gdma}, {{}, {}}).valid);
+    LaunchTimingSample s{};
+    for (double bad : {-1.0, std::nan(""), std::numeric_limits<double>::infinity()}) {
+        s.total_ms = bad;
+        eng.commit_sample(s);
+    }
+    ASSERT_EQ(eng.summarize().total_launches, 0u);
+    ASSERT_EQ(eng.record_interconnect_transfer(0, 2, 1024, false), 0.0);
+    eng.record_interconnect_transfer(0, 1, UINT64_MAX, false);
+    eng.record_interconnect_transfer(0, 1, 1, false);
+    ASSERT_EQ(eng.summarize().total_interconnect_bytes, UINT64_MAX);
+    eng.set_runtime_meta(SimExecMode::FullCpu, true, "GPU", "mode", 123, std::nan(""), 1024);
+    ASSERT_EQ(eng.summarize().cuda_kernel_ms, 0.0);
+    eng.reset();
+    const auto cleared = eng.summarize();
+    ASSERT_TRUE(!cleared.cuda_active && cleared.cuda_gpu_name.empty());
+    ASSERT_EQ(cleared.cuda_kernels_launched, 0u);
+    ASSERT_EQ(cleared.peak_ion_bytes, 0u);
+    ASSERT_EQ(cleared.total_interconnect_bytes, 0u);
+    const double cycles = prof.hw.tiu.estimate_mm2_cycles(UINT32_MAX, UINT32_MAX, UINT32_MAX, false, false);
+    ASSERT_TRUE(std::isfinite(cycles) && cycles > 1e21);
+}
+
+TEST_CASE(timing_profile_rate_is_scoped_to_precision_and_tile) {
+    auto p = load_default_profile(SimTopoKind::SingleSoc);
+    const auto topo = build_topology_config(SimTopoKind::SingleSoc);
+    auto mm = [&](TiuPrec prec, uint16_t m) {
+        SimTimingEngine eng(p, topo);
+        std::array<std::vector<SimDecodedBdc>, kCoreNum> bdc;
+        std::array<std::vector<SimDecodedGdma>, kCoreNum> gdma;
+        SimDecodedBdc op{};
+        op.kind = SimBdcKind::Mm2;
+        op.mm2.opt_opd0_prec = op.mm2.opt_opd1_prec = prec;
+        op.mm2.res0_c = m;
+        op.mm2.res0_w = op.mm2.opd1_c = 32;
+        op.mm2.opd1_w = 64;
+        bdc[0].push_back(op);
+        return eng.simulate_single_chip_launch(0, 1, bdc, gdma).tiu_ms;
+    };
+    const double f32 = mm(TiuPrec::Fp32, 16);
+    const double bf = mm(TiuPrec::Bf16, 16);
+    const double wide = mm(TiuPrec::Bf16, 64);
+    ASSERT_TRUE(f32 > 0 && bf > 0 && wide > 0);
+    ASSERT_TRUE(apply_profile_overrides(R"({"bf16_m16_macs_per_cycle":1024})", p));
+    ASSERT_TRUE(mm(TiuPrec::Bf16, 16) > bf);
+    ASSERT_EQ(mm(TiuPrec::Bf16, 64), wide);
+    ASSERT_EQ(mm(TiuPrec::Fp32, 16), f32);
+    ASSERT_TRUE(apply_profile_overrides(R"({"fp32_macs_per_cycle":512})", p));
+    ASSERT_TRUE(mm(TiuPrec::Fp32, 16) > f32);
+}
+
+TEST_CASE(timing_profile_and_report_strict_json) {
+    auto p = load_default_profile(SimTopoKind::DualC2c);
+    ASSERT_TRUE(apply_profile_overrides(R"({"fw_launch_us_4c": 5e1, "sccl_init_extra_us": 0, "ddr_bw_scale":0.8})", p));
+    ASSERT_EQ(p.fw_launch_us(4, 1, true), 50.0);
+    for (const char* bad : {"-1", "0", "00", "1.", "+1", "NaN", "1e999", "1e-300", "Inf", "2x",
+                            "true", "[]", "{}", "\"1\"", "2,", "2,\"tiu_freq_ghz\": 3"}) {
+        ASSERT_TRUE(!apply_profile_overrides(std::string(R"({"ddr_bw_scale":2, "tiu_freq_ghz":)") + bad + "}", p));
+        ASSERT_EQ(p.ddr_bw_scale, 0.8);
+    }
+    ASSERT_TRUE(!apply_profile_overrides("{} trailing", p));
+    ASSERT_TRUE(!apply_profile_overrides(std::string(detail::kMaxJsonBytes, ' ') + "{}", p));
+    ASSERT_TRUE(!apply_profile_json_overrides("", p));
+    SimTimingSummary s{};
+    s.cuda_gpu_name = "test\n\"\\\t\x01";
+    s.bubble_pct = 14.5;
+    s.bubble_ms = 2.0;
+    s.total_ms = 5.0;
+    s.total_ddr_bytes = UINT64_MAX;
+    SimTimingSummary out{};
+    ASSERT_TRUE(SimTimingEngine::from_json(SimTimingEngine::to_json(s), out));
+    ASSERT_EQ(out.cuda_gpu_name, s.cuda_gpu_name);
+    ASSERT_EQ(out.bubble_pct, s.bubble_pct);
+    ASSERT_EQ(out.bubble_ms, s.bubble_ms);
+    ASSERT_EQ(out.total_ddr_bytes, UINT64_MAX);
+    for (const char* bad : {"", "{}", R"({"topology":"single_soc")", R"({"topology":"single_soc","counters":3})",
+                           R"({"topology":"single_soc","decode_tokens":-1})",
+                           R"({"topology":"single_soc","total_launches":18446744073709551616})",
+                           R"({"topology":"single_soc","cuda_active":trueX})",
+                           R"({"topology":"single_soc","cuda_gpu_name":"\q"})"}) {
+        ASSERT_TRUE(!SimTimingEngine::from_json(bad, out));
+        ASSERT_EQ(out.total_ddr_bytes, UINT64_MAX);
+    }
 }
 
 } // namespace

@@ -25,16 +25,18 @@ if(CUDAToolkit_FOUND AND CV84X6_SIM_NVCC_EXE)
     )
     set(SIM_HAS_PTX ON)
 elseif(CV84X6_SIM_CLANG_EXE)
-    # Verify clang++ supports nvptx64 device-only PTX emission (zero CUDA SDK required)
+    # Probe the compiler independently. A syntax error in a real kernel
+    # must fail the build instead of silently disabling CUDA.
+    set(_sim_probe "${CMAKE_CURRENT_BINARY_DIR}/_probe_sim_kernels.cu")
+    file(WRITE "${_sim_probe}" "__attribute__((global)) void probe() {}\n")
     execute_process(
         COMMAND "${CV84X6_SIM_CLANG_EXE}" -S -O2 --cuda-gpu-arch=${CV84X6_SIM_CUDA_ARCH}
                 -x cuda --cuda-device-only -nocudalib -nocudainc
-                "${CMAKE_CURRENT_SOURCE_DIR}/cuda/sim_kernels.cu"
-                -o "${CMAKE_CURRENT_BINARY_DIR}/_probe_sim_kernels.ptx"
+                "${_sim_probe}" -o "${CMAKE_CURRENT_BINARY_DIR}/_probe_sim_kernels.ptx"
         RESULT_VARIABLE _clang_ptx_rc
         OUTPUT_QUIET ERROR_QUIET
     )
-    file(REMOVE "${CMAKE_CURRENT_BINARY_DIR}/_probe_sim_kernels.ptx")
+    file(REMOVE "${_sim_probe}" "${CMAKE_CURRENT_BINARY_DIR}/_probe_sim_kernels.ptx")
     if(_clang_ptx_rc EQUAL 0)
         message(STATUS "[cv84x6-sim] Using clang nvptx64 (${CV84X6_SIM_CLANG_EXE}) for zero-SDK CUDA PTX (${CV84X6_SIM_CUDA_ARCH})")
         add_custom_command(
@@ -128,6 +130,10 @@ target_link_libraries(cv84x6-sim-report PRIVATE cv84x6_sim_core)
 target_compile_options(cv84x6-sim-report PRIVATE -Wall -Wextra -Wpedantic)
 
 if(CV84X6_BUILD_TESTS)
+    add_test(NAME test_sim_selftest COMMAND bash
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sim_selftest.sh"
+        "${CMAKE_SOURCE_DIR}/tools/run_sim_selftest.sh")
+
     add_executable(test_sim_topologies tests/test_sim_topologies.cpp)
     target_include_directories(test_sim_topologies PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
@@ -149,6 +155,12 @@ if(CV84X6_BUILD_TESTS)
     target_link_libraries(test_sim_cuda_parity PRIVATE cv84x6_sim_core)
     target_compile_options(test_sim_cuda_parity PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME test_sim_cuda_parity COMMAND test_sim_cuda_parity)
+
+    add_executable(test_sim_isa tests/test_sim_isa.cpp)
+    target_include_directories(test_sim_isa PRIVATE ${CMAKE_SOURCE_DIR}/tests)
+    target_link_libraries(test_sim_isa PRIVATE cv84x6_sim_core)
+    target_compile_options(test_sim_isa PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME test_sim_isa COMMAND test_sim_isa)
 
     add_executable(test_sim_timing tests/test_sim_timing.cpp)
     target_include_directories(test_sim_timing PRIVATE
@@ -175,5 +187,6 @@ if(CV84X6_BUILD_TESTS)
         BUILD_RPATH "${CMAKE_CURRENT_BINARY_DIR}"
     )
     target_compile_options(test_sim_e2e_bmlib PRIVATE -Wall -Wextra -Wpedantic)
+    add_dependencies(test_sim_e2e_bmlib cv84x6-sim-report)
     add_test(NAME test_sim_e2e_bmlib COMMAND test_sim_e2e_bmlib "$<TARGET_FILE:cv84x6-sim-report>")
 endif()

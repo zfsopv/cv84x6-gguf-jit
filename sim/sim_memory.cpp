@@ -3,12 +3,15 @@
 #include <algorithm>
 #include <cstring>
 #include <sstream>
+#include <stdexcept>
 
 namespace cv84x6::sim {
 
 namespace {
 
 constexpr uint64_t kIonAlignBytes = 4096ULL;
+// Old device descriptors must stay invalid even after a full runtime reset.
+std::atomic<uint64_t> next_allocation_id{1};
 
 uint64_t align_up_u64(uint64_t v, uint64_t a) noexcept {
     return ((v + a - 1ULL) / a) * a;
@@ -17,22 +20,20 @@ uint64_t align_up_u64(uint64_t v, uint64_t a) noexcept {
 void coalesce_free_block(std::map<uint64_t, uint64_t>& free_blocks,
                          uint64_t addr, uint64_t len) {
     if (len == 0) return;
-    auto it = free_blocks.upper_bound(addr);
-    // Merge with previous block if adjacent
+    // Insert first so a failed allocation cannot lose adjacent free ranges.
+    auto it = free_blocks.emplace(addr, len).first;
+    auto next = std::next(it);
+    if (next != free_blocks.end() && addr + len == next->first) {
+        it->second += next->second;
+        free_blocks.erase(next);
+    }
     if (it != free_blocks.begin()) {
         auto prev = std::prev(it);
         if (prev->first + prev->second == addr) {
-            addr = prev->first;
-            len += prev->second;
-            free_blocks.erase(prev);
+            prev->second += it->second;
+            free_blocks.erase(it);
         }
     }
-    // Merge with next block if adjacent
-    if (it != free_blocks.end() && addr + len == it->first) {
-        len += it->second;
-        free_blocks.erase(it);
-    }
-    free_blocks[addr] = len;
 }
 
 } // namespace
@@ -41,6 +42,16 @@ VirtualIonPool::VirtualIonPool(const VirtualDeviceSpec& spec, bool poison_nan)
     : supports_mmap_(spec.is_soc), poison_nan_(poison_nan) {
     heaps_.reserve(spec.heaps.size());
     for (const auto& h : spec.heaps) {
+        if (h.heap_id >= 32 || !h.total_bytes || h.base_phys_addr > UINT64_MAX - h.total_bytes) {
+            throw std::invalid_argument("Invalid ION heap");
+        }
+        for (const auto& other : heaps_) {
+            if (other.heap_id == h.heap_id ||
+                (other.base_addr < h.base_phys_addr + h.total_bytes &&
+                 h.base_phys_addr < other.base_addr + other.total_bytes)) {
+                throw std::invalid_argument("Duplicate or overlapping ION heap");
+            }
+        }
         VirtualHeapRuntime rt;
         rt.heap_id = h.heap_id;
         rt.base_addr = h.base_phys_addr;
@@ -65,8 +76,8 @@ VirtualIonAlloc* VirtualIonPool::find_alloc_locked(uint64_t phys_addr) const {
 }
 
 bool VirtualIonPool::alloc(uint64_t size_bytes, uint32_t heap_mask,
-                           uint64_t& out_phys_addr, uint32_t& out_heap_id) {
-    if (size_bytes == 0) return false;
+                           uint64_t& out_phys_addr, uint32_t& out_heap_id, uint64_t* out_id) {
+    if (!size_bytes || size_bytes > SIZE_MAX - (kIonAlignBytes - 1u)) return false;
     const uint64_t aligned_sz = align_up_u64(size_bytes, kIonAlignBytes);
 
     std::lock_guard<std::mutex> lk(mu_);
@@ -79,24 +90,28 @@ bool VirtualIonPool::alloc(uint64_t size_bytes, uint32_t heap_mask,
             if (it->second >= aligned_sz) {
                 const uint64_t base = it->first;
                 const uint64_t rem = it->second - aligned_sz;
-                heap.free_blocks.erase(it);
-                if (rem > 0) {
-                    heap.free_blocks[base + aligned_sz] = rem;
-                }
-
+                // Prepare all throwing allocations before changing the free list.
                 auto alloc_obj = std::make_unique<VirtualIonAlloc>();
                 alloc_obj->phys_addr = base;
-                alloc_obj->size_bytes = aligned_sz;
+                alloc_obj->size_bytes = size_bytes;
                 alloc_obj->heap_id = heap.heap_id;
-                alloc_obj->generation = next_gen_++;
+                alloc_obj->allocation_id = next_allocation_id.fetch_add(1, std::memory_order_relaxed);
                 alloc_obj->host_mem.resize(static_cast<size_t>(aligned_sz), 0);
                 if (poison_nan_) {
                     fill_sim_nan_poison(alloc_obj->host_mem.data(), alloc_obj->host_mem.size());
                 }
 
+                const uint64_t id = alloc_obj->allocation_id;
+                if (!allocs_.emplace(base, std::move(alloc_obj)).second) return false;
+                auto block = heap.free_blocks.extract(it);
+                if (rem) {
+                    block.key() = base + aligned_sz;
+                    block.mapped() = rem;
+                    heap.free_blocks.insert(std::move(block));
+                }
+                if (out_id) *out_id = id;
                 heap.used_bytes += aligned_sz;
                 heap.peak_used_bytes = std::max(heap.peak_used_bytes, heap.used_bytes);
-                allocs_[base] = std::move(alloc_obj);
                 out_phys_addr = base;
                 out_heap_id = heap.heap_id;
                 return true;
@@ -106,19 +121,33 @@ bool VirtualIonPool::alloc(uint64_t size_bytes, uint32_t heap_mask,
     return false;
 }
 
+bool VirtualIonPool::owns(uint64_t base, uint64_t id, uint64_t size) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = allocs_.find(base);
+    return it != allocs_.end() && !it->second->retired && it->second->allocation_id == id &&
+           size <= it->second->size_bytes;
+}
+
+void VirtualIonPool::retire(uint64_t base) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = allocs_.find(base);
+    if (it != allocs_.end()) it->second->retired = true;
+}
+
 bool VirtualIonPool::free(uint64_t phys_addr) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = allocs_.find(phys_addr);
     if (it == allocs_.end()) return false;
     VirtualIonAlloc* a = it->second.get();
-    if (a->mapped) {
-        vaddr_to_phys_.erase(reinterpret_cast<uintptr_t>(a->host_mem.data()));
-        a->mapped = false;
+    for (auto m = vaddr_to_phys_.begin(); m != vaddr_to_phys_.end();) {
+        if (m->second == phys_addr) m = vaddr_to_phys_.erase(m);
+        else ++m;
     }
     for (auto& heap : heaps_) {
         if (heap.heap_id == a->heap_id) {
-            heap.used_bytes = (heap.used_bytes >= a->size_bytes) ? (heap.used_bytes - a->size_bytes) : 0ULL;
-            coalesce_free_block(heap.free_blocks, a->phys_addr, a->size_bytes);
+            const uint64_t reserved = align_up_u64(a->size_bytes, kIonAlignBytes);
+            coalesce_free_block(heap.free_blocks, a->phys_addr, reserved);
+            heap.used_bytes -= reserved;
             break;
         }
     }
@@ -136,15 +165,9 @@ bool VirtualIonPool::write(uint64_t phys_addr, const void* src, uint64_t size_by
     const uint64_t off = phys_addr - a->phys_addr;
     if (size_bytes > a->size_bytes - off) return false;
     std::memcpy(a->host_mem.data() + off, src, static_cast<size_t>(size_bytes));
-    a->generation = next_gen_++;
-    bool rep = false;
-    for (uint32_t i = 0; i < a->seen_write_cnt; ++i) {
-        if (a->seen_write_offs[i] == off) { rep = true; break; }
-    }
-    if (!rep && a->seen_write_cnt < a->seen_write_offs.size()) {
-        a->seen_write_offs[a->seen_write_cnt++] = off;
-    }
-    if (out_repeated) *out_repeated = rep && !a->is_cmd_buf;
+    ++a->generation;
+    const bool repeated = a->writes.repeated(off) && !a->is_cmd_buf;
+    if (out_repeated) *out_repeated = repeated;
     return true;
 }
 
@@ -158,14 +181,8 @@ bool VirtualIonPool::read(uint64_t phys_addr, void* dst, uint64_t size_bytes, bo
     const uint64_t off = phys_addr - a->phys_addr;
     if (size_bytes > a->size_bytes - off) return false;
     std::memcpy(dst, a->host_mem.data() + off, static_cast<size_t>(size_bytes));
-    bool rep = false;
-    for (uint32_t i = 0; i < a->seen_read_cnt; ++i) {
-        if (a->seen_read_offs[i] == off) { rep = true; break; }
-    }
-    if (!rep && a->seen_read_cnt < a->seen_read_offs.size()) {
-        a->seen_read_offs[a->seen_read_cnt++] = off;
-    }
-    if (out_repeated) *out_repeated = rep;
+    const bool repeated = a->reads.repeated(off);
+    if (out_repeated) *out_repeated = repeated;
     return true;
 }
 
@@ -183,7 +200,7 @@ bool VirtualIonPool::copy_d2d(uint64_t dst_phys, uint64_t src_phys, uint64_t siz
     std::memmove(dst_a->host_mem.data() + dst_off,
                  src_a->host_mem.data() + src_off,
                  static_cast<size_t>(size_bytes));
-    dst_a->generation = next_gen_++;
+    ++dst_a->generation;
     return true;
 }
 
@@ -191,11 +208,11 @@ bool VirtualIonPool::memset_dev(uint64_t phys_addr, int value, uint64_t size_byt
     if (size_bytes == 0) return true;
     std::lock_guard<std::mutex> lk(mu_);
     VirtualIonAlloc* a = find_alloc_locked(phys_addr);
-    if (!a) return false;
+    if (!a || a->retired) return false;
     const uint64_t off = phys_addr - a->phys_addr;
     if (size_bytes > a->size_bytes - off) return false;
     std::memset(a->host_mem.data() + off, value, static_cast<size_t>(size_bytes));
-    a->generation = next_gen_++;
+    ++a->generation;
     return true;
 }
 
@@ -206,24 +223,21 @@ bool VirtualIonPool::mmap_addr(uint64_t phys_addr, uint64_t& out_vaddr) {
     if (!a) return false;
     const uint64_t off = phys_addr - a->phys_addr;
     uint8_t* ptr = a->host_mem.data() + off;
-    a->mapped = true;
-    vaddr_to_phys_[reinterpret_cast<uintptr_t>(a->host_mem.data())] = a->phys_addr;
+    vaddr_to_phys_.emplace(reinterpret_cast<uintptr_t>(ptr), a->phys_addr);
     out_vaddr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr));
     return true;
 }
 
 bool VirtualIonPool::unmap_vaddr(void* vaddr, uint64_t size_bytes) {
-    (void)size_bytes;
-    if (!vaddr) return false;
+    if (!vaddr || !size_bytes) return false;
     std::lock_guard<std::mutex> lk(mu_);
-    auto it = vaddr_to_phys_.find(reinterpret_cast<uintptr_t>(vaddr));
-    if (it != vaddr_to_phys_.end()) {
-        auto ait = allocs_.find(it->second);
-        if (ait != allocs_.end()) {
-            ait->second->mapped = false;
-        }
-        vaddr_to_phys_.erase(it);
-    }
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(vaddr);
+    auto it = vaddr_to_phys_.find(addr);
+    if (it == vaddr_to_phys_.end()) return false;
+    const auto& a = *allocs_.at(it->second);
+    const uint64_t offset = addr - reinterpret_cast<uintptr_t>(a.host_mem.data());
+    if (offset > a.size_bytes || size_bytes > a.size_bytes - offset) return false;
+    vaddr_to_phys_.erase(it);
     return true;
 }
 
@@ -237,16 +251,10 @@ bool VirtualIonPool::flush_range(uint64_t phys_addr, uint64_t offset, uint64_t s
         return false;
     }
     // Host wrote through mmap: bump generation so cached decoded command streams re-decode.
-    a->generation = next_gen_++;
+    ++a->generation;
     const uint64_t key_off = base_off + offset;
-    bool rep = false;
-    for (uint32_t i = 0; i < a->seen_write_cnt; ++i) {
-        if (a->seen_write_offs[i] == key_off) { rep = true; break; }
-    }
-    if (!rep && a->seen_write_cnt < a->seen_write_offs.size()) {
-        a->seen_write_offs[a->seen_write_cnt++] = key_off;
-    }
-    if (out_repeated) *out_repeated = rep && !a->is_cmd_buf;
+    const bool repeated = a->writes.repeated(key_off) && !a->is_cmd_buf;
+    if (out_repeated) *out_repeated = repeated;
     return true;
 }
 
@@ -260,20 +268,14 @@ bool VirtualIonPool::invalidate_range(uint64_t phys_addr, uint64_t offset, uint6
         return false;
     }
     const uint64_t key_off = base_off + offset;
-    bool rep = false;
-    for (uint32_t i = 0; i < a->seen_read_cnt; ++i) {
-        if (a->seen_read_offs[i] == key_off) { rep = true; break; }
-    }
-    if (!rep && a->seen_read_cnt < a->seen_read_offs.size()) {
-        a->seen_read_offs[a->seen_read_cnt++] = key_off;
-    }
-    if (out_repeated) *out_repeated = rep;
+    const bool repeated = a->reads.repeated(key_off);
+    if (out_repeated) *out_repeated = repeated;
     return true;
 }
 
 bool VirtualIonPool::resolve(uint64_t phys_addr, uint64_t size_bytes, bool is_write,
                              uint8_t*& out_ptr, uint64_t* out_generation, std::string& err,
-                             uint64_t* out_alloc_base) const {
+                             uint64_t* out_alloc_base, uint64_t* out_alloc_id) const {
     std::lock_guard<std::mutex> lk(mu_);
     VirtualIonAlloc* a = find_alloc_locked(phys_addr);
     if (!a) {
@@ -296,7 +298,9 @@ bool VirtualIonPool::resolve(uint64_t phys_addr, uint64_t size_bytes, bool is_wr
         return false;
     }
     out_ptr = a->host_mem.data() + off;
+    if (is_write) ++a->generation;
     if (out_generation) *out_generation = a->generation;
+    if (out_alloc_id) *out_alloc_id = a->allocation_id;
     if (out_alloc_base) {
         *out_alloc_base = a->phys_addr;
         a->is_cmd_buf = true;
@@ -304,13 +308,15 @@ bool VirtualIonPool::resolve(uint64_t phys_addr, uint64_t size_bytes, bool is_wr
     return true;
 }
 
-bool VirtualIonPool::resolve_slice(uint64_t phys_addr, uint8_t*& out_ptr, uint64_t& out_avail_bytes) const {
+bool VirtualIonPool::resolve_slice(uint64_t phys_addr, uint8_t*& out_ptr, uint64_t& out_avail_bytes,
+                                   const VirtualIonAlloc** out_alloc) const {
     std::lock_guard<std::mutex> lk(mu_);
     VirtualIonAlloc* a = find_alloc_locked(phys_addr);
     if (!a) return false;
     const uint64_t off = phys_addr - a->phys_addr;
     out_ptr = a->host_mem.data() + off;
     out_avail_bytes = a->size_bytes - off;
+    if (out_alloc) *out_alloc = a;
     return true;
 }
 

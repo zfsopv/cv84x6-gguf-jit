@@ -84,8 +84,8 @@ inline uint32_t cdma_size_for_type(uint8_t cmd_type, SimCdmaKind& kind) noexcept
 bool decode_sim_bdc_stream(const uint8_t* data, size_t size,
                            std::vector<SimDecodedBdc>& out, std::string* err) {
     out.clear();
-    if (data == nullptr || size == 0) {
-        if (err) *err = "Empty BDC command stream";
+    if (data == nullptr || size == 0 || size > UINT32_MAX) {
+        if (err) *err = "Empty or oversized BDC command stream";
         return false;
     }
     if ((size % kCmdAlignBytes) != 0) {
@@ -409,8 +409,8 @@ bool decode_sim_bdc_stream(const uint8_t* data, size_t size,
 bool decode_sim_gdma_stream(const uint8_t* data, size_t size,
                             std::vector<SimDecodedGdma>& out, std::string* err) {
     out.clear();
-    if (data == nullptr || size == 0) {
-        if (err) *err = "Empty GDMA command stream";
+    if (data == nullptr || size == 0 || size > UINT32_MAX) {
+        if (err) *err = "Empty or oversized GDMA command stream";
         return false;
     }
     if ((size % kCmdAlignBytes) != 0) {
@@ -631,6 +631,25 @@ bool decode_sim_gdma_stream(const uint8_t* data, size_t size,
     return true;
 }
 
+bool sim_cdma_supported(const CdmaSysDesc& sys) noexcept {
+    switch (sys.sp_func) {
+        case CdmaSysSpFunc::Nop:
+        case CdmaSysSpFunc::ChainEnd: return true;
+        case CdmaSysSpFunc::TxSendMsg:
+        case CdmaSysSpFunc::TxWaitMsg: return sys.msg_cnt != 0;
+    }
+    return false;
+}
+
+bool sim_cdma_supported(const CdmaSendDesc& send, const CdmaRecvDesc& recv) noexcept {
+    const auto fmt = send.src_data_format;
+    return send.stride_enable && send.nchw_copy && recv.stride_enable && !recv.nchw_copy &&
+           send.psum_op <= 1 && send.n_elems && send.n_elems == recv.n_elems &&
+           fmt == recv.dst_data_format && fmt <= DmaFormat::Fp8 && fmt != DmaFormat::Int4 &&
+           recv.reduce_op <= CdmaReduceOp::Add &&
+           (recv.reduce_op == CdmaReduceOp::Nop || fmt == DmaFormat::Bf16 || fmt == DmaFormat::Fp32);
+}
+
 bool decode_sim_cdma_stream(const uint8_t* data, size_t max_bytes, uint32_t expected_cmd_count,
                             std::vector<SimDecodedCdma>& out, std::string* err) {
     out.clear();
@@ -642,13 +661,17 @@ bool decode_sim_cdma_stream(const uint8_t* data, size_t max_bytes, uint32_t expe
     size_t off = 0;
     uint32_t cmd_id = 0;
     bool saw_end = false;
-    while (off + 16u <= max_bytes) {
-        if (expected_cmd_count > 0 && cmd_id >= expected_cmd_count && saw_end) break;
+    if (expected_cmd_count > max_bytes / CdmaSysDesc::kSize) {
+        if (err) *err = "CDMA count exceeds available bytes";
+        return false;
+    }
+    while (max_bytes - off >= CdmaSysDesc::kSize && off <= UINT32_MAX &&
+           (!expected_cmd_count || cmd_id < expected_cmd_count)) {
         const uint8_t cmd_type = static_cast<uint8_t>(read_bits(data + off, max_bytes - off, 4, 4));
         const uint8_t sp_func = static_cast<uint8_t>(read_bits(data + off, max_bytes - off, 8, 4));
         SimCdmaKind kind = SimCdmaKind::Unknown;
         const uint32_t sz = cdma_size_for_type(cmd_type, kind);
-        if (sz == 0u || off + sz > max_bytes) {
+        if (sz == 0u || sz > max_bytes - off) {
             if (err) {
                 std::ostringstream oss;
                 oss << "Invalid/truncated CDMA descriptor at offset " << off
@@ -717,8 +740,8 @@ bool decode_sim_cdma_stream(const uint8_t* data, size_t max_bytes, uint32_t expe
             break;
         }
     }
-    if (!saw_end) {
-        if (err) *err = "CDMA stream missing CdmaSys::ChainEnd terminator";
+    if (!saw_end || (expected_cmd_count && cmd_id != expected_cmd_count)) {
+        if (err) *err = "CDMA stream missing ChainEnd or command count mismatch";
         return false;
     }
     return true;
@@ -764,8 +787,9 @@ bool deserialize_multi_fullnet_payload(const void* args, size_t size, uint32_t n
     };
 
     for (uint32_t c = 0; c < num_cores; ++c) {
-        const uint8_t* p = base + static_cast<size_t>(c) * per_core_sz;
-        const uint8_t* end = p + per_core_sz;
+        const uint8_t* start = base + static_cast<size_t>(c) * per_core_sz;
+        const uint8_t* p = start;
+        const uint8_t* end = start + per_core_sz;
 
         int32_t n_in = 0;
         if (!read_i32(p, end, n_in) || n_in < 0 || n_in > 256) {
@@ -797,6 +821,10 @@ bool deserialize_multi_fullnet_payload(const void* args, size_t size, uint32_t n
             }
         }
 
+        if (c && std::memcmp(base, start, p - start) != 0) {
+            if (err) *err = "Inconsistent multi_fullnet tensor bindings";
+            return false;
+        }
         if (c == 0u) {
             out.inputs = std::move(ins);
             out.outputs = std::move(outs);
@@ -809,6 +837,10 @@ bool deserialize_multi_fullnet_payload(const void* args, size_t size, uint32_t n
             if (err) *err = "Invalid multi_fullnet cmd_group header";
             return false;
         }
+        if (c && out.cmd_groups[0].size() != static_cast<size_t>(n_groups)) {
+            if (err) *err = "Inconsistent multi_fullnet group count";
+            return false;
+        }
         out.bdc_cmd_addrs[c] = bdc_addr;
         out.gdma_cmd_addrs[c] = gdma_addr;
         out.cmd_groups[c].resize(static_cast<size_t>(n_groups));
@@ -817,8 +849,12 @@ bool deserialize_multi_fullnet_payload(const void* args, size_t size, uint32_t n
             if (!read_i32(p, end, cg.bdc_cmd_num) ||
                 !read_i32(p, end, cg.gdma_cmd_num) ||
                 !read_u32(p, end, cg.bdc_cmd_bytes) ||
-                !read_u32(p, end, cg.gdma_cmd_bytes)) {
-                if (err) *err = "Truncated multi_fullnet cmd_group desc";
+                !read_u32(p, end, cg.gdma_cmd_bytes) ||
+                cg.bdc_cmd_num <= 0 || cg.gdma_cmd_num <= 0 ||
+                static_cast<uint32_t>(cg.bdc_cmd_num) > cg.bdc_cmd_bytes / TiuSysDesc::kSize ||
+                static_cast<uint32_t>(cg.gdma_cmd_num) > cg.gdma_cmd_bytes / DmaSysDesc::kSize ||
+                (cg.bdc_cmd_bytes | cg.gdma_cmd_bytes) % kCmdAlignBytes != 0u) {
+                if (err) *err = "Invalid multi_fullnet cmd_group desc";
                 return false;
             }
         }
@@ -834,6 +870,10 @@ bool deserialize_multi_fullnet_payload(const void* args, size_t size, uint32_t n
             out.neuron_start_addr = neuron_a;
             out.io_start_addr = io_a;
             out.io_mem_offset = io_off;
+        } else if (out.coeff_start_addr != coeff_a || out.neuron_start_addr != neuron_a ||
+                   out.io_start_addr != io_a || out.io_mem_offset != io_off) {
+            if (err) *err = "Inconsistent multi_fullnet memory bases";
+            return false;
         }
 
         const size_t rem = static_cast<size_t>(end - p);
@@ -859,7 +899,16 @@ bool deserialize_multi_fullnet_payload(const void* args, size_t size, uint32_t n
                 if (err) *err = "Truncated multi_fullnet SCCL header";
                 return false;
             }
+            if ((sccl.chip_num != 2u && sccl.chip_num != 4u) || sccl.rank >= sccl.chip_num ||
+                (c && (sccl.chip_num != out.sccl.chip_num || sccl.rank != out.sccl.rank ||
+                       sccl.sccl_algo != out.sccl.sccl_algo || sccl.chip_map_start != out.sccl.chip_map_start))) {
+                if (err) *err = "Invalid or inconsistent multi_fullnet SCCL header";
+                return false;
+            }
             if (c == 0u) out.sccl = sccl;
+        } else if (out.sccl.enabled()) {
+            if (err) *err = "Missing multi_fullnet SCCL header";
+            return false;
         }
 
         uint32_t active_cdma_ports = 0;
@@ -869,9 +918,15 @@ bool deserialize_multi_fullnet_payload(const void* args, size_t size, uint32_t n
             if (err) *err = "Truncated multi_fullnet CDMA header";
             return false;
         }
+        if (active_cdma_ports > 2u || (active_cdma_ports && (!has_sccl || c + 1u != num_cores))) {
+            if (err) *err = "Invalid multi_fullnet active CDMA ports";
+            return false;
+        }
         for (size_t k = 0; k < 2u; ++k) {
-            if (!read_u32(p, end, cdma_nums[k]) || !read_u64(p, end, cdma_addrs[k])) {
-                if (err) *err = "Truncated multi_fullnet CDMA port descriptor";
+            if (!read_u32(p, end, cdma_nums[k]) || !read_u64(p, end, cdma_addrs[k]) ||
+                (cdma_nums[k] > 0u) != (k < active_cdma_ports) ||
+                (cdma_nums[k] && cdma_addrs[k] % kCmdAlignBytes != 0u)) {
+                if (err) *err = "Invalid multi_fullnet CDMA port descriptor";
                 return false;
             }
         }

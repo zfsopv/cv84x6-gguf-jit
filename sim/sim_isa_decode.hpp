@@ -92,6 +92,11 @@ struct SimDecodedCdma {
     CdmaSysDesc sys{};
 };
 
+// Validate execution separately from wire decoding, which must preserve
+// every encoder field including operations the simulator cannot run.
+bool sim_cdma_supported(const CdmaSysDesc& sys) noexcept;
+bool sim_cdma_supported(const CdmaSendDesc& send, const CdmaRecvDesc& recv) noexcept;
+
 uint32_t sim_tiu_prec_bits(TiuPrec p) noexcept;
 uint32_t sim_dma_format_bits(DmaFormat f) noexcept;
 

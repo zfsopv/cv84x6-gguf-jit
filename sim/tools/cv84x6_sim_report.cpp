@@ -34,10 +34,12 @@ int main(int argc, char** argv) {
             json_path = argv[++i];
         } else if (arg == "--lang" && i + 1 < argc) {
             lang = argv[++i];
-        } else if (arg == "--prefill-tokens" && i + 1 < argc) {
-            prefill_override = std::strtoull(argv[++i], nullptr, 10);
-        } else if (arg == "--decode-tokens" && i + 1 < argc) {
-            decode_override = std::strtoull(argv[++i], nullptr, 10);
+        } else if ((arg == "--prefill-tokens" || arg == "--decode-tokens") && i + 1 < argc) {
+            auto& n = (arg == "--prefill-tokens") ? prefill_override : decode_override;
+            if (!cv84x6::sim::detail::parse_u64(argv[++i], n)) {
+                std::cerr << "Invalid token count for " << arg << "\n";
+                return 2;
+            }
         } else if (arg == "--out-json" && i + 1 < argc) {
             out_json_path = argv[++i];
         } else if (arg == "-h" || arg == "--help") {
@@ -55,17 +57,15 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    std::ifstream ifs(json_path);
-    if (!ifs.is_open()) {
+    std::string text;
+    if (!cv84x6::sim::detail::read_json_file(json_path, text)) {
         std::cerr << "ERROR: cannot open " << json_path << "\n";
         return 1;
     }
-    std::ostringstream oss;
-    oss << ifs.rdbuf();
 
     cv84x6::sim::SimTimingSummary summary;
     std::string err;
-    if (!cv84x6::sim::SimTimingEngine::from_json(oss.str(), summary, &err)) {
+    if (!cv84x6::sim::SimTimingEngine::from_json(text, summary, &err)) {
         std::cerr << "ERROR: failed to parse simulator JSON: " << err << "\n";
         return 1;
     }
@@ -85,6 +85,10 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (!std::isfinite(summary.predicted_prefill_tps) || !std::isfinite(summary.predicted_decode_tps)) {
+        std::cerr << "ERROR: throughput outside numeric range\n";
+        return 1;
+    }
     std::cout << cv84x6::sim::SimTimingEngine::format_report(summary, lang);
     if (!out_json_path.empty()) {
         std::ofstream ofs(out_json_path);
@@ -93,6 +97,11 @@ int main(int argc, char** argv) {
             return 1;
         }
         ofs << cv84x6::sim::SimTimingEngine::to_json(summary);
+        ofs.close();
+        if (!ofs) {
+            std::cerr << "ERROR: failed writing " << out_json_path << "\n";
+            return 1;
+        }
     }
     return 0;
 }

@@ -10,11 +10,13 @@ def main() -> int:
     in_path, out_path = sys.argv[1], sys.argv[2]
     with open(in_path, "rb") as f:
         data = f.read()
+    if not data.strip() or b"\x00" in data:
+        sys.stderr.write("Expected non-empty PTX text without embedded NUL bytes\n")
+        return 1
     with open(out_path, "w", encoding="utf-8") as out:
         out.write("#pragma once\n")
         out.write("#include <cstddef>\n\n")
         out.write("namespace cv84x6::sim {\n")
-        out.write("inline constexpr bool kHasEmbeddedCudaPtx = true;\n")
         out.write("inline constexpr unsigned char kSimCudaPtxBytes[] = {\n")
         row = []
         for b in data:
@@ -25,8 +27,6 @@ def main() -> int:
         row.append("0x00")
         out.write("    " + ", ".join(row) + "\n")
         out.write("};\n")
-        out.write("inline const char* const kSimCudaPtx =\n")
-        out.write("    reinterpret_cast<const char*>(kSimCudaPtxBytes);\n")
         out.write("} // namespace cv84x6::sim\n")
     return 0
 

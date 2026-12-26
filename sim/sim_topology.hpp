@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -58,11 +59,13 @@ struct SimTopologyConfig {
     std::vector<VirtualLinkRoute> routes;
 
     size_t num_devices() const noexcept { return devices.size(); }
-    const SimC2cPortInfoV2Abi& c2c_entry(size_t src, size_t dst) const noexcept {
-        return c2c_matrix[src * devices.size() + dst];
+    const SimC2cPortInfoV2Abi& c2c_entry(size_t src, size_t dst) const {
+        if (src >= devices.size() || dst >= devices.size()) throw std::out_of_range("Invalid topology rank");
+        return c2c_matrix.at(src * devices.size() + dst);
     }
-    const VirtualLinkRoute& route(size_t src, size_t dst) const noexcept {
-        return routes[src * devices.size() + dst];
+    const VirtualLinkRoute& route(size_t src, size_t dst) const {
+        if (src >= devices.size() || dst >= devices.size()) throw std::out_of_range("Invalid topology rank");
+        return routes.at(src * devices.size() + dst);
     }
     bool any_c2c_enabled() const noexcept;
 };
@@ -97,6 +100,7 @@ public:
 
 private:
     std::string dir_path_;
+    int owner_pid_ = 0;
     bool set_env_ = false;
     bool had_prev_env_ = false;
     std::string prev_env_;

@@ -8,6 +8,7 @@
 #include "sim_topology.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -34,25 +35,8 @@ struct SimExecResult {
     LaunchTimingSample timing;
 };
 
-// Decoded stream cache entry keyed by (phys_addr, byte_size, ion_generation)
-struct StreamCacheKey {
-    uint64_t phys_addr = 0;
-    uint32_t byte_size = 0;
-    uint64_t generation = 0;
-    bool operator==(const StreamCacheKey& o) const noexcept {
-        return phys_addr == o.phys_addr && byte_size == o.byte_size && generation == o.generation;
-    }
-};
-
-struct StreamCacheKeyHash {
-    size_t operator()(const StreamCacheKey& k) const noexcept {
-        size_t h = std::hash<uint64_t>{}(k.phys_addr);
-        h ^= std::hash<uint32_t>{}(k.byte_size) + 0x9e3779b9u + (h << 6) + (h >> 2);
-        h ^= std::hash<uint64_t>{}(k.generation) + 0x9e3779b9u + (h << 6) + (h >> 2);
-        return h;
-    }
-};
-
+// Keep only the last successfully decoded version of each stream. Multiple
+// streams may share one allocation; a reused address starts a new lifetime.
 class SimStreamCache {
 public:
     std::shared_ptr<const std::vector<SimDecodedBdc>> get_or_decode_bdc(
@@ -66,10 +50,22 @@ public:
     void clear();
 
 private:
+    template<class T>
+    struct Entry {
+        uint64_t allocation_id, generation;
+        uint32_t bytes;
+        std::shared_ptr<const std::vector<T>> commands;
+    };
+    template<class T>
+    using Cache = std::unordered_map<uint64_t, Entry<T>>;
+    template<class T, class Decoder>
+    std::shared_ptr<const std::vector<T>> lookup(
+        Cache<T>& cache, Decoder decode, const VirtualIonPool& ion, uint64_t address,
+        uint32_t bytes, std::string& err, bool* dynamic);
+
     std::mutex mu_;
-    std::unordered_map<StreamCacheKey, std::shared_ptr<const std::vector<SimDecodedBdc>>, StreamCacheKeyHash> bdc_cache_;
-    std::unordered_map<StreamCacheKey, std::shared_ptr<const std::vector<SimDecodedGdma>>, StreamCacheKeyHash> gdma_cache_;
-    std::unordered_map<uint64_t, uint64_t> last_alloc_gen_;
+    Cache<SimDecodedBdc> bdc_cache_;
+    Cache<SimDecodedGdma> gdma_cache_;
 };
 
 // Full-chip and multi-chip CV84X6 ISA execution engine.
@@ -101,6 +97,7 @@ private:
     bool poison_lmem_ = false;
     SimCudaBackend* cuda_ = nullptr;
     SimTimingEngine* timing_ = nullptr;
+    std::atomic<uint64_t> router_seq_{1}, multi_router_seq_{1};
     uint64_t cuda_mm2_threshold_ = 262144ULL;
 };
 
