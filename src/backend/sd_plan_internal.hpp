@@ -5,6 +5,7 @@
 #include "weights.hpp"
 
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace cv84x6::backend::sd_exec {
@@ -66,8 +67,9 @@ struct SegmentPlanner {
     int find_single_consumer(const ggml_tensor* t, int start_idx) const;
     void try_attach_unary_act(const ggml_tensor*& cur, int& cur_idx, std::vector<int>& owned,
                               DiffusionActKind& act) const;
-    bool has_deferral_hazard(const std::vector<int>& owned) const;
-    void claim(SdGraphSegment& seg, std::vector<int>& owned);
+    bool has_deferral_hazard(const std::vector<int>& owned,
+                             const std::unordered_set<const ggml_tensor*>* resident_safe = nullptr) const;
+    bool claim(SdGraphSegment& seg, std::vector<int>& owned);
 
     // Core structural matchers (sd_plan.cpp)
     void match_activation_or_snake_1d(int i, const ggml_tensor* n);

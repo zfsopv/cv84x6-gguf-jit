@@ -193,6 +193,51 @@ bool LlmEmbeddings::prepare(BackendContext& ctx, const MatchedLlmGraph& g) {
         ggml_is_contiguous(g.tok_embd_weight) &&
         map_ggml_embd_type(g.tok_embd_weight->type, embd_gt);
 
+    deepstack_bf16.clear();
+    auto read_f32_2d_to_bf16 = [](const ggml_tensor* t, uint32_t M, uint32_t H,
+                                  std::vector<uint16_t>& out_bf16) -> bool {
+        const size_t inp_elems = static_cast<size_t>(M) * H;
+        out_bf16.resize(inp_elems);
+        const ggml_tensor* base = t;
+        size_t total_offs = 0;
+        while (base && base->view_src) {
+            total_offs += base->view_offs;
+            base = base->view_src;
+        }
+        if (!base) return false;
+        const bool is_host = (base->buffer == nullptr || ggml_backend_buffer_is_host(base->buffer));
+        if (ggml_is_contiguous(t)) {
+            if (is_host && t->data != nullptr) {
+                f32_to_bf16_vec(static_cast<const float*>(t->data), out_bf16.data(), inp_elems);
+                return true;
+            }
+            std::vector<float> tmp(inp_elems);
+            if (!read_tensor_to_host(t, tmp.data(), inp_elems * sizeof(float))) return false;
+            f32_to_bf16_vec(tmp.data(), out_bf16.data(), inp_elems);
+            return true;
+        }
+        const size_t stride_bytes = t->nb[1];
+        const size_t row_bytes = static_cast<size_t>(H) * sizeof(float);
+        if (is_host && t->data != nullptr) {
+            const auto* ptr = static_cast<const uint8_t*>(t->data);
+            for (uint32_t m = 0; m < M; ++m) {
+                f32_to_bf16_vec(reinterpret_cast<const float*>(ptr + static_cast<size_t>(m) * stride_bytes),
+                                out_bf16.data() + static_cast<size_t>(m) * H, H);
+            }
+            return true;
+        }
+        const size_t base_bytes = ggml_nbytes(base);
+        std::vector<uint8_t> raw(base_bytes);
+        if (base_bytes > 0 && !read_tensor_to_host(base, raw.data(), base_bytes)) return false;
+        for (uint32_t m = 0; m < M; ++m) {
+            const size_t off = total_offs + static_cast<size_t>(m) * stride_bytes;
+            if (off + row_bytes > base_bytes) return false;
+            f32_to_bf16_vec(reinterpret_cast<const float*>(raw.data() + off),
+                            out_bf16.data() + static_cast<size_t>(m) * H, H);
+        }
+        return true;
+    };
+
     if (use_fused_get_rows) {
         if ((g.tok_embd_ids->buffer == nullptr || ggml_backend_buffer_is_host(g.tok_embd_ids->buffer)) &&
             g.tok_embd_ids->data != nullptr) {
@@ -206,17 +251,18 @@ bool LlmEmbeddings::prepare(BackendContext& ctx, const MatchedLlmGraph& g) {
         }
         ctx.stats.fused_get_rows_hits++;
     } else {
-        const size_t inp_elems = static_cast<size_t>(g.M) * g.hidden_size;
-        ctx.host_bf16_in.resize(inp_elems);
-        if ((g.input_embd->buffer == nullptr || ggml_backend_buffer_is_host(g.input_embd->buffer)) &&
-            g.input_embd->data != nullptr) {
-            f32_to_bf16_vec(static_cast<const float*>(g.input_embd->data), ctx.host_bf16_in.data(), inp_elems);
-        } else {
-            ctx.host_f32_in.resize(inp_elems);
-            if (!read_tensor_to_host(g.input_embd, ctx.host_f32_in.data(), inp_elems * sizeof(float))) {
+        if (!read_f32_2d_to_bf16(g.input_embd, g.M, g.hidden_size, ctx.host_bf16_in)) {
+            return false;
+        }
+    }
+    if (g.has_deepstack && !g.deepstack_zero_padded) {
+        for (const auto& l : g.layers) {
+            if (!l.deepstack_add) continue;
+            std::vector<uint16_t> ds;
+            if (!read_f32_2d_to_bf16(l.deepstack_add, g.M, g.hidden_size, ds)) {
                 return false;
             }
-            f32_to_bf16_vec(ctx.host_f32_in.data(), ctx.host_bf16_in.data(), inp_elems);
+            deepstack_bf16.push_back(std::move(ds));
         }
     }
     return true;

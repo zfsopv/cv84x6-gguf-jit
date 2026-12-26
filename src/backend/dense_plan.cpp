@@ -73,10 +73,24 @@ CachedLlmPlan build_llm_plan(BackendContext& ctx, BareRuntime& rt, const Matched
     // Equal-length hybrid streams revisit the same projections and GDN
     // programs at several KV spans. Replay and indexed writes are separate
     // schedules and retain their existing launch and cache policy.
+    const bool has_active_deepstack = g.has_deepstack && !g.deepstack_zero_padded;
+    size_t n_deepstack_layers = 0;
+    if (has_active_deepstack) {
+        for (const auto& l : g.layers) {
+            if (l.deepstack_add != nullptr) ++n_deepstack_layers;
+        }
+    }
+    const uint64_t ds_layer_stride =
+        has_active_deepstack ? align_up_sz(static_cast<size_t>(M) * g.hidden_size * sizeof(uint16_t), 4096u) : 0ULL;
+    const uint64_t ds_base_off = has_active_deepstack ? align_up_sz(nlayout.total_bytes, 4096u) : 0ULL;
+    if (has_active_deepstack) {
+        nlayout.total_bytes = ds_base_off + n_deepstack_layers * ds_layer_stride;
+    }
+
     const bool equal_streams = pcfg.share_recurrent_runs && pcfg.fa_per_stream_kv_read &&
                                !pcfg.index_streams && pcfg.gdn_n_seqs == pcfg.fa_n_streams;
     const bool long_chunk = M >= 256 && !fuse_head && pcfg.fa_kv_write_runs.empty() &&
-                            (contiguous || equal_streams);
+                            !has_active_deepstack && (contiguous || equal_streams);
     const bool per_layer = long_chunk && !env_flag("CV84X6_NO_DENSE_LAYER_REBASE");
     const bool split_fa = per_layer && !env_flag("CV84X6_NO_FA_PARTS");
     const bool split_ffn = split_fa && !env_flag("CV84X6_NO_FFN_PARTS");
@@ -116,10 +130,12 @@ CachedLlmPlan build_llm_plan(BackendContext& ctx, BareRuntime& rt, const Matched
     std::vector<detail::LayerBindings> bindings;
     std::vector<bool> invariant;
     std::vector<const MultiCoreCmdBuffer*> cmd_ptrs;
-    const size_t max_parts = g.layers.size() * (split_ffn ? 4u : split_fa ? 3u : 1u);
+    const size_t max_parts = g.layers.size() * (split_ffn ? 4u : split_fa ? 3u : 1u) + n_deepstack_layers;
     bindings.reserve(max_parts);
     invariant.reserve(max_parts);
     cmd_ptrs.reserve(max_parts + (fuse_head ? 1u : 0u));
+    std::vector<MultiCoreCmdBuffer> ds_cmds;
+    ds_cmds.reserve(n_deepstack_layers);
 
     BufferContext* wbuf0 = find_buffer(g.layers[0].attn_norm_w->buffer);
     BufferContext* kv_buf = nullptr;
@@ -225,8 +241,9 @@ CachedLlmPlan build_llm_plan(BackendContext& ctx, BareRuntime& rt, const Matched
         if (l.attn_post_norm_w) woff.attn_post_norm_w = wbuf0->offset_of(l.attn_post_norm_w);
         if (l.ffn_post_norm_w) woff.ffn_post_norm_w = wbuf0->offset_of(l.ffn_post_norm_w);
         if (l.out_scale) woff.out_scale = wbuf0->offset_of(l.out_scale);
-        const bool any_post_ffn_op = std::any_of(g.layers.begin(), g.layers.end(), [](const auto& xl) {
-            return xl.ffn_post_norm_w != nullptr || xl.out_scale != nullptr || xl.has_gated_ple;
+        const bool any_post_ffn_op = std::any_of(g.layers.begin(), g.layers.end(), [&](const auto& xl) {
+            return xl.ffn_post_norm_w != nullptr || xl.out_scale != nullptr || xl.has_gated_ple ||
+                   (has_active_deepstack && xl.deepstack_add != nullptr);
         });
         const bool do_interlayer = ctx.opt_interlayer_fusion && ctx.opt_fused_res_norm && !any_post_ffn_op;
         const bool fuse_head_active = fuse_head && g.has_output_norm && g.has_lm_head;
@@ -328,6 +345,27 @@ CachedLlmPlan build_llm_plan(BackendContext& ctx, BareRuntime& rt, const Matched
             append(split_ffn ? LayerPart::Recurrent : LayerPart::Whole);
         }
         if (split_ffn) append(LayerPart::Ffn);
+        if (has_active_deepstack && l.deepstack_add != nullptr) {
+            const size_t ds_idx = ds_cmds.size();
+            MultiCoreCmdBuffer ds_cmd(rt.topology());
+            ResidualAddConfig ra;
+            ra.M = M;
+            ra.hidden = g.hidden_size;
+            ra.tag_a = kTagActNeuron;
+            ra.tag_b = kTagActNeuron;
+            ra.tag_output = kTagActNeuron;
+            ra.offset_a = nlayout.hidden;
+            ra.offset_b = ds_base_off + ds_idx * ds_layer_stride;
+            ra.offset_output = nlayout.hidden;
+            ra.emit_end_barrier = true;
+            ra.barrier_msg_id = 0x18;
+            emit_residual_add_4core(ds_cmd, ra);
+            ds_cmd.finalize();
+            ds_cmds.push_back(std::move(ds_cmd));
+            cmd_ptrs.push_back(&ds_cmds.back());
+            bindings.emplace_back();
+            invariant.push_back(false);
+        }
     }
 
     // GDN, projections and attention generate very different numbers of
@@ -364,8 +402,9 @@ CachedLlmPlan build_llm_plan(BackendContext& ctx, BareRuntime& rt, const Matched
         hc.offset_input = nlayout.hidden;
         hc.tag_norm_tmp = kTagActNeuron;
         hc.offset_norm_tmp = nlayout.norm;
-        const bool any_post_ffn_op_h = std::any_of(g.layers.begin(), g.layers.end(), [](const auto& xl) {
-            return xl.ffn_post_norm_w != nullptr || xl.out_scale != nullptr || xl.has_gated_ple;
+        const bool any_post_ffn_op_h = std::any_of(g.layers.begin(), g.layers.end(), [&](const auto& xl) {
+            return xl.ffn_post_norm_w != nullptr || xl.out_scale != nullptr || xl.has_gated_ple ||
+                   (has_active_deepstack && xl.deepstack_add != nullptr);
         });
         if (ctx.opt_interlayer_fusion && ctx.opt_fused_res_norm && !any_post_ffn_op_h &&
             (g.logit_softcap > 0.0f || std::fabs(g.logit_scale - 1.0f) <= 1e-6f)) {

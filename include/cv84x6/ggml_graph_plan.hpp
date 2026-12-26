@@ -356,6 +356,9 @@ struct MatchedLlmLayer {
     // Optional layer-end F32 scalar [1] multiplier
     const ggml_tensor* out_scale = nullptr;
 
+    // Optional post-FFN residual injection from a strided view of a wider multimodal input embedding
+    const ggml_tensor* deepstack_add = nullptr;
+
     // Gated Short Convolution fields (when is_shortconv)
     const ggml_tensor* shortconv_in_proj = nullptr;    // [hidden, 3 * hidden]
     const ggml_tensor* shortconv_conv_w = nullptr;     // [L_cache, hidden] F32
@@ -414,6 +417,8 @@ struct MatchedLlmGraph {
     float tok_embd_scale = 1.0f;
     bool has_embd_norm = false;
     float embd_norm_eps = 1e-6f;
+    bool has_deepstack = false;
+    bool deepstack_zero_padded = false;
 
     const ggml_tensor* inp_out_ids = nullptr;   // Optional I32 row indices selected for output head
     const ggml_tensor* prune_ids = nullptr;     // Optional mid-graph I32 row-prune indices before first KV-shared layer

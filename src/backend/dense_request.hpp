@@ -33,6 +33,8 @@ struct DenseRequest {
     ggml_status prefill_shared_kv();
     void write_chunk_hidden_contiguous(const CachedLlmPlan* plan, uint32_t c0, uint32_t cur_M);
     void write_chunk_hidden_gathered(const CachedLlmPlan* plan, const std::vector<uint32_t>& tok_list);
+    void write_deepstack_rows(const CachedLlmPlan* plan, const std::vector<uint32_t>* tok_list,
+                              uint32_t c0, uint32_t cur_M);
     void write_chunk_rope_and_mask(const CachedLlmPlan* plan, const int32_t* chunk_pos_ptr,
                                    const std::vector<uint32_t>& tok_list, uint32_t cur_M, uint32_t kv_bucket,
                                    const detail::PrefillRows* packed = nullptr);

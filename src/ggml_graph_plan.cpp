@@ -4115,6 +4115,31 @@ bool LlmMatcher::match() {
             if (!cur || cur->op != GGML_OP_ADD || !cur->src[0] || !cur->src[1]) { cur = layer_out_node; break; }
         }
 
+        // 4c. Optional post-FFN residual injection from a strided view of the wide input embedding:
+        //   cur = ADD(l_out, VIEW_2D(inp_embd_root, hidden, M, stride, off > 0))
+        // Verified against out.input_embd's root tensor after the layer walk completes.
+        const ggml_tensor* deepstack_add_node = nullptr;
+        if (cur && cur->op == GGML_OP_ADD && cur->src[0] && cur->src[1] &&
+            ggml_are_same_shape(cur->src[0], cur->src[1])) {
+            auto is_strided_input_view = [](const ggml_tensor* t, const ggml_tensor* other) -> bool {
+                if (!t || !other || t->op != GGML_OP_VIEW || t->type != GGML_TYPE_F32 ||
+                    !t->view_src || t->view_offs == 0 || (t->view_offs % sizeof(float)) != 0 ||
+                    t->ne[2] != 1 || t->ne[3] != 1 || t->nb[0] != sizeof(float) ||
+                    t->nb[1] < static_cast<size_t>(t->ne[0]) * sizeof(float) * 2u) {
+                    return false;
+                }
+                const ggml_tensor* ou = unwrap_single_view(other);
+                return ou && ou->op == GGML_OP_ADD && ou->src[0] && ou->src[1];
+            };
+            if (is_strided_input_view(cur->src[1], cur->src[0])) {
+                deepstack_add_node = cur->src[1];
+                cur = unwrap_single_view(cur->src[0]);
+            } else if (is_strided_input_view(cur->src[0], cur->src[1])) {
+                deepstack_add_node = cur->src[0];
+                cur = unwrap_single_view(cur->src[1]);
+            }
+        }
+
         // Residual Add 2: cur = [ffn_post_norm(]ffn_out[)] + ffn_inp (either operand order!)
         const ggml_tensor* ffn_out = nullptr;
         const ggml_tensor* ffn_inp = nullptr;
@@ -4227,6 +4252,7 @@ bool LlmMatcher::match() {
         MatchedLlmLayer layer;
         layer.layer_out = layer_out_node;
         layer.out_scale = layer_out_scale;
+        layer.deepstack_add = deepstack_add_node;
         layer.ffn_norm_w = ffn_norm_w;
         layer.ffn_norm_eps = ffn_norm_eps;
         layer.ffn_post_norm_w = ffn_post_norm_w;
@@ -4374,7 +4400,12 @@ bool LlmMatcher::match() {
         }
 
         rev_layers.push_back(layer);
-        cur = unwrap_single_view(prev_layer_out);
+        if (prev_layer_out && prev_layer_out->op == GGML_OP_VIEW &&
+            prev_layer_out->view_src && prev_layer_out->ne[0] != prev_layer_out->view_src->ne[0]) {
+            cur = prev_layer_out;
+        } else {
+            cur = unwrap_single_view(prev_layer_out);
+        }
     }
 
     if (rev_layers.empty()) return false;
@@ -4382,6 +4413,46 @@ bool LlmMatcher::match() {
     out.layers = std::move(rev_layers);
     out.input_embd = cur;
     if (!out.input_embd || out.input_embd->type != GGML_TYPE_F32) return false;
+
+    // Validate any post-FFN strided input residual injections against out.input_embd's root tensor.
+    {
+        auto root_view_and_off = [](const ggml_tensor* t, size_t& out_off) -> const ggml_tensor* {
+            out_off = 0;
+            int guard = 0;
+            while (t && t->view_src && guard++ < 16) {
+                out_off += t->view_offs;
+                t = t->view_src;
+            }
+            return t;
+        };
+        size_t inp_off = 0;
+        const ggml_tensor* inp_root = root_view_and_off(out.input_embd, inp_off);
+        const bool inp_is_right_zero_pad =
+            inp_root && inp_root->op == GGML_OP_PAD && inp_root->src[0] &&
+            op_param_i32(inp_root, 0) == 0 && op_param_i32(inp_root, 2) == 0 &&
+            op_param_i32(inp_root, 4) == 0 && op_param_i32(inp_root, 6) == 0 &&
+            op_param_i32(inp_root, 8) == 0 &&
+            inp_root->src[0]->ne[0] == out.input_embd->ne[0] &&
+            inp_root->src[0]->ne[1] == out.input_embd->ne[1] &&
+            inp_off == 0;
+        bool all_zero_padded = inp_is_right_zero_pad;
+        for (const auto& l : out.layers) {
+            if (!l.deepstack_add) continue;
+            out.has_deepstack = true;
+            size_t ds_off = 0;
+            const ggml_tensor* ds_root = root_view_and_off(l.deepstack_add, ds_off);
+            const size_t row_bytes = static_cast<size_t>(out.input_embd->ne[0]) * sizeof(float);
+            if (!ds_root || ds_root != inp_root ||
+                l.deepstack_add->nb[1] != out.input_embd->nb[1] ||
+                ds_off + row_bytes > l.deepstack_add->nb[1]) {
+                return false;
+            }
+            if (!inp_is_right_zero_pad || ds_off < row_bytes) {
+                all_zero_padded = false;
+            }
+        }
+        out.deepstack_zero_padded = out.has_deepstack && all_zero_padded;
+    }
 
     if (prune_before_rev_idx >= 0) {
         out.prune_before_layer = static_cast<int32_t>(out.layers.size()) - 1 - prune_before_rev_idx;
@@ -4425,7 +4496,7 @@ bool LlmMatcher::match() {
     }
 
     // Detect fused input GET_ROWS(tok_embd, inp_tokens) [* optional scale] [-> optional weightless embd_norm]
-    {
+    if (!out.has_deepstack) {
         const ggml_tensor* emb_node = unwrap_single_view(out.input_embd);
         if (emb_node && emb_node->op == GGML_OP_RMS_NORM && emb_node->src[0]) {
             out.has_embd_norm = true;
@@ -4532,7 +4603,9 @@ bool LlmMatcher::match() {
                     (out.has_gated_ple ? 16ULL : 0ULL) | (out.prune_ids ? 32ULL : 0ULL) |
                     (out.inp_prune_keep ? 64ULL : 0ULL) | (out.has_shortconv ? 128ULL : 0ULL) |
                     (out.has_parallel_dense_moe ? 256ULL : 0ULL) | (out.has_embd_norm ? 512ULL : 0ULL) |
-                    (out.has_linear_hc ? 1024ULL : 0ULL));
+                    (out.has_linear_hc ? 1024ULL : 0ULL) |
+                    (out.has_deepstack ? 2048ULL : 0ULL) |
+                    (out.deepstack_zero_padded ? 4096ULL : 0ULL));
     hash_combine(h, out.has_embd_norm ? f32_hash_bits(out.embd_norm_eps) : 0ULL);
     hash_combine(h, f32_hash_bits(out.logit_scale));
     hash_combine(h, static_cast<uint64_t>(out.gated_ple_dim));
@@ -4556,7 +4629,8 @@ bool LlmMatcher::match() {
                         (l.is_linear_hc ? (1ULL << 20) : 0ULL) | (l.has_ffn ? 0ULL : (1ULL << 21)) |
                         (l.is_gdp ? (1ULL << 22) : 0ULL) | (l.direct_idx.active ? (1ULL << 23) : 0ULL) |
                         (l.direct_idx.sparse_active ? (1ULL << 24) : 0ULL) |
-                        (l.ffn_is_non_gated_relu_sqr ? (1ULL << 25) : 0ULL));
+                        (l.ffn_is_non_gated_relu_sqr ? (1ULL << 25) : 0ULL) |
+                        (l.deepstack_add ? (1ULL << 26) : 0ULL));
         hash_combine(h, static_cast<uint64_t>(l.head_dim));
         hash_combine(h, static_cast<uint64_t>(l.n_kv_heads));
         hash_combine(h, static_cast<uint64_t>(l.ffn_size));
@@ -5037,6 +5111,23 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out, int
 
         rev_layers.push_back(blk);
         cur = unwrap_single_view(prev_inpL);
+        // Stop this ViT stack at any multi-branch layer output (e.g. intermediate feature taps
+        // consumed by side-branch mergers in addition to the next block's ln1 + residual ADD)
+        // so segmented vision planning cleanly splits around branch points without dropping layers.
+        if (cur && cur->op == GGML_OP_ADD) {
+            int ext_uses = 0;
+            for (int u = 0; u < n_nodes; ++u) {
+                const ggml_tensor* un = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), u);
+                if (!un) continue;
+                for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                    if (un->src[s] == cur) {
+                        ++ext_uses;
+                        break;
+                    }
+                }
+            }
+            if (ext_uses > 2) break;
+        }
     }
 
     if (rev_layers.empty()) return false;
@@ -5413,26 +5504,54 @@ bool plan_vision_graph_segments(const ggml_cgraph* cgraph, std::vector<VisionGra
             if (!match_linear(unwrap_single_view(act->src[0]), w1, b1, x1) || !is_vit_w_type(w1->type)) {
                 return false;
             }
-            const ggml_tensor* inp = unwrap_single_view(x1);
+            const ggml_tensor* inp_shaped = x1;
             const ggml_tensor *lx = nullptr, *lw = nullptr, *lb = nullptr;
             float leps = 1e-6f;
-            if (match_layernorm_affine(inp, lx, lw, lb, leps)) {
-                inp = unwrap_single_view(lx);
+            if (match_layernorm_affine(unwrap_single_view(x1), lx, lw, lb, leps)) {
+                inp_shaped = lx;
             } else {
                 lw = lb = nullptr;
             }
-            if (!inp || inp->type != GGML_TYPE_F32) return false;
-            const uint32_t M = static_cast<uint32_t>(inp->ne[1]);
+            if (!inp_shaped || inp_shaped->type != GGML_TYPE_F32 || !ggml_is_contiguous(inp_shaped)) {
+                return false;
+            }
+            if (!ggml_is_contiguous(root)) return false;
+            if ((lw && lw->type != GGML_TYPE_F32) || (lb && lb->type != GGML_TYPE_F32) ||
+                (b1 && b1->type != GGML_TYPE_F32) || (b2 && b2->type != GGML_TYPE_F32)) {
+                return false;
+            }
             const uint32_t in_dim = static_cast<uint32_t>(w1->ne[0]);
             const uint32_t hid_dim = static_cast<uint32_t>(w1->ne[1]);
             const uint32_t out_dim = static_cast<uint32_t>(w2->ne[1]);
-            if (M == 0 || in_dim == 0 || hid_dim == 0 || out_dim == 0 ||
+            if (in_dim == 0 || hid_dim == 0 || out_dim == 0 ||
                 (in_dim % 16u) != 0 || (hid_dim % 16u) != 0 || (out_dim % 16u) != 0) {
                 return false;
             }
+            if (static_cast<uint32_t>(inp_shaped->ne[0]) != in_dim) return false;
+            const int64_t in_elems = ggml_nelements(inp_shaped);
+            if (in_elems <= 0 || (in_elems % static_cast<int64_t>(in_dim)) != 0) return false;
+            const uint32_t M = static_cast<uint32_t>(in_elems / static_cast<int64_t>(in_dim));
+            if (static_cast<uint32_t>(root->ne[0]) != out_dim ||
+                ggml_nelements(root) != static_cast<int64_t>(M) * static_cast<int64_t>(out_dim)) {
+                return false;
+            }
+            // Only unwrap layout-preserving zero-offset RESHAPE/VIEW (never PERMUTE/TRANSPOSE)
+            // so the flat [M, in_dim] elements read from inp match inp_shaped identically.
+            const ggml_tensor* inp = inp_shaped;
+            while (inp != nullptr &&
+                   (inp->op == GGML_OP_RESHAPE ||
+                    (inp->op == GGML_OP_VIEW && inp->view_offs == 0))) {
+                const ggml_tensor* prev = inp->src[0] ? inp->src[0] : inp->view_src;
+                if (!prev || prev->type != GGML_TYPE_F32 || !ggml_is_contiguous(prev) ||
+                    ggml_nelements(prev) != in_elems) {
+                    break;
+                }
+                inp = prev;
+            }
             if (lw && (in_dim % 64u) != 0) return false;
-            if (res_cand && (static_cast<uint32_t>(res_cand->ne[0]) != out_dim ||
-                             static_cast<uint32_t>(res_cand->ne[1]) != M ||
+            if (res_cand && (!ggml_is_contiguous(res_cand) ||
+                             static_cast<uint32_t>(res_cand->ne[0]) != out_dim ||
+                             ggml_nelements(res_cand) != static_cast<int64_t>(M) * static_cast<int64_t>(out_dim) ||
                              res_cand->type != GGML_TYPE_F32)) {
                 return false;
             }

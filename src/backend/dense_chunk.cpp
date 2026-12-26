@@ -36,6 +36,7 @@ void DenseRequest::write_chunk_hidden_contiguous(const CachedLlmPlan* plan, uint
                                   chunk_bytes, plan->neuron_layout.hidden);
         }
     }
+    write_deepstack_rows(plan, nullptr, c0, cur_M);
 }
 
 void DenseRequest::write_chunk_hidden_gathered(const CachedLlmPlan* plan, const std::vector<uint32_t>& tok_list) {
@@ -79,6 +80,50 @@ void DenseRequest::write_chunk_hidden_gathered(const CachedLlmPlan* plan, const 
             }
         }
         ctx.neuron_ion.upload(chunk_bf16_in.data(), chunk_bytes, plan->neuron_layout.hidden);
+    }
+    write_deepstack_rows(plan, &tok_list, 0u, cur_M);
+}
+
+void DenseRequest::write_deepstack_rows(const CachedLlmPlan* plan, const std::vector<uint32_t>* tok_list,
+                                        uint32_t c0, uint32_t cur_M) {
+    if (!g.has_deepstack || g.deepstack_zero_padded || batch.input.deepstack_bf16.empty() || cur_M == 0) return;
+    const size_t n_ds = batch.input.deepstack_bf16.size();
+    const size_t row_bytes = static_cast<size_t>(g.hidden_size) * sizeof(uint16_t);
+    const size_t chunk_bytes = static_cast<size_t>(cur_M) * row_bytes;
+    const uint64_t ds_layer_stride = align_up_sz(chunk_bytes, 4096u);
+    if (plan->neuron_layout.total_bytes < n_ds * ds_layer_stride) return;
+    const uint64_t ds_base_off = plan->neuron_layout.total_bytes - n_ds * ds_layer_stride;
+    uint8_t* mapped_neuron = ctx.opt_mmap_ion ? static_cast<uint8_t*>(ctx.neuron_ion.map()) : nullptr;
+    for (size_t k = 0; k < n_ds; ++k) {
+        const auto& src = batch.input.deepstack_bf16[k];
+        const uint64_t dst_off = ds_base_off + k * ds_layer_stride;
+        if (!tok_list) {
+            const uint16_t* src_p = src.data() + static_cast<size_t>(c0) * g.hidden_size;
+            if (mapped_neuron) {
+                std::memcpy(mapped_neuron + dst_off, src_p, chunk_bytes);
+                ctx.neuron_ion.flush(static_cast<size_t>(dst_off), chunk_bytes);
+            } else {
+                ctx.neuron_ion.upload(src_p, chunk_bytes, static_cast<size_t>(dst_off));
+            }
+        } else {
+            if (mapped_neuron) {
+                uint8_t* dst_p = mapped_neuron + dst_off;
+                for (uint32_t idx = 0; idx < cur_M; ++idx) {
+                    std::memcpy(dst_p + static_cast<size_t>(idx) * row_bytes,
+                                src.data() + static_cast<size_t>((*tok_list)[idx]) * g.hidden_size,
+                                row_bytes);
+                }
+                ctx.neuron_ion.flush(static_cast<size_t>(dst_off), chunk_bytes);
+            } else {
+                std::vector<uint16_t> gathered(static_cast<size_t>(cur_M) * g.hidden_size);
+                for (uint32_t idx = 0; idx < cur_M; ++idx) {
+                    std::memcpy(gathered.data() + static_cast<size_t>(idx) * g.hidden_size,
+                                src.data() + static_cast<size_t>((*tok_list)[idx]) * g.hidden_size,
+                                row_bytes);
+                }
+                ctx.neuron_ion.upload(gathered.data(), chunk_bytes, static_cast<size_t>(dst_off));
+            }
+        }
     }
 }
 
