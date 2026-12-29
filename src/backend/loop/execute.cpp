@@ -33,9 +33,6 @@ constexpr uint8_t kTagAux = 13u;
 constexpr uint8_t kTagConvState = 14u;
 constexpr std::array<uint8_t, 4> kKvReadTags = {5u, 6u, 7u, 8u};
 constexpr std::array<uint8_t, 4> kKvWriteTags = {16u, 17u, 18u, 19u};
-// 100% disjoint from fixed tags {4,10,11,12,13,14}, read tags {5..8}, and WeightTagTable {9,21..27}.
-constexpr std::array<uint8_t, RelBiasFaConfig::kMaxTagStreams> kCbKvWriteTags = {
-    16u, 17u, 18u, 19u, 20u, 28u, 29u, 30u};
 
 inline uint64_t mix_hash(uint64_t h, uint64_t v) noexcept {
     h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
@@ -621,8 +618,8 @@ struct CbVisitTags {
     uint8_t read_v_tag = 5;
     std::array<uint8_t, RelBiasFaConfig::kMaxTagStreams> read_k_tags = {5, 5, 5, 5, 5, 5, 5, 5};
     std::array<uint8_t, RelBiasFaConfig::kMaxTagStreams> read_v_tags = {5, 5, 5, 5, 5, 5, 5, 5};
-    std::array<uint8_t, RelBiasFaConfig::kMaxTagStreams> write_k_tags = kCbKvWriteTags;
-    std::array<uint8_t, RelBiasFaConfig::kMaxTagStreams> write_v_tags = kCbKvWriteTags;
+    std::array<uint8_t, RelBiasFaConfig::kMaxTagStreams> write_k_tags{};
+    std::array<uint8_t, RelBiasFaConfig::kMaxTagStreams> write_v_tags{};
     std::array<uint32_t, RelBiasFaConfig::kMaxTagStreams> write_sub256 = {};
     uint64_t sub256_hash = 0;
     uint64_t tags_hash = 0;
@@ -1822,11 +1819,15 @@ ggml_status execute_matched_loop_graph(BackendContext& ctx, const MatchedLoopGra
                 if (tg < 32u) wtable_used[tg] = true;
             }
         }
-        // Pool of free tags outside fixed {4,10,11,12,13,14}, write {16..20,28..30}, and wtable
+        // Pool of hardware-legal free tags (< 30) outside Part A fixed {4,10,11,13,14} and wtable.
+        // Tag 12 (kTagLogitsOut) is unused in Part A and reclaimed here so M=8 separate K/V fits within 1..29.
         std::vector<uint8_t> extra_tags;
-        for (uint8_t t : {uint8_t{5}, uint8_t{6}, uint8_t{7}, uint8_t{8}, uint8_t{15},
-                          uint8_t{21}, uint8_t{22}, uint8_t{23}, uint8_t{24},
-                          uint8_t{25}, uint8_t{26}, uint8_t{27}}) {
+        for (uint8_t t : {uint8_t{16}, uint8_t{17}, uint8_t{18}, uint8_t{19},
+                          uint8_t{20}, uint8_t{28}, uint8_t{29}, uint8_t{15},
+                          uint8_t{12}, uint8_t{5},  uint8_t{6},  uint8_t{7},
+                          uint8_t{8},  uint8_t{9},  uint8_t{21}, uint8_t{22},
+                          uint8_t{23}, uint8_t{24}, uint8_t{25}, uint8_t{26},
+                          uint8_t{27}}) {
             if (!wtable_used[t]) extra_tags.push_back(t);
         }
 
@@ -1881,7 +1882,7 @@ ggml_status execute_matched_loop_graph(BackendContext& ctx, const MatchedLoopGra
             }
 
             for (uint32_t m = 0; m < M; ++m) {
-                ct.write_k_tags[m] = kCbKvWriteTags[m];
+                if (!take_extra(ct.write_k_tags[m])) { use_cb_decode = false; break; }
                 if (shared_kv_buf) {
                     ct.write_v_tags[m] = ct.write_k_tags[m];
                 } else {
@@ -2427,12 +2428,13 @@ ggml_status execute_matched_loop_graph(BackendContext& ctx, const MatchedLoopGra
                 write_ion(ctx.rope_mask_ion, route_mat.data(), route_mat.size() * sizeof(float),
                           static_cast<size_t>(cb_route_mat_dyn_off), ctx.opt_mmap_ion);
 
-                // Shift layer-specific bases onto dedicated tags (22..25, 14) so ALL visits with
-                // identical topology share ONE cached StaticProgram per (U_cap, out_slot)!
-                constexpr uint8_t kTagCbGuW = 22u;
-                constexpr uint8_t kTagCbDnW = 23u;
-                constexpr uint8_t kTagCbGuSc = 24u;
-                constexpr uint8_t kTagCbConvW = 25u;
+                // Shift layer-specific bases onto dedicated tags (16..19) that are 100% disjoint from
+                // fixed runtime tags {4,10,11,12,13,14} and WeightTagTable {9,21..27} (including when
+                // output_head is fused into the final visit Part B), so all visits share ONE template!
+                constexpr uint8_t kTagCbGuW = 16u;
+                constexpr uint8_t kTagCbDnW = 17u;
+                constexpr uint8_t kTagCbGuSc = 18u;
+                constexpr uint8_t kTagCbConvW = 19u;
 
                 const uint64_t gu_shift = gum.moe_sliced.w0_base & ~255ULL;
                 const uint64_t dn_shift = dnm.moe_sliced.w0_base & ~255ULL;
