@@ -2445,9 +2445,9 @@ TEST_CASE(g3_emu_gdn_batched_recurrence_matches_every_slot) {
 
 TEST_CASE(g3_emu_gdn_prefill_fused_stage5_and_1pass_conv_parity) {
     DetRng rng(0x51A5E501ULL);
-    // 1. Fused GDN Stage 5 (RMSNormGated * SiLU(z) inside Stage 4 WY recurrence) at M=64, D=128
-    {
-        const uint32_t M = 64u, nk = 4u, nv = 8u, D = 128u, ck = 4u;
+    // Cover the last lane, a partial lane group, and a partial WY block.
+    for (uint32_t M : {64u, 79u}) {
+        const uint32_t nk = 4u, nv = M == 64u ? 8u : 12u, D = 128u, ck = 4u;
         const uint32_t key_dim = nk * D, val_dim = nv * D, conv_dim = 2u * key_dim + val_dim;
         auto qkv_bf16 = f32_vec_to_bf16(make_rand_f32(rng, M * conv_dim, -0.3f, 0.3f));
         auto z_bf16 = f32_vec_to_bf16(make_rand_f32(rng, M * val_dim, -0.6f, 0.6f));
@@ -2505,13 +2505,36 @@ TEST_CASE(g3_emu_gdn_prefill_fused_stage5_and_1pass_conv_parity) {
             emu.write_region(gc.tag_rec_state, 0, rec_state.data(), rec_state.size() * 4u);
             ASSERT_TRUE(emu.execute(cmd, true).ok);
 
+            // Check all four convolution taps against the unshifted input.
+            // The first three history rows make the same BF16 round trip
+            // as the staged projection. V is stored head-major without L2 norm.
+            const auto input = bf16_vec_to_f32(qkv_bf16);
+            const auto history = bf16_vec_to_f32(f32_vec_to_bf16(conv_state));
+            std::vector<float> values(M * val_dim);
+            emu.read_region(gc.tag_act, gc.offset_qkv_act + 2ull * key_dim * M * sizeof(float),
+                            values.data(), values.size() * sizeof(float));
+            for (uint32_t t = 0; t < M; ++t) {
+                for (uint32_t i = 0; i < val_dim; ++i) {
+                    const uint32_t ch = 2u * key_dim + i;
+                    float sum = 0;
+                    for (uint32_t tap = 0; tap < ck; ++tap) {
+                        const auto row = t + tap;
+                        const float x = row < 3 ? history[(row + 1u) * conv_dim + ch]
+                                                : input[(row - 3u) * conv_dim + ch];
+                        sum += x * conv_w[tap * conv_dim + ch];
+                    }
+                    const auto at = (i / D * M + t) * D + i % D;
+                    ASSERT_TRUE(std::fabs(values[at] - sum / (1.0f + std::exp(-sum))) < 1e-5f);
+                }
+            }
+
             std::vector<uint16_t> out(M * val_dim);
             emu.read_region(gc.tag_act, gc.offset_out, out.data(), out.size() * 2u);
             return out;
         };
 
-        const auto out_fused = run_gdn(/*no_fuse_out=*/false);
-        const auto out_split = run_gdn(/*no_fuse_out=*/true);
+        const auto out_fused = run_gdn(/*do_fuse=*/true);
+        const auto out_split = run_gdn(/*do_fuse=*/false);
         ASSERT_EQ(std::memcmp(out_fused.data(), out_split.data(), out_fused.size() * sizeof(uint16_t)), 0);
     }
 
