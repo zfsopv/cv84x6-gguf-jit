@@ -1196,6 +1196,12 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
         }).size() == 1u));
         const bool use_256_bucket = single_contig_A && single_contig_B && !b0.has_kv_rows && st0.gdn_n_seqs == 1u;
         const uint32_t kv_bucket = choose_kv_bucket(max_col + 1u, b0.max_seq, use_256_bucket);
+        // Paired chunks share one command image and a bucket, so only a
+        // standalone, contiguous suffix can use the compact diagonal mask.
+        const bool causal = !has_B && A.contiguous && use_256_bucket && !st0.gdn_is_replay &&
+                            detail::causal_suffix(cur_M, sc0.host_kidxs_buf[A.c0], kv_bucket,
+                                b0.has_kq_mask ? sc0.host_mask_f16.data() + size_t(A.c0) * b0.mask_cols : nullptr,
+                                b0.mask_cols);
 
         uint64_t plan_key = g.structural_hash ^
                             (static_cast<uint64_t>(cur_M) << 32) ^
@@ -1204,6 +1210,7 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
                             (static_cast<uint64_t>(ffn_only ? 1u : 0u) << 50) ^
                             (static_cast<uint64_t>(equal_ms ? 1u : 0u) << 51) ^
                             (static_cast<uint64_t>(use_c2c_pp ? 1u : 0u) << 52) ^
+                            (static_cast<uint64_t>(causal) << 53) ^
                             0x54505050ULL;
         const bool first = A.tok_list.front() == 0u;
         const bool last = A.tok_list.back() + 1u == g.M;
@@ -1222,6 +1229,7 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
                 pcfg.M = cur_M;
                 pcfg.kv_bucket = kv_bucket;
                 pcfg.max_seq = rs[r].batch.max_seq;
+                pcfg.fa_causal_suffix = causal;
                 pcfg.fuse_head = false;
                 for (uint32_t s = 0; s < GqaAttentionConfig::kMaxTagStreams; ++s) {
                     pcfg.fa_kv_write_sub256_offs[s] = kv_w_sub256[s];
