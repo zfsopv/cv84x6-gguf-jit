@@ -992,11 +992,11 @@ TEST_CASE(g3_emu_gqa_attention_cb_vnorm_gate_and_kv_share) {
     }
 }
 
-TEST_CASE(g3_emu_gdn_core_decode_and_multislot_cb) {
-    DetRng rng(0x369CF2581470ULL);
-    const uint32_t nk = 4, nv = 8, D = 128, ck = 4;
+static void check_multislot_gdn(DetRng& rng, uint32_t cores, uint32_t nk, uint32_t nv,
+                                uint32_t n_seqs, bool bf16) {
+    const uint32_t D = 128, ck = 4;
     const uint32_t key_dim = nk * D, val_dim = nv * D, conv_dim = 2u * key_dim + val_dim;
-    const uint32_t n_seqs = 2, M = n_seqs; // CB B=2 decode!
+    const uint32_t M = n_seqs;
 
     auto qkv_bf16 = f32_vec_to_bf16(make_rand_f32(rng, M * conv_dim, -0.4f, 0.4f));
     auto z_bf16 = f32_vec_to_bf16(make_rand_f32(rng, M * val_dim, -0.8f, 0.8f));
@@ -1008,6 +1008,10 @@ TEST_CASE(g3_emu_gdn_core_decode_and_multislot_cb) {
     auto ssm_norm = make_rand_f32(rng, D, 0.7f, 1.3f);
     auto conv_state = make_rand_f32(rng, n_seqs * ck * conv_dim, -0.2f, 0.2f);
     auto rec_state = make_rand_f32(rng, n_seqs * nv * D * D, -0.1f, 0.1f);
+
+    const auto rec_bf = f32_vec_to_bf16(rec_state);
+    if (bf16) rec_state = bf16_vec_to_f32(rec_bf);
+    std::vector<float> ref_rec(rec_state.size());
 
     // Pure FP32 reference for Gated DeltaNet
     auto qkv_f = bf16_vec_to_f32(qkv_bf16);
@@ -1067,6 +1071,7 @@ TEST_CASE(g3_emu_gdn_core_decode_and_multislot_cb) {
                 }
                 o[vi] = static_cast<float>(ov);
             }
+            std::copy(S.begin(), S.end(), ref_rec.begin() + (s * nv + vh) * D * D);
             double ss = 0.0;
             for (uint32_t d = 0; d < D; ++d) ss += static_cast<double>(o[d]) * o[d];
             float rinv = 1.0f / std::sqrt(static_cast<float>(ss / D) + 1e-6f);
@@ -1092,9 +1097,10 @@ TEST_CASE(g3_emu_gdn_core_decode_and_multislot_cb) {
     gc.offset_dt_bias = gc.offset_neg_a + 256u;
     gc.offset_ssm_norm = gc.offset_dt_bias + 256u;
     gc.conv_state_slot_stride = ck * conv_dim * 4u;
-    gc.rec_state_slot_stride = nv * D * D * 4u;
+    gc.rec_state_bf16 = bf16;
+    gc.rec_state_slot_stride = nv * D * D * (bf16 ? 2u : 4u);
 
-    MultiCoreCmdBuffer cmd(CoreTopology{0, 4, true});
+    MultiCoreCmdBuffer cmd(CoreTopology{0, cores, true});
     emit_gdn_core_4core(cmd, gc);
     cmd.finalize();
     ASSERT_TRUE(verify_cmd_buffer(cmd).ok);
@@ -1114,7 +1120,8 @@ TEST_CASE(g3_emu_gdn_core_decode_and_multislot_cb) {
     emu.write_region(gc.tag_weights, gc.offset_dt_bias, dt_bias.data(), dt_bias.size() * 4u);
     emu.write_region(gc.tag_weights, gc.offset_ssm_norm, ssm_norm.data(), ssm_norm.size() * 4u);
     emu.write_region(gc.tag_conv_state, 0, conv_state.data(), conv_state.size() * 4u);
-    emu.write_region(gc.tag_rec_state, 0, rec_state.data(), rec_state.size() * 4u);
+    if (bf16) emu.write_region(gc.tag_rec_state, 0, rec_bf.data(), rec_bf.size() * 2u);
+    else emu.write_region(gc.tag_rec_state, 0, rec_state.data(), rec_state.size() * 4u);
 
     auto er = emu.execute(cmd, true);
     if (!er.ok) std::printf("  [EMU-FAIL] gdn_cb: %s\n", er.error.c_str());
@@ -1123,6 +1130,32 @@ TEST_CASE(g3_emu_gdn_core_decode_and_multislot_cb) {
     std::vector<uint16_t> got(M * val_dim);
     emu.read_region(gc.tag_act, gc.offset_out, got.data(), got.size() * 2u);
     assert_accuracy_ok(ref_out, bf16_vec_to_f32(got), 0.999, "gdn_multislot_cb");
+
+    std::vector<float> history(conv_state.size());
+    emu.read_region(gc.tag_conv_state, 0, history.data(), history.size() * 4u);
+    for (size_t s = 0; s < n_seqs; ++s) {
+        const size_t off = s * ck * conv_dim;
+        for (size_t i = conv_dim; i < (ck - 1u) * conv_dim; ++i)
+            ASSERT_EQ(history[off + i], conv_state[off + i + conv_dim]);
+        for (size_t i = 0; i < conv_dim; ++i)
+            ASSERT_EQ(history[off + (ck - 1u) * conv_dim + i], qkv_f[s * conv_dim + i]);
+    }
+    if (bf16) {
+        std::vector<uint16_t> state(rec_bf.size());
+        emu.read_region(gc.tag_rec_state, 0, state.data(), state.size() * 2u);
+        rec_state = bf16_vec_to_f32(state);
+    } else {
+        emu.read_region(gc.tag_rec_state, 0, rec_state.data(), rec_state.size() * 4u);
+    }
+    assert_accuracy_ok(ref_rec, rec_state, 0.9995, "gdn_multislot_states");
+}
+
+TEST_CASE(g3_emu_gdn_core_decode_and_multislot_cb) {
+    DetRng rng(0x369CF2581470ULL);
+    const uint32_t D = 128, ck = 4;
+    check_multislot_gdn(rng, 4, 4, 8, 2, false);
+    check_multislot_gdn(rng, 2, 4, 12, 5, true);
+    check_multislot_gdn(rng, 1, 2, 2, 3, false);
 
     // Also verify M=1, n_seqs=1 LMEM-fused vectorized path across both 1-chip (nk=16,nv=32)
     // and TP=2 (nk=8,nv=16) topologies, checking output + updated conv_state[1..3] + rec_state!
