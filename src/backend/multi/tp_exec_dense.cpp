@@ -248,8 +248,12 @@ TpDenseRankPlan build_tp_dense_rank_plan(BackendContext& sc,
         // Decode (M <= 8): single-launch fused all-layers + OutputHead with in-graph C2C AllReduce.
         // Prefill (M > 8): layer-chunked C2C segments bounded by layer count & 20-bit cmd_id watermark.
         const int env_chunk_layers = env_int("CV84X6_C2C_PREFILL_CHUNK_LAYERS", 0);
+        // Reuse GDN spans across changing KV windows. For a single stream
+        // amortize the extra launches only on chunks preceding the output.
+        // Keep the complete last layer for later cache hits that need logits.
+        const bool reuse_spans = pcfg.fa_n_streams == 1 ? pcfg.state_only_last : pcfg.fa_per_stream_kv_read;
         if (recurrent && env_chunk_layers <= 0 && n_ranks == 2 && !ffn_only && !include_head &&
-            pcfg.M >= 128 && pcfg.fa_n_streams > 1 && pcfg.fa_per_stream_kv_read &&
+            pcfg.M >= 128 && reuse_spans &&
             pcfg.fa_n_streams == pcfg.gdn_n_seqs && !pcfg.gdn_is_replay && gdn_nk &&
             !env_flag("CV84X6_NO_TP_LAYER_REBASE") &&
             std::none_of(sg.layers.begin(), sg.layers.end(), [](const auto& l) {
