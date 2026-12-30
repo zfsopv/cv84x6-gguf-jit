@@ -2317,7 +2317,8 @@ TEST_CASE(g3_emu_mxfp4_matmul_and_swiglu_exact) {
 
 TEST_CASE(g3_emu_gdn_batched_recurrence_matches_every_slot) {
     auto compare = [](uint32_t cores, uint32_t d, uint32_t ratio, uint32_t tokens,
-                      uint32_t slots, bool bf16, bool expect_grouped) {
+                      uint32_t slots, bool bf16, bool expect_grouped,
+                      int accepted = -1, bool keep = false) {
         const uint32_t nk = 2u * cores, nv = nk * ratio;
         const uint32_t m = slots * tokens, conv = (2u * nk + nv) * d, val = nv * d;
         const auto nl = plan_neuron_layout(m, 256, 256, 4, 4, 64, false, nk, nv, d);
@@ -2342,10 +2343,22 @@ TEST_CASE(g3_emu_gdn_batched_recurrence_matches_every_slot) {
         gc.offset_neg_a = align_up_sz(gc.conv_kernel * conv * 4u, 256u);
         gc.offset_dt_bias = gc.offset_neg_a + 256u;
         gc.offset_ssm_norm = gc.offset_dt_bias + 256u;
-        gc.conv_state_slot_stride = gc.conv_kernel * conv * 4u + 256u;
+        gc.gdn_is_replay = accepted >= 0;
+        gc.gdn_replay_keep = keep;
+        const uint32_t pending = gc.gdn_is_replay ? 8u : 0u;
+        gc.gdn_replay_n_pend = pending;
+        gc.spk_slot_stride = pending * nk * d * 4u;
+        gc.spv_slot_stride = pending * val * 4u;
+        gc.spgb_slot_stride = pending * nv * 8u;
+        for (uint32_t s = 0; s < slots && gc.gdn_is_replay; ++s) {
+            gc.gdn_replay_n_rep[s] = (static_cast<uint32_t>(accepted) + s) % (pending + 1u);
+        }
+        const uint32_t hist = gc.gdn_is_replay ? 3u + pending : gc.conv_kernel;
+        gc.conv_state_slot_stride = hist * conv * 4u + 256u;
         gc.rec_state_slot_stride = nv * d * d * (bf16 ? 2u : 4u) + 256u;
         auto run = [&](bool grouped, size_t& commands) {
-            const char* opt = tokens <= 32 ? "CV84X6_NO_GDN_SERIAL_BATCH" : "CV84X6_NO_GDN_PREFILL_BATCH";
+            const char* opt = gc.gdn_is_replay ? "CV84X6_NO_GDN_REPLAY_BATCH" :
+                              tokens <= 32 ? "CV84X6_NO_GDN_SERIAL_BATCH" : "CV84X6_NO_GDN_PREFILL_BATCH";
             if (!grouped) setenv(opt, "1", 1);
             MultiCoreCmdBuffer cmd(cores, 0);
             const auto peak = emit_gdn_core_4core(cmd, gc);
@@ -2376,8 +2389,18 @@ TEST_CASE(g3_emu_gdn_batched_recurrence_matches_every_slot) {
             fill(gc.tag_weights, gc.offset_neg_a, nv, false, -0.35f, -0.05f);
             fill(gc.tag_weights, gc.offset_dt_bias, nv, false, -0.15f, 0.15f);
             fill(gc.tag_weights, gc.offset_ssm_norm, d, false, 0.7f, 1.3f);
+            const std::pair<uint8_t, uint64_t> extra[] = {
+                {gc.tag_replay_spk, slots * gc.spk_slot_stride},
+                {gc.tag_replay_spv, slots * gc.spv_slot_stride},
+                {gc.tag_replay_spgb, slots * gc.spgb_slot_stride},
+            };
+            for (const auto& [tag, size] : extra) {
+                if (!size) continue;
+                emu.alloc_region(tag, size);
+                fill(tag, 0, size / 4, false, -0.2f, 0.2f);
+            }
             for (uint32_t i = 0; i < slots; ++i) {
-                fill(gc.tag_conv_state, i * gc.conv_state_slot_stride, gc.conv_kernel * conv, false, -0.15f, 0.15f);
+                fill(gc.tag_conv_state, i * gc.conv_state_slot_stride, hist * conv, false, -0.15f, 0.15f);
                 fill(gc.tag_rec_state, i * gc.rec_state_slot_stride, nv * d * d, bf16, -0.05f, 0.05f);
             }
             ASSERT_TRUE(emu.execute(cmd, true).ok);
@@ -2388,6 +2411,12 @@ TEST_CASE(g3_emu_gdn_batched_recurrence_matches_every_slot) {
             emu.read_region(gc.tag_conv_state, 0, result.data() + conv_off, slots * gc.conv_state_slot_stride);
             emu.read_region(gc.tag_act, gc.offset_out, result.data(), out_bytes);
             emu.read_region(gc.tag_rec_state, 0, result.data() + out_bytes, slots * gc.rec_state_slot_stride);
+            for (const auto& [tag, size] : extra) {
+                if (!size) continue;
+                const size_t pos = result.size();
+                result.resize(pos + size);
+                emu.read_region(tag, 0, result.data() + pos, size);
+            }
             return result;
         };
         size_t before = 0, after = 0;
@@ -2405,6 +2434,13 @@ TEST_CASE(g3_emu_gdn_batched_recurrence_matches_every_slot) {
     compare(2, 128, 3, 64, 4, true, true);
     compare(1, 128, 2, 128, 3, false, true);
     compare(1, 64, 1, 65, 2, true, false);
+    // Verify, accept a prefix longer than the next packet, reject all and
+    // commit without keeping another speculative packet.
+    compare(1, 64, 2, 4, 3, false, true, 1, true);
+    compare(2, 128, 3, 1, 1, true, true, 5, true);
+    compare(1, 64, 1, 3, 1, true, true, 0, true);
+    compare(1, 128, 3, 5, 1, true, true, 8, false);
+    compare(2, 128, 2, 4, 2, true, true, 2, true);
 }
 
 TEST_CASE(g3_emu_gdn_prefill_fused_stage5_and_1pass_conv_parity) {
