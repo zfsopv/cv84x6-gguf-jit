@@ -2315,7 +2315,7 @@ TEST_CASE(g3_emu_mxfp4_matmul_and_swiglu_exact) {
     }
 }
 
-TEST_CASE(g3_emu_gdn_serial_grouped_recurrence_matches_every_slot) {
+TEST_CASE(g3_emu_gdn_batched_recurrence_matches_every_slot) {
     auto compare = [](uint32_t cores, uint32_t d, uint32_t ratio, uint32_t tokens,
                       uint32_t slots, bool bf16, bool expect_grouped) {
         const uint32_t nk = 2u * cores, nv = nk * ratio;
@@ -2338,16 +2338,18 @@ TEST_CASE(g3_emu_gdn_serial_grouped_recurrence_matches_every_slot) {
         gc.offset_gb_buf = nl.gdn_gb_buf;
         gc.offset_o_buf = nl.gdn_o_buf;
         gc.offset_out = nl.attn_out;
+        gc.offset_wy_const = nl.gdn_wy_const;
         gc.offset_neg_a = align_up_sz(gc.conv_kernel * conv * 4u, 256u);
         gc.offset_dt_bias = gc.offset_neg_a + 256u;
         gc.offset_ssm_norm = gc.offset_dt_bias + 256u;
         gc.conv_state_slot_stride = gc.conv_kernel * conv * 4u + 256u;
         gc.rec_state_slot_stride = nv * d * d * (bf16 ? 2u : 4u) + 256u;
         auto run = [&](bool grouped, size_t& commands) {
-            if (!grouped) setenv("CV84X6_NO_GDN_SERIAL_BATCH", "1", 1);
+            const char* opt = tokens <= 32 ? "CV84X6_NO_GDN_SERIAL_BATCH" : "CV84X6_NO_GDN_PREFILL_BATCH";
+            if (!grouped) setenv(opt, "1", 1);
             MultiCoreCmdBuffer cmd(cores, 0);
             const auto peak = emit_gdn_core_4core(cmd, gc);
-            unsetenv("CV84X6_NO_GDN_SERIAL_BATCH");
+            unsetenv(opt);
             cmd.finalize();
             ASSERT_TRUE(peak <= kLaneSize);
             ASSERT_TRUE(verify_cmd_buffer(cmd).ok);
@@ -2358,6 +2360,9 @@ TEST_CASE(g3_emu_gdn_serial_grouped_recurrence_matches_every_slot) {
             emu.alloc_region(gc.tag_weights, gc.offset_ssm_norm + d * 4u);
             emu.alloc_region(gc.tag_conv_state, slots * gc.conv_state_slot_stride);
             emu.alloc_region(gc.tag_rec_state, slots * gc.rec_state_slot_stride);
+            std::vector<uint8_t> masks;
+            fill_gdn_wy_constants(masks);
+            emu.write_region(gc.tag_act, gc.offset_wy_const, masks.data(), masks.size());
             auto fill = [&](uint8_t tag, uint64_t off, size_t n, bool half, float lo, float hi) {
                 auto data = make_rand_f32(rng, n, lo, hi);
                 if (half) emu.write_region(tag, off, f32_vec_to_bf16(data).data(), n * 2u);
@@ -2378,7 +2383,9 @@ TEST_CASE(g3_emu_gdn_serial_grouped_recurrence_matches_every_slot) {
             ASSERT_TRUE(emu.execute(cmd, true).ok);
             // Include the poisoned padding between slots to catch an incorrect DDR pitch.
             const size_t out_bytes = m * val * 2u;
-            std::vector<uint8_t> result(out_bytes + slots * gc.rec_state_slot_stride);
+            const size_t conv_off = out_bytes + slots * gc.rec_state_slot_stride;
+            std::vector<uint8_t> result(conv_off + slots * gc.conv_state_slot_stride);
+            emu.read_region(gc.tag_conv_state, 0, result.data() + conv_off, slots * gc.conv_state_slot_stride);
             emu.read_region(gc.tag_act, gc.offset_out, result.data(), out_bytes);
             emu.read_region(gc.tag_rec_state, 0, result.data() + out_bytes, slots * gc.rec_state_slot_stride);
             return result;
@@ -2394,6 +2401,10 @@ TEST_CASE(g3_emu_gdn_serial_grouped_recurrence_matches_every_slot) {
     compare(4, 128, 3, 32, 1, true, true);
     compare(1, 128, 4, 11, 2, false, true);
     compare(1, 256, 4, 32, 1, true, false);
+    compare(1, 64, 1, 64, 3, false, true);
+    compare(2, 128, 3, 64, 4, true, true);
+    compare(1, 128, 2, 128, 3, false, true);
+    compare(1, 64, 1, 65, 2, true, false);
 }
 
 TEST_CASE(g3_emu_gdn_prefill_fused_stage5_and_1pass_conv_parity) {

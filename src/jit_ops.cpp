@@ -4395,11 +4395,11 @@ struct GdnStages {
     uint32_t peak_lmem = 0;
     bool wy_fused_out = false;
 
-    void convolution();
+    void convolution(uint32_t head_rows);
     void gates();
     void normalize_qk();
     void recurrence();
-    bool try_grouped_recurrence();
+    bool try_grouped_recurrence(bool check_only = false);
     void save_replay();
     void output();
     bool try_fused_decode_m1();
@@ -4432,10 +4432,18 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
     const uint32_t val_dim = cfg.num_v_heads * D;
     const uint32_t conv_dim = 2u * key_dim + val_dim;
 
-    // Multi-sequence prefill (n_seqs > 1 && n_seq_tokens > 1) OR multi-sequence rs_replay:
-    // run each sequence independently with full Chunkwise WY / replay and strict per-slot isolation!
+    GdnStages stages{cmd_buf, cfg, num_cores, n_seq_tokens, D, k_per_core, ratio, key_dim, val_dim, conv_dim};
+    // Whole WY chunks can share masks, gate transforms and the chunk batch.
+    // Convolution still needs a separate history per stream. A partial chunk
+    // would straddle histories, so tails and speculative replay stay separate.
+    // The short path can share the same layout when the grouped step fits.
+    const char* disable_batch = std::getenv("CV84X6_NO_GDN_PREFILL_BATCH");
+    const bool whole_chunks = stages.use_wy && n_seq_tokens % kGdnWyChunkSize == 0u;
+    const bool batch_prefill = cfg.n_seqs > 1u && n_seq_tokens > 1u && !cfg.gdn_is_replay &&
+                               cfg.conv_state_slot_stride && cfg.rec_state_slot_stride &&
+                               !(disable_batch && disable_batch[0] && disable_batch[0] != '0') &&
+                               (whole_chunks || stages.try_grouped_recurrence(/*check_only=*/true));
     if (cfg.n_seqs > 1u && (n_seq_tokens > 1u || cfg.gdn_is_replay)) {
-        uint32_t max_lmem = 0;
         for (uint32_t s = 0; s < cfg.n_seqs; ++s) {
             GdnCoreConfig sub = cfg;
             sub.M = n_seq_tokens;
@@ -4451,6 +4459,13 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
             sub.offset_out = cfg.offset_out + static_cast<uint64_t>(s) * n_seq_tokens * val_dim * 2ULL;
             sub.offset_conv_state = cfg.offset_conv_state + static_cast<uint64_t>(s) * cfg.conv_state_slot_stride;
             sub.offset_rec_state = cfg.offset_rec_state + static_cast<uint64_t>(s) * cfg.rec_state_slot_stride;
+            if (batch_prefill) {
+                sub.offset_qkv_act += static_cast<uint64_t>(s) * n_seq_tokens * D * 4ULL;
+                GdnStages stream{cmd_buf, sub, num_cores, n_seq_tokens, D, k_per_core, ratio, key_dim, val_dim, conv_dim};
+                stream.convolution(cfg.M);
+                stages.peak_lmem = std::max(stages.peak_lmem, stream.peak_lmem);
+                continue;
+            }
             if (cfg.gdn_is_replay) {
                 sub.offset_spk = cfg.offset_spk + static_cast<uint64_t>(s) * cfg.spk_slot_stride;
                 sub.offset_spv = cfg.offset_spv + static_cast<uint64_t>(s) * cfg.spv_slot_stride;
@@ -4458,14 +4473,13 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
                 sub.gdn_replay_n_rep[0] = (s < GqaAttentionConfig::kMaxTagStreams) ? cfg.gdn_replay_n_rep[s] : 0u;
             }
             sub.emit_end_barrier = (s == cfg.n_seqs - 1u) ? cfg.emit_end_barrier : false;
-            max_lmem = std::max(max_lmem, emit_gdn_core_4core(cmd_buf, sub));
+            stages.peak_lmem = std::max(stages.peak_lmem, emit_gdn_core_4core(cmd_buf, sub));
         }
-        return max_lmem;
+        if (!batch_prefill) return stages.peak_lmem;
     }
 
-    GdnStages stages{cmd_buf, cfg, num_cores, n_seq_tokens, D, k_per_core, ratio, key_dim, val_dim, conv_dim};
     if (!stages.try_fused_decode_m1()) {
-        stages.convolution();
+        if (!batch_prefill) stages.convolution(cfg.M);
         stages.gates();
         stages.normalize_qk();
         stages.recurrence();
@@ -4933,7 +4947,7 @@ bool GdnStages::try_fused_decode_m1() {
     return true;
 }
 
-void GdnStages::convolution() {
+void GdnStages::convolution(uint32_t head_rows) {
     // ------------------------------------------------------------------------
     // Stage 1: Depthwise Causal Conv1d (k=4) + persistent conv_state + SiLU
     //   Each core owns its exact Q, K, V channel segments (zero cross-core barrier!)
@@ -5144,7 +5158,7 @@ void GdnStages::convolution() {
                     const uint32_t tb = std::min(t_blk, cfg.M - start);
                     st.emit_dma_tensor(make_l2s_3d_16lane(
                         tb, w_lane, DmaFormat::Fp32, acc[sl], cfg.tag_act,
-                        cfg.offset_qkv_act + (static_cast<uint64_t>(ch) * cfg.M + static_cast<uint64_t>(start) * D) * 4ULL));
+                        cfg.offset_qkv_act + (static_cast<uint64_t>(ch) * head_rows + static_cast<uint64_t>(start) * D) * 4ULL));
                 };
 
                 load_tile(0u, 0u);
@@ -5361,11 +5375,11 @@ void GdnStages::convolution() {
                     auto store = [&](uint32_t start, uint32_t slot) {
                         const auto tm = std::min(tm_cap, cfg.M - start);
                         auto d = make_l2s_2d(tm, D, D, DmaFormat::Fp32, accum[slot], cfg.tag_act,
-                            cfg.offset_qkv_act + (uint64_t(ch) * cfg.M + uint64_t(start) * D) * 4);
+                            cfg.offset_qkv_act + (uint64_t(ch) * head_rows + uint64_t(start) * D) * 4);
                         d.src_nsize = d.dst_nsize = static_cast<uint16_t>(tw / D);
                         d.src_nstride = D;
                         d.src_cstride = tw;
-                        d.dst_nstride = cfg.M * D;
+                        d.dst_nstride = head_rows * D;
                         st.emit_dma_tensor(d);
                     };
                     load(0);
@@ -5610,16 +5624,15 @@ struct DeltaStep {
     }
 };
 
-bool GdnStages::try_grouped_recurrence() {
-    // Multi-stream prefill has already been split into independent sequences.
-    // Each step still consumes the preceding rounded state of this sequence.
-    if (!serial || is_decode || cfg.n_seqs != 1u) return false;
+bool GdnStages::try_grouped_recurrence(bool check_only) {
+    // Each step consumes the preceding rounded state of its own stream.
+    if (!serial || is_decode) return false;
     const char* disable = std::getenv("CV84X6_NO_GDN_SERIAL_BATCH");
     if (disable && *disable && *disable != '0') return false;
 
-    const uint32_t tokens = cfg.M;
+    const uint32_t tokens = n_seq_tokens;
     const uint64_t state_stride = static_cast<uint64_t>(cfg.num_k_heads) * D * D;
-    if (state_stride > UINT32_MAX || static_cast<uint64_t>(key_dim) * tokens > UINT32_MAX ||
+    if (state_stride > UINT32_MAX || static_cast<uint64_t>(key_dim) * cfg.M > UINT32_MAX ||
         ratio > UINT16_MAX / tokens) return false;
     const uint32_t rows = tokens * ratio;
     const uint32_t row = D * sizeof(float);
@@ -5637,6 +5650,7 @@ bool GdnStages::try_grouped_recurrence() {
     const uint32_t eg = alloc(rows, kEuBytes), beta = alloc(rows, kEuBytes);
     const uint32_t io = alloc(rows, row), columns = alloc(rows, col);
     if (bytes > kLaneSize) return false;
+    if (check_only) return true;
     peak_lmem = std::max(peak_lmem, static_cast<uint32_t>(bytes));
 
     // DDR is head-major for V/O and token-major for the two gates. Transpose
@@ -5655,8 +5669,12 @@ bool GdnStages::try_grouped_recurrence() {
     const uint32_t state_buf = cfg.rec_state_bf16 ? bf : step.state;
     for (uint32_t c = 0; c < num_cores; ++c) {
         auto& st = cmd_buf.core(c);
-        for (uint32_t h = c * k_per_core; h < (c + 1u) * k_per_core; ++h) {
-            const uint64_t off = cfg.offset_rec_state + static_cast<uint64_t>(h) * D * D * elem_bytes(fmt);
+        for (uint32_t i = 0; i < k_per_core * cfg.n_seqs; ++i) {
+            const uint32_t slot = i / k_per_core;
+            const uint32_t h = c * k_per_core + i % k_per_core;
+            const uint64_t first = static_cast<uint64_t>(slot) * tokens;
+            const uint64_t off = cfg.offset_rec_state + slot * cfg.rec_state_slot_stride +
+                                 static_cast<uint64_t>(h) * D * D * elem_bytes(fmt);
             auto s = make_s2l_2d(D, D, D, fmt, cfg.tag_rec_state, off, state_buf);
             s.src_nsize = s.dst_nsize = static_cast<uint16_t>(ratio);
             s.src_nstride = static_cast<uint32_t>(state_stride);
@@ -5664,19 +5682,19 @@ bool GdnStages::try_grouped_recurrence() {
             if (cfg.rec_state_bf16) {
                 emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, D, D, step.state, bf, ratio);
             }
-            const uint64_t q_off = cfg.offset_qkv_act + static_cast<uint64_t>(h) * tokens * row;
-            const uint64_t plane = static_cast<uint64_t>(key_dim) * tokens * sizeof(float);
-            load(st, q_off, D, 1u, D * tokens, D);
+            const uint64_t q_off = cfg.offset_qkv_act + (static_cast<uint64_t>(h) * cfg.M + first) * row;
+            const uint64_t plane = static_cast<uint64_t>(key_dim) * cfg.M * sizeof(float);
+            load(st, q_off, D, 1u, D * cfg.M, D);
             emit_lane_bcast(st, TiuPrec::Fp32, D, q, io, tokens);
-            load(st, q_off + plane, D, 1u, D * tokens, D);
+            load(st, q_off + plane, D, 1u, D * cfg.M, D);
             emit_lane_bcast(st, TiuPrec::Fp32, D, k, io, tokens);
-            const uint64_t g_off = cfg.offset_gb_buf + h * sizeof(float);
+            const uint64_t g_off = cfg.offset_gb_buf + (first * cfg.num_v_heads + h) * sizeof(float);
             load(st, g_off, 1u, ratio, cfg.num_k_heads, cfg.num_v_heads);
             emit_lane_bcast(st, TiuPrec::Fp32, 1u, eg, io, rows);
-            load(st, g_off + static_cast<uint64_t>(tokens) * cfg.num_v_heads * sizeof(float),
+            load(st, g_off + static_cast<uint64_t>(cfg.M) * cfg.num_v_heads * sizeof(float),
                  1u, ratio, cfg.num_k_heads, cfg.num_v_heads);
             emit_lane_bcast(st, TiuPrec::Fp32, 1u, beta, io, rows);
-            load(st, q_off + 2u * plane, D, ratio, key_dim * tokens, D);
+            load(st, q_off + 2u * plane, D, ratio, key_dim * cfg.M, D);
             emit_wc_ts_2d(st, TiuPrec::Fp32, D, 1u, columns, io, rows);
             for (uint32_t t = 0; t < tokens; ++t) {
                 const uint32_t v = columns + t * ratio * col;
@@ -5691,12 +5709,12 @@ bool GdnStages::try_grouped_recurrence() {
                 }
             }
             emit_wc_ts_2d(st, TiuPrec::Fp32, 1u, D, io, columns, rows);
-            const uint64_t out = cfg.offset_o_buf + static_cast<uint64_t>(h) * tokens * row;
+            const uint64_t out = cfg.offset_o_buf + (static_cast<uint64_t>(h) * cfg.M + first) * row;
             auto o = make_l2s_2d(1, D, D, DmaFormat::Fp32, io, cfg.tag_act, out);
             o.src_nsize = o.dst_nsize = static_cast<uint16_t>(ratio);
             o.src_hsize = o.dst_hsize = static_cast<uint16_t>(tokens);
             o.src_hstride = ratio * o.src_nstride;
-            o.dst_nstride = key_dim * tokens;
+            o.dst_nstride = key_dim * cfg.M;
             st.emit_dma_tensor(o);
             auto save = make_l2s_2d(D, D, D, fmt, state_buf, cfg.tag_rec_state, off);
             save.src_nsize = save.dst_nsize = static_cast<uint16_t>(ratio);
@@ -5856,10 +5874,13 @@ void GdnStages::recurrence() {
             for (uint32_t kh_l = 0; kh_l < k_per_core; ++kh_l) {
                 const uint32_t kh = c * k_per_core + kh_l;
 
-                // Load persistent S_T[D, D] for all `ratio` V-heads sharing this key-head once!
-                for (uint32_t r = 0; r < ratio; ++r) {
+                auto state_offset = [&](uint32_t r, uint32_t slot) {
                     const uint32_t vh = r * cfg.num_k_heads + kh;
-                    const uint64_t state_off = cfg.offset_rec_state + static_cast<uint64_t>(vh) * head_state_bytes;
+                    return cfg.offset_rec_state + slot * cfg.rec_state_slot_stride +
+                           static_cast<uint64_t>(vh) * head_state_bytes;
+                };
+                auto load_state = [&](uint32_t r, uint32_t slot) {
+                    const auto state_off = state_offset(r, slot);
                     if (cfg.rec_state_bf16) {
                         st.emit_dma_tensor(make_s2l_2d(D, D, D, DmaFormat::Bf16,
                                                        cfg.tag_rec_state, state_off, s_bf),
@@ -5870,6 +5891,24 @@ void GdnStages::recurrence() {
                                                        cfg.tag_rec_state, state_off, s_mat[r]),
                                            PatchRole::Custom, PatchRole::None, cfg.slot_rec_state);
                     }
+                };
+                auto store_state = [&](uint32_t r, uint32_t slot) {
+                    const auto state_off = state_offset(r, slot);
+                    if (cfg.rec_state_bf16) {
+                        emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, D, D, s_bf, s_mat[r]);
+                        st.emit_dma_tensor(make_l2s_2d(D, D, D, DmaFormat::Bf16,
+                                                       s_bf, cfg.tag_rec_state, state_off),
+                                           PatchRole::None, PatchRole::Custom, cfg.slot_rec_state);
+                    } else {
+                        st.emit_dma_tensor(make_l2s_2d(D, D, D, DmaFormat::Fp32,
+                                                       s_mat[r], cfg.tag_rec_state, state_off),
+                                           PatchRole::None, PatchRole::Custom, cfg.slot_rec_state);
+                    }
+                };
+
+                for (uint32_t r = 0; r < ratio; ++r) {
+                    load_state(r, 0);
+                    const uint32_t vh = r * cfg.num_k_heads + kh;
                     // If prefill follows a kept speculative batch (n_rep > 0), replay pending tokens first!
                     if (replay_n_rep > 0u) {
                         // Reuse unused WY LMEM buffers before chunk loop:
@@ -6136,6 +6175,14 @@ void GdnStages::recurrence() {
                                 emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, D, D, s_mat[r], s_mat[r], ds_f);
                                 st.parallel_end();
                             }
+                            // WY factors are local to each chunk. Only S crosses
+                            // chunk boundaries, and never a stream boundary.
+                            const uint32_t end = coff + clen;
+                            if (cfg.n_seqs > 1u && end < cfg.M && end % n_seq_tokens == 0u) {
+                                const uint32_t next = end / n_seq_tokens;
+                                store_state(r, next - 1u);
+                                load_state(r, next);
+                            }
                         }
                         if (do_fuse_out) {
                             store_out_chunk(B - 1u, (B - 1u) & 1u);
@@ -6143,21 +6190,7 @@ void GdnStages::recurrence() {
                     }
                 }
 
-                // Store updated persistent S_T[D, D] back to ION once after all chunks!
-                for (uint32_t r = 0; r < ratio; ++r) {
-                    const uint32_t vh = r * cfg.num_k_heads + kh;
-                    const uint64_t state_off = cfg.offset_rec_state + static_cast<uint64_t>(vh) * head_state_bytes;
-                    if (cfg.rec_state_bf16) {
-                        emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, D, D, s_bf, s_mat[r]);
-                        st.emit_dma_tensor(make_l2s_2d(D, D, D, DmaFormat::Bf16,
-                                                       s_bf, cfg.tag_rec_state, state_off),
-                                           PatchRole::None, PatchRole::Custom, cfg.slot_rec_state);
-                    } else {
-                        st.emit_dma_tensor(make_l2s_2d(D, D, D, DmaFormat::Fp32,
-                                                       s_mat[r], cfg.tag_rec_state, state_off),
-                                           PatchRole::None, PatchRole::Custom, cfg.slot_rec_state);
-                    }
-                }
+                for (uint32_t r = 0; r < ratio; ++r) store_state(r, cfg.n_seqs - 1u);
             }
         }
     } else if (is_decode) {
