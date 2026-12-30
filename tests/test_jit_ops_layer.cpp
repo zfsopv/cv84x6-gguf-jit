@@ -1323,8 +1323,13 @@ TEST_CASE(test_short_gdn_matches_decode_state_round_trips_only_within_bound) {
     for (bool bf16 : {false, true}) {
         ASSERT_EQ(ops(1, false, bf16), ops(1, true, bf16));
         ASSERT_EQ(ops(33, false, bf16), ops(33, true, bf16));
-        ASSERT_EQ(ops(4, true, bf16), ops(4, false, bf16) + (bf16 ? 6u : 0u));
         ASSERT_TRUE(ops(13, true, bf16) != ops(13, false, bf16));
+    }
+    // Count state casts within each schedule. Grouping the broadcasts
+    // changes the cost of the FP32 path, independently of state rounding.
+    ASSERT_EQ(ops(4, false, true), ops(4, false, false) + 2u);
+    for (uint32_t m : {2u, 4u, 8u, 13u, 31u, 32u}) {
+        ASSERT_EQ(ops(m, true, true), ops(m, true, false) + 2u * m);
     }
 }
 
