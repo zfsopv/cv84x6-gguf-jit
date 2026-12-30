@@ -35,13 +35,22 @@ struct MtpRequest {
     double mtp_npu_us_acc = 0;
     MtpNeuronLayout last_nl{};
 
+    bool reduce_attention = false;
+    bool reduce_ffn = false;
+    DeviceLink* host_link = nullptr;
+    const std::vector<detail::StaticProgram>* host_parts = nullptr;
+
     bool prepare();
-    void execute_chunks();
+    uint32_t begin_chunks();
+    CachedMtpPlan* stage_chunk(uint32_t c0, uint32_t chunk_cap);
+    void finish_chunk(uint32_t c0, const CachedMtpPlan& plan);
+    void execute_chunks(MtpRequest* peer = nullptr, MultiDeviceGroup* group = nullptr);
     CachedMtpPlan build_mtp_plan(uint32_t cur_M, uint32_t kv_bucket, bool fuse_lm_head,
-                                 const std::vector<KvWriteRun>& runs);
+                                 const std::vector<KvWriteRun>& runs,
+                                 std::vector<detail::StaticProgram>* split = nullptr);
     void publish_hidden();
     void execute_head();
-    void publish_logits();
+    void publish_logits(MultiDeviceGroup* group = nullptr, uint32_t vocab_rank = 0);
 };
 
 } // namespace cv84x6::backend

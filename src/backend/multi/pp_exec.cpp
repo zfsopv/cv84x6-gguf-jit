@@ -1,6 +1,6 @@
 #include "execute.hpp"
 #include "pp_internal.hpp"
-#include "sharding.hpp"
+#include "tp_rank_tensor.hpp"
 #include "backend/buffer.hpp"
 #include "backend/dense.hpp"
 #include "backend/dense_request.hpp"
@@ -21,13 +21,6 @@
 namespace cv84x6::backend {
 
 namespace {
-
-const ggml_tensor* remap_tensor_for_rank(const ggml_tensor* t, size_t rank) {
-    if (!t || !t->buffer) return t;
-    BufferContext* bc = find_buffer(t->buffer);
-    if (!bc || !bc->multi) return t;
-    return bc->multi->rank_tensor(t, bc->offset_of(t), rank);
-}
 
 MatchedLlmLayer remap_layer_for_rank(const MatchedLlmLayer& src, size_t rank) {
     MatchedLlmLayer l = src;

@@ -3,6 +3,7 @@
 #include "tp_c2c_layer.hpp"
 #include "tp_prefill.hpp"
 #include "backend/conversion.hpp"
+#include "backend/next_token.hpp"
 #include "recurrent_move.hpp"
 
 #include <algorithm>
@@ -27,6 +28,18 @@ struct TpDenseRankState {
     std::vector<uint64_t> gdn_conv_w_offs;
     bool ok = false;
 };
+
+void set_recurrent_config(LlmPlanExecConfig& cfg, const RecurrentBatch& state, bool first, bool last) {
+    cfg.gdn_conv_slot_stride = state.gdn_conv4_slot_bytes;
+    cfg.gdn_rec_slot_stride = state.gdn_rec_slot_bytes;
+    cfg.gdn_is_replay = state.gdn_is_replay;
+    cfg.gdn_replay_keep = state.gdn_replay_keep && last;
+    cfg.gdn_replay_n_pend = state.gdn_replay_n_pend;
+    if (first) std::copy_n(state.gdn_replay_n_rep, GqaAttentionConfig::kMaxTagStreams, cfg.gdn_replay_n_rep);
+    cfg.gdn_spk_slot_stride = state.gdn_spk_slot_bytes;
+    cfg.gdn_spv_slot_stride = state.gdn_spv_slot_bytes;
+    cfg.gdn_spgb_slot_stride = state.gdn_spgb_slot_bytes;
+}
 
 struct TpDenseExecContext {
     BackendContext& ctx;
@@ -639,17 +652,7 @@ ggml_status execute_tp_dense_decode(TpDenseExecContext& exec) {
                 pcfg.fa_kv_write_sub256_offs[s] = kv_w_sub256[s];
             }
             pcfg.gdn_n_seqs = (rs[r].batch.n_gdn_layers > 0) ? rs[r].state.gdn_n_seqs : 1u;
-            pcfg.gdn_conv_slot_stride = rs[r].state.gdn_conv4_slot_bytes;
-            pcfg.gdn_rec_slot_stride = rs[r].state.gdn_rec_slot_bytes;
-            pcfg.gdn_is_replay = rs[r].state.gdn_is_replay;
-            pcfg.gdn_replay_keep = rs[r].state.gdn_replay_keep;
-            pcfg.gdn_replay_n_pend = rs[r].state.gdn_replay_n_pend;
-            for (uint32_t s = 0; s < GqaAttentionConfig::kMaxTagStreams; ++s) {
-                pcfg.gdn_replay_n_rep[s] = rs[r].state.gdn_replay_n_rep[s];
-            }
-            pcfg.gdn_spk_slot_stride = rs[r].state.gdn_spk_slot_bytes;
-            pcfg.gdn_spv_slot_stride = rs[r].state.gdn_spv_slot_bytes;
-            pcfg.gdn_spgb_slot_stride = rs[r].state.gdn_spgb_slot_bytes;
+            set_recurrent_config(pcfg, rs[r].state, true, true);
             built[r] = build_tp_dense_rank_plan(*ctx.multi_sub_ctxs[r], *rs[r].rt, rank_g[r],
                                                 rs[r].wbuf, rs[r].batch.kv_buf, rs[r].batch.rec_buf,
                                                 pcfg, rs[r].state.gdn_conv4_layer_offs,
@@ -823,17 +826,7 @@ ggml_status execute_tp_dense_decode(TpDenseExecContext& exec) {
                     req.inputs.push_back({gdn_c4_base, make_tagged_addr(kTagGdnConvState, 0), 0});
                     req.inputs.push_back({gdn_rec_base, make_tagged_addr(kTagGdnRecState, 0), 0});
                     req.inputs.push_back({st.gdn_conv_w_base, make_tagged_addr(16u, 0), 0});
-                    if (st.state.gdn_is_replay) {
-                        const uint64_t spk = st.batch.rec_buf->base_addr +
-                                             static_cast<uint64_t>(st.state.gdn_rs_head) * st.state.gdn_spk_slot_bytes;
-                        const uint64_t spv = st.batch.rec_buf->base_addr +
-                                             static_cast<uint64_t>(st.state.gdn_rs_head) * st.state.gdn_spv_slot_bytes;
-                        const uint64_t spgb = st.batch.rec_buf->base_addr +
-                                              static_cast<uint64_t>(st.state.gdn_rs_head) * st.state.gdn_spgb_slot_bytes;
-                        req.inputs.push_back({spk, make_tagged_addr(kTagGdnSpk, 0), 0});
-                        req.inputs.push_back({spv, make_tagged_addr(kTagGdnSpv, 0), 0});
-                        req.inputs.push_back({spgb, make_tagged_addr(kTagGdnSpgb, 0), 0});
-                    }
+                    st.state.bind_pending(req);
                 }
                 if (st.batch.kv_buf != nullptr) {
                     pl.fused_kv_r_idx = static_cast<int32_t>(req.inputs.size());
@@ -891,17 +884,7 @@ ggml_status execute_tp_dense_decode(TpDenseExecContext& exec) {
                     req.inputs.push_back({gdn_c4_base, make_tagged_addr(kTagGdnConvState, 0), 0});
                     req.inputs.push_back({gdn_rec_base, make_tagged_addr(kTagGdnRecState, 0), 0});
                     req.inputs.push_back({st.gdn_conv_w_base, make_tagged_addr(16u, 0), 0});
-                    if (st.state.gdn_is_replay) {
-                        const uint64_t spk = st.batch.rec_buf->base_addr +
-                                             static_cast<uint64_t>(st.state.gdn_rs_head) * st.state.gdn_spk_slot_bytes;
-                        const uint64_t spv = st.batch.rec_buf->base_addr +
-                                             static_cast<uint64_t>(st.state.gdn_rs_head) * st.state.gdn_spv_slot_bytes;
-                        const uint64_t spgb = st.batch.rec_buf->base_addr +
-                                              static_cast<uint64_t>(st.state.gdn_rs_head) * st.state.gdn_spgb_slot_bytes;
-                        req.inputs.push_back({spk, make_tagged_addr(kTagGdnSpk, 0), 0});
-                        req.inputs.push_back({spv, make_tagged_addr(kTagGdnSpv, 0), 0});
-                        req.inputs.push_back({spgb, make_tagged_addr(kTagGdnSpgb, 0), 0});
-                    }
+                    st.state.bind_pending(req);
                 } else {
                     pl.attn_kv_r_idx[i] = static_cast<int32_t>(req.inputs.size());
                     if (per_stream_read) {
@@ -959,6 +942,12 @@ ggml_status execute_tp_dense_decode(TpDenseExecContext& exec) {
     });
     if (prof) cache.prof.dec_prep_us += us_since(exec.tp_prep0);
 
+    auto publish_nextn = [&] {
+        if (g.h_nextn_dev || (g.h_nextn_tensor && (g.h_nextn_tensor->flags & GGML_TENSOR_FLAG_OUTPUT))) {
+            NextTokenRows{sc0, rank_g[0], rs[0].wbuf}.materialize_h_nextn_from_ion_norm(
+                (*plans)[0].neuron_layout, g.M);
+        }
+    };
     if ((*plans)[0].c2c_fused) {
         // Single-launch fused TP=2 Decode with in-graph hardware C2C AllReduce!
         auto t0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -974,6 +963,7 @@ ggml_status execute_tp_dense_decode(TpDenseExecContext& exec) {
             t0 = std::chrono::steady_clock::now();
         }
         if ((*plans)[0].includes_head) {
+            publish_nextn();
             publish_tp_sharded_logits(ctx, group, g, g.M, (*plans)[0].vocab_rank, /*is_moe_head=*/false);
             if (prof) cache.prof.dec_logits_us += us_since(t0);
         }
@@ -1051,6 +1041,7 @@ ggml_status execute_tp_dense_decode(TpDenseExecContext& exec) {
             cache.prof.dec_npu_head_us += us_since(th0);
             th0 = std::chrono::steady_clock::now();
         }
+        publish_nextn();
         publish_tp_sharded_logits(ctx, group, g, g.M, (*plans)[0].vocab_rank, /*is_moe_head=*/false);
         if (prof) cache.prof.dec_logits_us += us_since(th0);
     }
@@ -1090,7 +1081,7 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
 
     const bool use_c2c_pp = group.c2c_allreduce_ready();
     if (use_c2c_pp) cache.c2c_recurrent.resize(n_ranks);
-    const bool disable_ab = env_flag("CV84X6_TP_NO_OVERLAP") || use_c2c_pp;
+    const bool disable_ab = env_flag("CV84X6_TP_NO_OVERLAP") || use_c2c_pp || st0.gdn_is_replay;
     const int env_ab = env_int("CV84X6_TP_PREFILL_AB", 0);
     const bool is_equal_ms_pp = b0.equal_streams(sc0) &&
                                 (b0.n_gdn_layers == 0 || st0.gdn_n_seqs == b0.graph_fa_streams);
@@ -1214,6 +1205,13 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
                             (static_cast<uint64_t>(equal_ms ? 1u : 0u) << 51) ^
                             (static_cast<uint64_t>(use_c2c_pp ? 1u : 0u) << 52) ^
                             0x54505050ULL;
+        const bool first = A.tok_list.front() == 0u;
+        const bool last = A.tok_list.back() + 1u == g.M;
+        if (st0.gdn_is_replay) {
+            plan_key ^= detail::recurrent_plan_key(st0.gdn_n_seqs, 0, st0.gdn_replay_n_pend,
+                                                   st0.gdn_replay_keep && last,
+                                                   first ? st0.gdn_replay_n_rep : nullptr);
+        }
         if (kv_sub256_sig != 0) {
             plan_key ^= (kv_sub256_sig * 0xbf58476d1ce4e5b9ULL);
         }
@@ -1237,8 +1235,7 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
                     pcfg.fa_n_streams = 1u;
                     pcfg.gdn_n_seqs = (rs[r].batch.n_gdn_layers > 0 && !A.contiguous) ? rs[r].state.gdn_n_seqs : 1u;
                 }
-                pcfg.gdn_conv_slot_stride = rs[r].state.gdn_conv4_slot_bytes;
-                pcfg.gdn_rec_slot_stride = rs[r].state.gdn_rec_slot_bytes;
+                set_recurrent_config(pcfg, rs[r].state, first, last);
                 built[r] = build_tp_dense_rank_plan(*ctx.multi_sub_ctxs[r], *rs[r].rt, rank_g[r],
                                                     rs[r].wbuf, rs[r].batch.kv_buf, rs[r].batch.rec_buf,
                                                     pcfg, rs[r].state.gdn_conv4_layer_offs,
@@ -1342,6 +1339,7 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
                 req.inputs.push_back({c4, make_tagged_addr(kTagGdnConvState, 0), 0});
                 req.inputs.push_back({rec, make_tagged_addr(kTagGdnRecState, 0), 0});
                 req.inputs.push_back({st.gdn_conv_w_base, make_tagged_addr(16u, 0), 0});
+                st.state.bind_pending(req);
             } else if (equal_ms) {
                 for (uint32_t s = 0; s < ck.streams; ++s) {
                     const uint32_t tok0 = ck.tok_list[s * ck.tps];
@@ -1433,6 +1431,7 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
                     req.inputs.push_back({c4, make_tagged_addr(kTagGdnConvState, 0), 0});
                     req.inputs.push_back({rec, make_tagged_addr(kTagGdnRecState, 0), 0});
                     req.inputs.push_back({st.gdn_conv_w_base, make_tagged_addr(16u, 0), 0});
+                    st.state.bind_pending(req);
                 }
                 if (st.batch.kv_buf != nullptr) {
                     if (equal_ms) {
@@ -1624,6 +1623,14 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
             if (st != GGML_STATUS_SUCCESS) return st;
             idx += 1u;
         }
+    }
+
+    // All verification rows must reach the draft, even when the caller
+    // requested only a subset of logits. Both chips hold the same residual.
+    const bool norm_output = g.h_nextn_tensor && (g.h_nextn_tensor->flags & GGML_TENSOR_FLAG_OUTPUT);
+    if (need_nextn || norm_output || (!g.has_lm_head && g.h_nextn_tensor)) {
+        NextTokenRows{sc0, rank_g[0], rs[0].wbuf}.materialize_h_nextn_from_hidden_bf16(
+            ctx.pending_hidden_bf16.data(), collect_rows);
     }
 
     // Run sharded OutputHead (V/N per rank) on collected output rows!

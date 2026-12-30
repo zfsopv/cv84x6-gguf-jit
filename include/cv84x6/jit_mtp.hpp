@@ -193,12 +193,18 @@ struct MtpGraphConfig {
     bool is_moe = false;
     MoeRouterTopKConfig router;
     MoeFfnOnChipDecodeConfig experts;
+
+    // Sharded projections accumulate before the residual and shared head.
+    bool reduce_attention = false;
+    bool reduce_ffn = false;
 };
 
-// Generate finalized single-launch 1/2/4-core command buffer for graph_mtp!
+// Pass host_parts to end a launch before each host-side AllReduce. The
+// return value is the remaining program, including the shared head.
 MultiCoreCmdBuffer jit_mtp_graph_4core(const MtpGraphConfig& cfg,
                                        uint32_t num_cores = kCoreNum,
-                                       uint32_t core_start = 0);
+                                       uint32_t core_start = 0,
+                                       std::vector<MultiCoreCmdBuffer>* host_parts = nullptr);
 
 // ============================================================================
 // Optional d2t (Draft-to-Target Vocab Trim) Mapping Helpers

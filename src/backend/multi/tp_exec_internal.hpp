@@ -224,9 +224,15 @@ struct TpC2cTemplates {
     std::vector<std::shared_ptr<const TpC2cSegment>> images;
 };
 
+struct TpDraftRankPlan {
+    std::vector<detail::StaticProgram> before_reduce;
+    CachedMtpPlan tail;
+};
+
 struct MultiTpCache {
     static constexpr size_t kMaxPlans = 24;
     TpPlanCache<TpDenseRankPlan, kMaxPlans> dense_plans;
+    TpPlanCache<TpDraftRankPlan, kMaxPlans> draft_plans;
     std::vector<TpC2cTemplates> c2c_recurrent; // one owner per rank
     TpPlanCache<TpMoeRankPlan, kMaxPlans> moe_plans;
     TpPlanCache<TpPmoeRankPlan, kMaxPlans> pmoe_plans;
@@ -312,6 +318,9 @@ void fill_tp_dense_layer_cfg(const BackendContext& sc,
                              bool fused_swiglu,
                              TransformerLayerConfig& tcfg,
                              uint64_t& out_gdn_conv_w_off);
+
+const uint16_t* gather_tp_logits(BackendContext& ctx, MultiDeviceGroup& group, uint32_t n_rows,
+                                 uint32_t full_vocab, uint32_t vocab_rank);
 
 void run_tp_sharded_prefill_head(BackendContext& ctx,
                                  MultiDeviceGroup& group,
