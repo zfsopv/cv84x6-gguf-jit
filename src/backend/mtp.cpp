@@ -83,7 +83,10 @@ ggml_status execute_tp_draft(BackendContext& ctx, const MatchedMtpGraph& m) {
     if (force_host || !group->c2c_allreduce_ready()) {
         first.host_link = second.host_link = &ctx.multi_link;
     }
-    if (!first.rt || !second.rt || !first.prepare() || !second.prepare()) return GGML_STATUS_FAILED;
+    // The mapping indexes the gathered vocabulary, never a local head.
+    MtpRequest output{ctx, m, first.rt, ctx.profile};
+    if (!first.rt || !second.rt || !output.prepare_d2t(g0.d2t_tensor) ||
+        !first.prepare() || !second.prepare()) return GGML_STATUS_FAILED;
 
     ctx.begin_logits_generation();
     first.execute_chunks(&second, group);
@@ -93,8 +96,6 @@ ggml_status execute_tp_draft(BackendContext& ctx, const MatchedMtpGraph& m) {
             group->parallel_run([&](size_t rank) { (rank ? second : first).execute_head(); });
         }
         if (!first.fused_lm_ran || !second.fused_lm_ran) return GGML_STATUS_FAILED;
-        MtpRequest output{ctx, m, first.rt, ctx.profile};
-        output.d2t_ptr = first.d2t_ptr;
         output.fused_lm_ran = true;
         output.publish_logits(group, g0.draft_vocab_size);
     }
@@ -118,7 +119,7 @@ ggml_status execute_matched_mtp_graph(BackendContext& ctx, const MatchedMtpGraph
     BareRuntime* rt = ctx.dev_ctx->ensure_runtime();
     if (!rt) return GGML_STATUS_FAILED;
     MtpRequest request{ctx, m, rt, prof};
-    if (!request.prepare()) return GGML_STATUS_FAILED;
+    if (!request.prepare_d2t(m.d2t_tensor) || !request.prepare()) return GGML_STATUS_FAILED;
     request.execute_chunks();
     request.publish_hidden();
     request.execute_head();
@@ -277,40 +278,53 @@ bool MtpRequest::prepare() {
     // Read optional inp_out_ids
     if (!input.prepare_output_ids(ctx, m)) return false;
 
-    // Read optional d2t vocab mapping (cached once per tensor)
-    if (m.has_d2t && m.d2t_tensor != nullptr) {
-        const size_t dv = m.draft_vocab_size;
-        if (m.d2t_tensor->buffer == nullptr || ggml_backend_buffer_is_host(m.d2t_tensor->buffer)) {
-            if (m.d2t_tensor->type == GGML_TYPE_I32) {
-                d2t_ptr = static_cast<const int32_t*>(m.d2t_tensor->data);
-            } else {
-                std::vector<int64_t> tmp(dv);
-                std::memcpy(tmp.data(), m.d2t_tensor->data, dv * sizeof(int64_t));
-                ctx.host_h_rows_buf.resize(dv);
-                for (size_t i = 0; i < dv; ++i) ctx.host_h_rows_buf[i] = static_cast<int32_t>(tmp[i]);
-                d2t_ptr = ctx.host_h_rows_buf.data();
-            }
-        } else {
-            auto* dbuf = find_buffer(m.d2t_tensor->buffer);
-            if (!dbuf) return false;
-            const uint64_t doff = dbuf->offset_of(m.d2t_tensor);
-            std::lock_guard<std::mutex> lk(dbuf->mu);
-            auto it = dbuf->d2t_host_cache.find(doff);
-            if (it == dbuf->d2t_host_cache.end()) {
-                std::vector<int32_t> vec(dv, 0);
-                if (m.d2t_tensor->type == GGML_TYPE_I32) {
-                    dbuf->read_raw(doff, vec.data(), dv * sizeof(int32_t));
-                } else {
-                    std::vector<int64_t> tmp(dv, 0);
-                    dbuf->read_raw(doff, tmp.data(), dv * sizeof(int64_t));
-                    for (size_t i = 0; i < dv; ++i) vec[i] = static_cast<int32_t>(tmp[i]);
-                }
-                it = dbuf->d2t_host_cache.emplace(doff, std::move(vec)).first;
-            }
-            d2t_ptr = it->second.data();
-        }
-    }
     return input.prepare_rows(ctx, m, m.hidden_size);
+}
+
+bool MtpRequest::prepare_d2t(const ggml_tensor* ids) {
+    if (!m.has_d2t) return true;
+    const size_t count = m.draft_vocab_size;
+    if (!ids || ids->ne[0] != m.draft_vocab_size || !count ||
+        (ids->type != GGML_TYPE_I32 && ids->type != GGML_TYPE_I64)) return false;
+
+    // An I64 host view must survive prepare_rows(), which reuses the
+    // context's hidden-row indices while collecting recurrent inputs.
+    const bool host = !ids->buffer || ggml_backend_buffer_is_host(ids->buffer);
+    if (host && ids->type == GGML_TYPE_I32) {
+        d2t_ptr = static_cast<const int32_t*>(ids->data);
+        return d2t_ptr != nullptr;
+    }
+    const auto convert = [&](const std::vector<int64_t>& src, std::vector<int32_t>& dst) {
+        dst.resize(count);
+        for (size_t i = 0; i < count; ++i) dst[i] = static_cast<int32_t>(src[i]);
+    };
+    if (host) {
+        if (!ids->data) return false;
+        std::vector<int64_t> tmp(count);
+        std::memcpy(tmp.data(), ids->data, count * sizeof(int64_t));
+        convert(tmp, d2t_host);
+        d2t_ptr = d2t_host.data();
+        return true;
+    }
+    auto* buf = find_buffer(ids->buffer);
+    if (!buf) return false;
+    const uint64_t offset = buf->offset_of(ids);
+    std::lock_guard<std::mutex> lk(buf->mu);
+    auto it = buf->d2t_host_cache.find(offset);
+    if (it == buf->d2t_host_cache.end()) {
+        std::vector<int32_t> map(count);
+        if (ids->type == GGML_TYPE_I32) {
+            buf->read_raw(offset, map.data(), count * sizeof(int32_t));
+        } else {
+            std::vector<int64_t> tmp(count);
+            buf->read_raw(offset, tmp.data(), count * sizeof(int64_t));
+            convert(tmp, map);
+        }
+        it = buf->d2t_host_cache.emplace(offset, std::move(map)).first;
+    }
+    if (it->second.size() != count) return false;
+    d2t_ptr = it->second.data();
+    return true;
 }
 
 uint32_t MtpRequest::begin_chunks() {

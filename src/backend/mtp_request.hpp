@@ -26,6 +26,7 @@ struct MtpRequest {
     const float* freq_factors_ptr = nullptr;
     bool has_kq_mask = false, has_kv_rows = false;
     uint32_t mask_cols = 0, kv_rows_slices = 1;
+    std::vector<int32_t> d2t_host{};
     const int32_t* d2t_ptr = nullptr;
 
     MtpInputs input{};
@@ -40,6 +41,7 @@ struct MtpRequest {
     DeviceLink* host_link = nullptr;
     const std::vector<detail::StaticProgram>* host_parts = nullptr;
 
+    bool prepare_d2t(const ggml_tensor* ids);
     bool prepare();
     uint32_t begin_chunks();
     CachedMtpPlan* stage_chunk(uint32_t c0, uint32_t chunk_cap);
