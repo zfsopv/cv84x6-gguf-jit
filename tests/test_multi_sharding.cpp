@@ -1,6 +1,7 @@
 #include "backend/multi/pp_policy.hpp"
 #include "backend/multi/sharding.hpp"
 #include "backend/multi/tp_plan_cache.hpp"
+#include "backend/multi/tp_prefill.hpp"
 #include "cv84x6/runtime.hpp"
 #include "test_framework.hpp"
 
@@ -11,6 +12,18 @@
 #include <vector>
 
 using namespace cv84x6::backend;
+
+TEST_CASE(tp_prefill_selects_only_live_strips_and_retains_output_order) {
+    const std::vector<uint32_t> a{0, 1, 4, 5}, b{2, 3, 6, 7};
+    ASSERT_TRUE(tp_prefill_output_rows(a, {3, 7}).empty());
+    ASSERT_TRUE(tp_prefill_output_rows(b, {0, 4}).empty());
+    ASSERT_TRUE(tp_prefill_output_rows(a, {}).empty());
+    const std::vector<int32_t> selected{6, 1, 6, 5, 3};
+    const TpOutputRows from_a{{1, 1}, {3, 3}};
+    const TpOutputRows from_b{{2, 0}, {2, 2}, {1, 4}};
+    ASSERT_TRUE(tp_prefill_output_rows(a, selected) == from_a);
+    ASSERT_TRUE(tp_prefill_output_rows(b, selected) == from_b);
+}
 
 TEST_CASE(tp_plan_cache_evicts_before_build_and_recovers_in_fifo_order) {
     TpPlanCache<std::shared_ptr<int>, 2> cache;

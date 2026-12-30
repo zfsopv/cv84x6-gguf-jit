@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "tp_exec_internal.hpp"
+#include "tp_prefill.hpp"
 #include "backend/conversion.hpp"
 #include "recurrent_move.hpp"
 
@@ -978,7 +979,8 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
 
     for (size_t r = 0; r < n_ranks; ++r) ctx.multi_sub_ctxs[r]->last_mask_kv_bucket = 0;
 
-    const bool want_all = (g.inp_out_ids == nullptr || g.h_nextn_dev != nullptr);
+    const bool need_nextn = g.h_nextn_dev || (st0.gdn_is_replay && g.h_nextn_tensor);
+    const bool want_all = !g.inp_out_ids || need_nextn || g.final_hidden_tensor;
     const uint32_t collect_rows = want_all ? g.M : g.n_outputs;
     ctx.pending_hidden_bf16.assign(static_cast<size_t>(collect_rows) * g.hidden_size, 0);
 
@@ -994,10 +996,20 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
                                             ? static_cast<uint32_t>(std::clamp(env_ab, 32, 256))
                                             : ((g.M >= 512u) ? 256u : 128u));
 
-    // Helper: collect output hidden rows (applying final hidden += proj_tmp in BF16!) from rank 0's slot.
-    auto collect_final_rows = [&](IonBuffer& neu_ion, const NeuronLayout& nl,
-                                  const std::vector<uint32_t>& tok_list, bool contiguous, uint32_t c0) {
-        const uint32_t cur_M = static_cast<uint32_t>(tok_list.size());
+    struct SubChunk {
+        std::vector<uint32_t> tok_list;
+        TpOutputRows outputs;
+        bool contiguous = false;
+        uint32_t c0 = 0;
+        bool equal_ms = false;
+        uint32_t streams = 1;
+        uint32_t tps = 0;
+    };
+
+    // Collect output hidden rows (hidden += proj_tmp in BF16) from rank 0.
+    auto collect_final_rows = [&](IonBuffer& neu_ion, const NeuronLayout& nl, const SubChunk& chunk) {
+        if (!want_all && chunk.outputs.empty()) return;
+        const uint32_t cur_M = static_cast<uint32_t>(chunk.tok_list.size());
         const size_t row_elems = g.hidden_size;
         const size_t row_bytes = row_elems * sizeof(uint16_t);
         const uint8_t* mapped = sc0.opt_mmap_ion ? static_cast<const uint8_t*>(neu_ion.map()) : nullptr;
@@ -1020,9 +1032,9 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
             }
         };
 
-        if (want_all && contiguous) {
+        if (want_all && chunk.contiguous) {
             const size_t nbytes = static_cast<size_t>(cur_M) * row_bytes;
-            uint16_t* dst = ctx.pending_hidden_bf16.data() + static_cast<size_t>(c0) * row_elems;
+            uint16_t* dst = ctx.pending_hidden_bf16.data() + static_cast<size_t>(chunk.c0) * row_elems;
             if (mapped) {
                 neu_ion.invalidate(nl.hidden, nbytes);
                 neu_ion.invalidate(nl.proj_tmp, nbytes);
@@ -1036,31 +1048,10 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
                 bf16_add_inplace(dst, p_tmp.data(), static_cast<size_t>(cur_M) * row_elems);
             }
         } else if (want_all) {
-            for (uint32_t i = 0; i < cur_M; ++i) copy_add_row(i, tok_list[i]);
+            for (uint32_t i = 0; i < cur_M; ++i) copy_add_row(i, chunk.tok_list[i]);
         } else {
-            for (uint32_t oi = 0; oi < g.n_outputs; ++oi) {
-                const int32_t target = sc0.host_outids_buf[oi];
-                for (uint32_t i = 0; i < cur_M; ++i) {
-                    if (static_cast<int32_t>(tok_list[i]) == target) {
-                        copy_add_row(i, oi);
-                        break;
-                    }
-                }
-            }
+            for (const auto& row : chunk.outputs) copy_add_row(row.first, row.second);
         }
-    };
-
-    // Core runner for a pair of equal-size micro-batches (A, B) with 100% overlapped AllReduce,
-    // or a single micro-batch (A only when B == nullptr).
-    struct SubChunk {
-        std::vector<uint32_t> tok_list;
-        bool contiguous = false;
-        uint32_t c0 = 0;
-        bool equal_ms = false;
-        uint32_t streams = 1;
-        uint32_t tps = 0;
-        bool is_first = false;
-        bool is_last = false;
     };
 
     auto chunk_kv_sub256 = [&](const SubChunk& ck, uint32_t out_sub[GqaAttentionConfig::kMaxTagStreams]) -> uint64_t {
@@ -1090,6 +1081,10 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
         const uint32_t cur_M = static_cast<uint32_t>(A.tok_list.size());
         const bool has_B = (B != nullptr && B->tok_list.size() == cur_M && !disable_ab);
         const bool equal_ms = A.equal_ms;
+        // The final attention still updates KV or recurrent state for every
+        // row. Only its reduction and the pointwise FFN can be dead.
+        const bool output_a = want_all || !A.outputs.empty();
+        const bool output_b = has_B && (want_all || !B->outputs.empty());
 
         uint32_t kv_w_sub256[GqaAttentionConfig::kMaxTagStreams] = {};
         const uint64_t kv_sub256_sig = chunk_kv_sub256(A, kv_w_sub256);
@@ -1148,7 +1143,7 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
             });
         });
 
-        // Stage inputs & RoPE/mask for slot A (and slot B when overlapping) in parallel across ranks!
+        // Gather only the current slot. The host scratch is reusable after each synchronous upload.
         auto tp_p0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         auto gather_pos = [&](const SubChunk& sc_k, std::vector<int32_t>& out_pos) {
             out_pos.resize(b0.mrope_used ? (4u * cur_M) : cur_M);
@@ -1163,14 +1158,10 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
                 }
             }
         };
-        std::vector<int32_t> pos_A, pos_B;
-        gather_pos(A, pos_A);
-        if (has_B) gather_pos(*B, pos_B);
-
-        const bool reuse_r0_embd = (n_ranks >= 2u) && sc0.opt_mmap_ion;
-        const bool reuse_host_embd = !reuse_r0_embd && (n_ranks >= 2u) && b0.input.use_fused_get_rows;
-        std::vector<uint16_t> shared_embd_A;
-        std::vector<uint16_t> shared_embd_B;
+        std::vector<int32_t> positions;
+        std::vector<uint16_t> shared_embd;
+        const bool reuse_r0_embd = n_ranks >= 2u && sc0.opt_mmap_ion;
+        const bool reuse_host_embd = !reuse_r0_embd && n_ranks >= 2u && b0.input.use_fused_get_rows;
         auto dequant_chunk_to_host = [&](const SubChunk& ck, std::vector<uint16_t>& dst) {
             const uint32_t cm = static_cast<uint32_t>(ck.tok_list.size());
             dst.resize(static_cast<size_t>(cm) * g.hidden_size);
@@ -1184,61 +1175,46 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
                                           cm, g.hidden_size, g.tok_embd_scale, dst.data());
             }
         };
-        if (reuse_r0_embd) {
-            const auto& pl0 = (*plans)[0];
-            sc0.ensure_ion(sc0.neuron_ion, pl0.neuron_layout.total_bytes);
-            write_dense_hidden_to_rank(exec, 0u, sc0.neuron_ion, pl0.neuron_layout.hidden, A.tok_list, A.contiguous, A.c0);
-            if (has_B) {
-                sc0.ensure_ion(sc0.neuron_ion_b, pl0.neuron_layout.total_bytes);
-                write_dense_hidden_to_rank(exec, 0u, sc0.neuron_ion_b, pl0.neuron_layout.hidden, B->tok_list, B->contiguous, B->c0);
-            }
-        } else if (reuse_host_embd) {
-            dequant_chunk_to_host(A, shared_embd_A);
-            if (has_B) dequant_chunk_to_host(*B, shared_embd_B);
-        }
-
-        group.parallel_run([&](size_t r) {
-            auto& sc = *ctx.multi_sub_ctxs[r];
-            const auto& pl = (*plans)[r];
-            sc.ensure_ion(sc.neuron_ion, pl.neuron_layout.total_bytes);
-            sc.ensure_ion(sc.rope_mask_ion, pl.rope_layout.total_bytes);
-            rs[r].batch.upload_wy(sc, pl.neuron_layout);
+        auto stage_inputs = [&](const SubChunk& ck, bool slot_b) {
+            gather_pos(ck, positions);
+            const uint8_t* shared = nullptr;
             if (reuse_r0_embd) {
-                if (r > 0u) {
-                    const size_t bytes = A.tok_list.size() * g.hidden_size * sizeof(uint16_t);
-                    const uint8_t* src0 = static_cast<const uint8_t*>(sc0.neuron_ion.map()) + (*plans)[0].neuron_layout.hidden;
-                    sc.neuron_ion.upload(src0, bytes, pl.neuron_layout.hidden);
-                }
+                const auto& nl = (*plans)[0].neuron_layout;
+                auto& neu = slot_b ? sc0.neuron_ion_b : sc0.neuron_ion;
+                sc0.ensure_ion(neu, nl.total_bytes);
+                write_dense_hidden_to_rank(exec, 0u, neu, nl.hidden, ck.tok_list, ck.contiguous, ck.c0);
+                if (const auto* ptr = static_cast<const uint8_t*>(neu.map())) shared = ptr + nl.hidden;
             } else if (reuse_host_embd) {
-                sc.neuron_ion.upload(shared_embd_A.data(), shared_embd_A.size() * sizeof(uint16_t),
-                                     pl.neuron_layout.hidden);
-            } else {
-                write_dense_hidden_to_rank(exec, r, sc.neuron_ion, pl.neuron_layout.hidden, A.tok_list, A.contiguous, A.c0);
+                dequant_chunk_to_host(ck, shared_embd);
+                shared = reinterpret_cast<const uint8_t*>(shared_embd.data());
             }
-            write_dense_rope_mask_to_rank(exec, r, sc.rope_mask_ion, pl.rope_layout, pos_A.data(), A.tok_list, kv_bucket, nullptr);
-            if (has_B) {
-                sc.ensure_ion(sc.neuron_ion_b, pl.neuron_layout.total_bytes);
-                sc.ensure_ion(sc.rope_mask_ion_b, pl.rope_layout.total_bytes);
-                // Upload GDN WY constants into slot B as well (only if GDN present)
-                if (rs[r].batch.n_gdn_layers > 0 && !sc.cached_gdn_wy_bytes.empty()) {
-                    sc.neuron_ion_b.upload(sc.cached_gdn_wy_bytes.data(), sc.cached_gdn_wy_bytes.size(),
-                                           pl.neuron_layout.gdn_wy_const);
+            group.parallel_run([&](size_t r) {
+                auto& sc = *ctx.multi_sub_ctxs[r];
+                const auto& pl = (*plans)[r];
+                auto& neu = slot_b ? sc.neuron_ion_b : sc.neuron_ion;
+                auto& rm = slot_b ? sc.rope_mask_ion_b : sc.rope_mask_ion;
+                sc.ensure_ion(neu, pl.neuron_layout.total_bytes);
+                sc.ensure_ion(rm, pl.rope_layout.total_bytes);
+                if (!slot_b) {
+                    rs[r].batch.upload_wy(sc, pl.neuron_layout);
+                } else if (rs[r].batch.n_gdn_layers && !sc.cached_gdn_wy_bytes.empty()) {
+                    neu.upload(sc.cached_gdn_wy_bytes.data(), sc.cached_gdn_wy_bytes.size(),
+                               pl.neuron_layout.gdn_wy_const);
                 }
-                if (reuse_r0_embd) {
-                    if (r > 0u) {
-                        const size_t bytes = B->tok_list.size() * g.hidden_size * sizeof(uint16_t);
-                        const uint8_t* src0 = static_cast<const uint8_t*>(sc0.neuron_ion_b.map()) + (*plans)[0].neuron_layout.hidden;
-                        sc.neuron_ion_b.upload(src0, bytes, pl.neuron_layout.hidden);
+                if (shared) {
+                    if (!reuse_r0_embd || r != 0u) {
+                        neu.upload(shared, ck.tok_list.size() * g.hidden_size * sizeof(uint16_t),
+                                   pl.neuron_layout.hidden);
                     }
-                } else if (reuse_host_embd) {
-                    sc.neuron_ion_b.upload(shared_embd_B.data(), shared_embd_B.size() * sizeof(uint16_t),
-                                           pl.neuron_layout.hidden);
-                } else {
-                    write_dense_hidden_to_rank(exec, r, sc.neuron_ion_b, pl.neuron_layout.hidden, B->tok_list, B->contiguous, B->c0);
+                } else if (!reuse_r0_embd || r != 0u) {
+                    write_dense_hidden_to_rank(exec, r, neu, pl.neuron_layout.hidden,
+                                               ck.tok_list, ck.contiguous, ck.c0);
                 }
-                write_dense_rope_mask_to_rank(exec, r, sc.rope_mask_ion_b, pl.rope_layout, pos_B.data(), B->tok_list, kv_bucket, nullptr);
-            }
-        });
+                write_dense_rope_mask_to_rank(exec, r, rm, pl.rope_layout, positions.data(),
+                                              ck.tok_list, kv_bucket, nullptr);
+            });
+        };
+        stage_inputs(A, false);
         if (prof) cache.prof.pp_prep_us += us_since(tp_p0);
 
         // Helper to build a layer request for slot 0 (A) or slot 1 (B) on rank r
@@ -1388,7 +1364,7 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
                 sync_all_ranks();
             }
             if (prof) cache.prof.pp_compute_us += us_since(tp_c0);
-            collect_final_rows(sc0.neuron_ion, (*plans)[0].neuron_layout, A.tok_list, A.contiguous, A.c0);
+            collect_final_rows(sc0.neuron_ion, (*plans)[0].neuron_layout, A);
             return GGML_STATUS_SUCCESS;
         }
         if (!has_B) {
@@ -1399,6 +1375,7 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
                     rs[r].rt->launch_sync(req);
                     ctx.multi_sub_ctxs[r]->stats.multi_fullnet_launches++;
                 });
+                if (i + 1u == n_layers && !output_a) break;
                 allreduce_same_off(ctx.multi_link, bufs_A, proj_off, ar_elems);
                 if (!ffn_only) {
                     group.parallel_run([&](size_t r) {
@@ -1410,7 +1387,7 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
                 }
             }
             if (prof) cache.prof.pp_compute_us += us_since(tp_c0);
-            collect_final_rows(sc0.neuron_ion, (*plans)[0].neuron_layout, A.tok_list, A.contiguous, A.c0);
+            collect_final_rows(sc0.neuron_ion, (*plans)[0].neuron_layout, A);
             return GGML_STATUS_SUCCESS;
         }
 
@@ -1418,24 +1395,34 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
         // A/B MICRO-BATCH ASYNC ALLREDUCE OVERLAP (100% causal, disjoint slots!)
         // ====================================================================
         launch_all_async([&](size_t r) { return build_attn_req(r, 0, 0, A); });
+        // B owns separate activation and RoPE buffers. Only its *launch* needs
+        // A's KV/recurrent writes, so stage B under A's first attention.
+        try {
+            stage_inputs(*B, true);
+        } catch (...) {
+            sync_all_ranks();
+            throw;
+        }
         sync_all_ranks();
 
         for (size_t i = 0; i < n_layers; ++i) {
+            const bool need_a = i + 1u < n_layers || output_a;
+            const bool need_b = i + 1u < n_layers || output_b;
             // 1. NPU runs Attn_i(B) (or Layer_i(B)) while CPU+DMA AllReduces slot A!
             launch_all_async([&](size_t r) { return build_attn_req(r, i, 1, *B); });
-            allreduce_same_off(ctx.multi_link, bufs_A, proj_off, ar_elems);
+            if (need_a) allreduce_same_off(ctx.multi_link, bufs_A, proj_off, ar_elems);
             sync_all_ranks();
 
             if (!ffn_only) {
                 // 2. NPU runs FFN_i(A) while CPU+DMA AllReduces slot B!
-                launch_all_async([&](size_t r) { return build_ffn_req(r, i, 0); });
-                allreduce_same_off(ctx.multi_link, bufs_B, proj_off, ar_elems);
-                sync_all_ranks();
+                if (need_a) launch_all_async([&](size_t r) { return build_ffn_req(r, i, 0); });
+                if (need_b) allreduce_same_off(ctx.multi_link, bufs_B, proj_off, ar_elems);
+                if (need_a) sync_all_ranks();
 
                 // 3. NPU runs FFN_i(B) while CPU+DMA AllReduces slot A!
-                launch_all_async([&](size_t r) { return build_ffn_req(r, i, 1); });
-                allreduce_same_off(ctx.multi_link, bufs_A, proj_off, ar_elems);
-                sync_all_ranks();
+                if (need_b) launch_all_async([&](size_t r) { return build_ffn_req(r, i, 1); });
+                if (need_a) allreduce_same_off(ctx.multi_link, bufs_A, proj_off, ar_elems);
+                if (need_b) sync_all_ranks();
             }
 
             // 4. NPU runs Attn_{i+1}(A) (or Layer_{i+1}(A)) while CPU+DMA AllReduces slot B!
@@ -1448,11 +1435,11 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
         if (prof) cache.prof.pp_compute_us += us_since(tp_c0);
 
         auto tp_t0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        allreduce_same_off(ctx.multi_link, bufs_B, proj_off, ar_elems);
+        if (output_b) allreduce_same_off(ctx.multi_link, bufs_B, proj_off, ar_elems);
         if (prof) cache.prof.pp_ar_tail_us += us_since(tp_t0);
 
-        collect_final_rows(sc0.neuron_ion, (*plans)[0].neuron_layout, A.tok_list, A.contiguous, A.c0);
-        collect_final_rows(sc0.neuron_ion_b, (*plans)[0].neuron_layout, B->tok_list, B->contiguous, B->c0);
+        collect_final_rows(sc0.neuron_ion, (*plans)[0].neuron_layout, A);
+        collect_final_rows(sc0.neuron_ion_b, (*plans)[0].neuron_layout, *B);
         return GGML_STATUS_SUCCESS;
     };
 
@@ -1468,8 +1455,6 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
             ck.equal_ms = true;
             ck.streams = streams;
             ck.tps = cur_tps;
-            ck.is_first = (t0 == 0u);
-            ck.is_last = (t0 + cur_tps >= tps_total);
             ck.tok_list.reserve(static_cast<size_t>(streams) * cur_tps);
             for (uint32_t s = 0; s < streams; ++s) {
                 for (uint32_t ii = 0; ii < cur_tps; ++ii) {
@@ -1484,8 +1469,6 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
             SubChunk ck;
             ck.contiguous = true;
             ck.c0 = c0;
-            ck.is_first = (c0 == 0u);
-            ck.is_last = (c0 + cur_M >= g.M);
             ck.tok_list.resize(cur_M);
             for (uint32_t i = 0; i < cur_M; ++i) ck.tok_list[i] = c0 + i;
             subchunks.push_back(std::move(ck));
@@ -1494,6 +1477,9 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
         return GGML_STATUS_FAILED;
     }
 
+    if (!want_all) {
+        for (auto& ck : subchunks) ck.outputs = tp_prefill_output_rows(ck.tok_list, sc0.host_outids_buf);
+    }
     for (size_t idx = 0; idx < subchunks.size(); ) {
         uint32_t sub_a[GqaAttentionConfig::kMaxTagStreams] = {};
         uint32_t sub_b[GqaAttentionConfig::kMaxTagStreams] = {};
@@ -1522,7 +1508,7 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
         const uint32_t head_rows = g.n_outputs;
         const uint16_t* head_in = ctx.pending_hidden_bf16.data();
         std::vector<uint16_t> gathered;
-        if (want_all && g.inp_out_ids != nullptr && head_rows < g.M) {
+        if (want_all && g.inp_out_ids != nullptr && !b0.outids_identity) {
             gathered.resize(static_cast<size_t>(head_rows) * g.hidden_size);
             for (uint32_t oi = 0; oi < head_rows; ++oi) {
                 const uint32_t tok = static_cast<uint32_t>(sc0.host_outids_buf[oi]);
