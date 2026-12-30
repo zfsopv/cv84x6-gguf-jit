@@ -331,14 +331,7 @@ void run_dense_pp_stage_chunk(DenseRequest& req, const PpChunkSpec& ck, uint32_t
                                                   : nullptr,
                                               batch.mask_cols);
     const uint32_t chunk_seqs = (batch.n_gdn_layers && !ck.contiguous) ? state.gdn_n_seqs : 1u;
-    // Only the terminal rank can discard hidden rows. Stage handoffs,
-    // embeddings and draft catch-up always consume the complete result.
-    const bool state_only = ck.contiguous && g.has_lm_head && !ctx.stage_output_keep_in_ion &&
-                            !g.final_hidden_tensor && !req.want_all_outputs && !state.gdn_is_replay &&
-                            ctx.host_outids_buf.size() == g.n_outputs &&
-                            std::none_of(ctx.host_outids_buf.begin(), ctx.host_outids_buf.end(), [&](int32_t id) {
-                                return uint32_t(id) - ck.c0 < cur_M;
-                            });
+    const bool state_only = ck.contiguous && req.state_only_chunk(ck.tok_list);
     uint64_t plan_key = g.structural_hash ^
                         (static_cast<uint64_t>(cur_M) << 32) ^
                         (static_cast<uint64_t>(kv_bucket) * 0x9e3779b97f4a7c15ULL) ^
@@ -464,7 +457,7 @@ void run_dense_pp_stage_chunk(DenseRequest& req, const PpChunkSpec& ck, uint32_t
     mreq.inputs.push_back({ctx.rope_mask_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0});
     req.bind_recurrent(mreq);
     ctx.stats.multi_fullnet_launches += plan->launch_prefill(*req.rt, mreq, *req.wbuf0);
-    req.collect_chunk_hidden(plan, ck.tok_list, ck.contiguous, ck.c0, cur_M);
+    if (!state_only) req.collect_chunk_hidden(plan, ck.tok_list, ck.contiguous, ck.c0, cur_M);
 }
 
 // Run one micro-chunk through a MoE pipeline stage.

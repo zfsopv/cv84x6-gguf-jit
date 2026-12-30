@@ -3,6 +3,7 @@
 #include "tp_c2c_layer.hpp"
 #include "tp_prefill.hpp"
 #include "backend/conversion.hpp"
+#include "backend/dense_prefill_rows.hpp"
 #include "backend/next_token.hpp"
 #include "recurrent_move.hpp"
 
@@ -1110,7 +1111,7 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
 
     struct SubChunk {
         std::vector<uint32_t> tok_list;
-        TpOutputRows outputs;
+        PrefillOutputRows outputs;
         bool contiguous = false;
         uint32_t c0 = 0;
         bool equal_ms = false;
@@ -1634,7 +1635,7 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
     }
 
     if (!want_all) {
-        for (auto& ck : subchunks) ck.outputs = tp_prefill_output_rows(ck.tok_list, sc0.host_outids_buf);
+        for (auto& ck : subchunks) prefill_output_rows(ck.tok_list, sc0.host_outids_buf, &ck.outputs);
     }
     for (size_t idx = 0; idx < subchunks.size(); ) {
         uint32_t sub_a[GqaAttentionConfig::kMaxTagStreams] = {};

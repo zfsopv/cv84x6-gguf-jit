@@ -1,3 +1,4 @@
+#include "backend/dense_prefill_rows.hpp"
 #include "backend/multi/pp_policy.hpp"
 #include "backend/multi/sharding.hpp"
 #include "backend/multi/tp_plan_cache.hpp"
@@ -13,16 +14,20 @@
 
 using namespace cv84x6::backend;
 
-TEST_CASE(tp_prefill_selects_only_live_strips_and_retains_output_order) {
+TEST_CASE(prefill_selects_only_live_strips_and_retains_output_order) {
     const std::vector<uint32_t> a{0, 1, 4, 5}, b{2, 3, 6, 7};
-    ASSERT_TRUE(tp_prefill_output_rows(a, {3, 7}).empty());
-    ASSERT_TRUE(tp_prefill_output_rows(b, {0, 4}).empty());
-    ASSERT_TRUE(tp_prefill_output_rows(a, {}).empty());
+    ASSERT_TRUE(!prefill_output_rows(a, {3, 7}));
+    ASSERT_TRUE(!prefill_output_rows(b, {0, 4}));
+    ASSERT_TRUE(!prefill_output_rows(a, {}));
+    ASSERT_TRUE(prefill_output_rows(a, {5, 7}));
+    ASSERT_TRUE(prefill_output_rows(b, {3, 3}));
     const std::vector<int32_t> selected{6, 1, 6, 5, 3};
-    const TpOutputRows from_a{{1, 1}, {3, 3}};
-    const TpOutputRows from_b{{2, 0}, {2, 2}, {1, 4}};
-    ASSERT_TRUE(tp_prefill_output_rows(a, selected) == from_a);
-    ASSERT_TRUE(tp_prefill_output_rows(b, selected) == from_b);
+    const PrefillOutputRows from_a{{1, 1}, {3, 3}};
+    const PrefillOutputRows from_b{{2, 0}, {2, 2}, {1, 4}};
+    PrefillOutputRows rows;
+    ASSERT_TRUE(prefill_output_rows(a, selected, &rows) && rows == from_a);
+    ASSERT_TRUE(prefill_output_rows(b, selected, &rows) && rows == from_b);
+    ASSERT_TRUE(!prefill_output_rows(b, {0, 4}, &rows) && rows.empty());
 }
 
 TEST_CASE(tp_prefill_requires_matching_projection_tiles_on_both_peers) {
