@@ -3343,8 +3343,11 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
     };
 
     auto load_kv = [&](CoreCmdStream& st, uint32_t stream, uint64_t kv_head_off,
-                       uint32_t kv_off, uint32_t width, uint32_t kv_slot,
-                       uint8_t r_tag_k, uint8_t r_tag_v) {
+                       uint32_t kv_off, uint32_t width, uint32_t kv_slot) {
+        // A single active stream can still be backed by a per-stream
+        // cache. In that case both K and V use its tag, including Split-K.
+        const uint8_t r_tag_k = cfg.per_stream_kv_read ? cfg.kv_read_tags[stream] : cfg.tag_kv_k_read;
+        const uint8_t r_tag_v = cfg.per_stream_kv_read ? cfg.kv_read_tags[stream] : cfg.tag_kv_v_read;
         const uint64_t stream_off = cfg.per_stream_kv_read
                                         ? 0ULL
                                         : (static_cast<uint64_t>(stream) * cfg.kv_read_stream_stride);
@@ -3390,8 +3393,7 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
 
     auto emit_online_flash_blocks = [&](CoreCmdStream& st, uint32_t h_kv,
                                         uint32_t h_q,
-                                        uint32_t cur_bq, uint32_t q_row_off, uint32_t heads,
-                                        uint8_t r_tag_k, uint8_t r_tag_v) {
+                                        uint32_t cur_bq, uint32_t q_row_off, uint32_t heads) {
         const uint64_t kv_head_off = static_cast<uint64_t>(h_kv) * kv_head_stride_bytes;
 
         // Preserve the original tile width and online reduction order.
@@ -3406,7 +3408,7 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
             const uint32_t slot = blk & 1u;
             const uint32_t kv_off = blk * B_kv;
             const uint32_t width = block_width(blk);
-            load_kv(st, q_row_off / n_tps, kv_head_off, kv_off, width, slot, r_tag_k, r_tag_v);
+            load_kv(st, q_row_off / n_tps, kv_head_off, kv_off, width, slot);
 
             if (blk < visible_blocks) return;
             if (is_decode) {
@@ -3704,7 +3706,7 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                 auto load_sk_kv_blk = [&](uint32_t blk, uint32_t kv_slot) {
                     const uint32_t kv_off = blk * B_kv;
                     const uint32_t width = block_width(blk);
-                    load_kv(st, 0u, kv_head_off, kv_off, width, kv_slot, cfg.tag_kv_k_read, cfg.tag_kv_v_read);
+                    load_kv(st, 0u, kv_head_off, kv_off, width, kv_slot);
                     st.emit_dma_tensor(
                         make_s2l_2d(1, width, cfg.kv_bucket, DmaFormat::Fp32,
                                     mask_tag, cfg.offset_attn_mask + static_cast<uint64_t>(kv_off) * 4ULL,
@@ -3966,13 +3968,11 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
 
                 auto load_kv_blk = [&](size_t idx, uint32_t blk, uint32_t kv_slot) {
                     const auto& it = fa_items[idx];
-                    const uint8_t r_tag_k = cfg.per_stream_kv_read ? cfg.kv_read_tags[it.s] : cfg.tag_kv_k_read;
-                    const uint8_t r_tag_v = cfg.per_stream_kv_read ? cfg.kv_read_tags[it.s] : cfg.tag_kv_v_read;
                     const uint64_t kv_head_off = static_cast<uint64_t>(it.h_kv) * kv_head_stride_bytes;
                     const uint32_t kv_off = blk * B_kv;
                     const uint32_t width = block_width(blk);
                     uint64_t m_off_b = (static_cast<uint64_t>(it.s) * cfg.kv_bucket + kv_off) * 4ULL;
-                    load_kv(st, it.s, kv_head_off, kv_off, width, kv_slot, r_tag_k, r_tag_v);
+                    load_kv(st, it.s, kv_head_off, kv_off, width, kv_slot);
                     st.emit_dma_tensor(
                         make_s2l_2d(1, width, cfg.kv_bucket, DmaFormat::Fp32,
                                     mask_tag, cfg.offset_attn_mask + m_off_b, mask0_addr[kv_slot]));
@@ -4217,8 +4217,6 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                 }
                 // Step B: For each stream & Q head in this GQA group, run Q-Norm + RoPE + FlashAttention (+ Gate)
                 for (uint32_t s = 0; s < cfg.n_streams; ++s) {
-                    const uint8_t r_tag_k = cfg.per_stream_kv_read ? cfg.kv_read_tags[s] : cfg.tag_kv_k_read;
-                    const uint8_t r_tag_v = cfg.per_stream_kv_read ? cfg.kv_read_tags[s] : cfg.tag_kv_v_read;
                     const uint32_t shard = c % q_shards;
                     const uint32_t begin = gqa * shard / q_shards;
                     const uint32_t end = gqa * (shard + 1u) / q_shards;
@@ -4264,7 +4262,7 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                                              qk_bf_addr, q_out_f32);
                             }
 
-                            emit_online_flash_blocks(st, h_kv, h_q, cur_bq, q_off, heads, r_tag_k, r_tag_v);
+                            emit_online_flash_blocks(st, h_kv, h_q, cur_bq, q_off, heads);
 
                             if (cfg.attn_output_gate) {
                                 if (cfg.attn_output_gate_per_head) {

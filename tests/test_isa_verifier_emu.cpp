@@ -2776,10 +2776,12 @@ TEST_CASE(per_head_scalar_attn_gate_and_fused_qkv_g2_g3) {
             }
             emu.alloc_region(10, rope_buf.size() + 256u);
 
-            if (cs.n_streams > 1u) {
+            if (cs.n_streams > 1u || cs.use_splitk) {
                 // Re-emit with single unified K/V buffer (Tag 5 holds K at 0 and V at v_base) so per_token_kv_write tags work identically to runtime
                 const uint64_t kv_sz = align_up_sz(k_cache_bf16.size() * 2u, 4096u);
-                ac.tag_kv_k_read = 5; ac.tag_kv_v_read = 5;
+                // Only tag 5 is bound, even for one active slot of a larger batch.
+                ac.per_stream_kv_read = true;
+                for (uint32_t s = 0; s < cs.n_streams; ++s) ac.kv_read_tags[s] = 5;
                 ac.offset_kv_k_read = 0; ac.offset_kv_v_read = kv_sz;
                 ac.offset_kv_k_write = 0; ac.offset_kv_v_write = kv_sz;
                 MultiCoreCmdBuffer ucmd(topo);
@@ -2792,7 +2794,12 @@ TEST_CASE(per_head_scalar_attn_gate_and_fused_qkv_g2_g3) {
                 uemu.alloc_region(5, kv_sz * 2u + 256u);
                 for (uint32_t s = 0; s < cs.n_streams; ++s) {
                     const uint64_t shift = static_cast<uint64_t>(pos_start + s) * cs.D * 2ULL;
-                    uemu.bind_alias_region(static_cast<uint8_t>(20u + s), 5, shift, kv_sz * 2u - shift);
+                    if (ac.per_token_kv_write) {
+                        uemu.bind_alias_region(ac.kv_write_tags[s], 5, shift, kv_sz * 2u - shift);
+                    } else {
+                        uemu.bind_alias_region(ac.tag_kv_k_write, 5, shift, kv_sz * 2u - shift);
+                        uemu.bind_alias_region(ac.tag_kv_v_write, 5, shift, kv_sz * 2u - shift);
+                    }
                 }
                 uemu.alloc_region(10, rope_buf.size() + 256u);
                 uemu.write_region(4, ac.offset_q, qkv_bf16.data(), qkv_bf16.size() * 2u);
@@ -2807,7 +2814,7 @@ TEST_CASE(per_head_scalar_attn_gate_and_fused_qkv_g2_g3) {
                 std::vector<uint16_t> got(cs.M * q_dim);
                 uemu.read_region(4, ac.offset_out, got.data(), got.size() * 2u);
                 assert_accuracy_ok(ref_out, bf16_vec_to_f32(got), 0.999, "per_head_gate_fused_qkv_cb");
-                continue;
+                if (cs.n_streams > 1u) continue;
             }
 
             emu.write_region(4, ac.offset_q, qkv_bf16.data(), qkv_bf16.size() * 2u);
