@@ -4394,6 +4394,12 @@ struct GdnStages {
     bool wy_fused_out = false;
 
     void convolution(uint32_t head_rows);
+    bool try_grouped_convolution();
+    struct ConvTile {
+        uint32_t taps, tap_stride, weights, weight_stride, acc, prod;
+    };
+    void convolve(CoreCmdStream& st, uint32_t tm, uint32_t tw, uint32_t ch,
+                  const ConvTile& tile, bool first_at_end) const;
     void gates();
     void normalize_qk();
     void recurrence();
@@ -4441,7 +4447,8 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
                                cfg.conv_state_slot_stride && cfg.rec_state_slot_stride &&
                                !(disable_batch && disable_batch[0] && disable_batch[0] != '0') &&
                                (whole_chunks || stages.try_grouped_recurrence(/*check_only=*/true));
-    if (cfg.n_seqs > 1u && (n_seq_tokens > 1u || cfg.gdn_is_replay)) {
+    const bool grouped_conv = batch_prefill && stages.try_grouped_convolution();
+    if (!grouped_conv && cfg.n_seqs > 1u && (n_seq_tokens > 1u || cfg.gdn_is_replay)) {
         for (uint32_t s = 0; s < cfg.n_seqs; ++s) {
             GdnCoreConfig sub = cfg;
             sub.M = n_seq_tokens;
@@ -4945,6 +4952,137 @@ bool GdnStages::try_fused_decode_m1() {
     return true;
 }
 
+// Taps and weights may have different physical pitches on the last panel.
+// A locally shifted panel keeps its first tap at the end of the ring.
+void GdnStages::convolve(CoreCmdStream& st, uint32_t tm, uint32_t tw, uint32_t ch,
+                         const ConvTile& tile, bool first_at_end) const {
+    const auto t0 = tile.taps, acc = tile.acc, prod = tile.prod;
+    const uint32_t pitch = div_up(tm, kNpuNum) * tw * 4;
+    for (uint32_t k = 0; k < 4; ++k) {
+        const uint32_t tap = first_at_end ? (k + 3u) % 4u : k;
+        emit_ar_bcast_c(st, ArEuType::Mul, TiuPrec::Fp32, tm, tw,
+                        k == 0 ? acc : prod, t0 + tap * pitch, tile.weights + k * tile.weight_stride);
+        if (k) emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, tm, tw, acc, acc, prod);
+    }
+    emit_lmem_fp32_sigmoid(st, tm, tw, acc, prod, t0, t0 + tile.tap_stride,
+                           t0 + 2u * tile.tap_stride, t0 + 3u * tile.tap_stride);
+    emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, tm, tw, acc, acc, prod);
+    if (ch < 2u * key_dim) {
+        // Each contiguous D-element piece is one whole
+        // head, even in a partial last lane group. Inactive
+        // lanes are reduced independently and never stored.
+        const uint32_t rows = div_up(tm, kNpuNum) * kNpuNum * (tw / D);
+        emit_reduce_w(st, ReduceEuType::PowerSum, TiuPrec::Fp32, rows, D, t0, acc);
+        emit_ar_const(st, ArEuType::Add, TiuPrec::Fp32, rows, 1, t0, t0, f32_bits(1e-6f));
+        emit_rsqrt_fp32(st, rows, 1, t0, t0);
+        if (ch < key_dim)
+            emit_ar_const(st, ArEuType::Mul, TiuPrec::Fp32, rows, 1, t0, t0, f32_bits(q_scale));
+        emit_ar_bcast_w(st, ArEuType::Mul, TiuPrec::Fp32, rows, D, acc, acc, t0);
+    }
+}
+
+// Keep a whole number of lane groups per stream. A tile holds the histories
+// in separate rows while the MAC, normalization and stores see contiguous tokens.
+bool GdnStages::try_grouped_convolution() {
+    const uint32_t tokens = n_seq_tokens;
+    const uint32_t n = cfg.n_seqs;
+    // Amortize the four local shifts across at least as many streams.
+    // Never narrow the channel tile to fit a group. Doing so would add
+    // strided transfers and repeat the four weight broadcasts.
+    if (n < cfg.conv_kernel || n > UINT16_MAX || tokens % kNpuNum || D % kNpuNum || cfg.gdn_is_replay ||
+        cfg.conv_state_slot_stride % 4 || cfg.conv_state_slot_stride / 4 > UINT32_MAX ||
+        uint64_t(tokens) * conv_dim > UINT32_MAX || uint64_t(cfg.M) * D > UINT32_MAX) return false;
+    const uint32_t per_core = k_per_core * D;
+    const uint32_t tm = cfg.M;
+    // Four BF16 windows, four FP32 taps, accumulator and four weights.
+    // The product reuses the BF16 windows after the four-way cast.
+    const uint64_t bytes_per_channel = (7ull * (tm / kNpuNum) + 4u) * sizeof(float);
+    const uint32_t cap = std::min(k_per_core, std::max(1u, 512u / D)) * D;
+    // The descriptor savings are fixed per stream. For larger input panels,
+    // the four local copies outweigh those savings.
+    constexpr uint32_t max_panel_bytes = 32u * 1024u;
+    if (cap > kLaneSize / bytes_per_channel ||
+        uint64_t(tokens) * cap * sizeof(uint16_t) > max_panel_bytes) return false;
+
+    peak_lmem = std::max(peak_lmem, static_cast<uint32_t>(bytes_per_channel * cap));
+    const auto state_stride = static_cast<uint32_t>(cfg.conv_state_slot_stride / 4u);
+    for (uint32_t c = 0; c < num_cores; ++c) {
+        auto& st = cmd_buf.core(c);
+        for (uint32_t plane = 0; plane < 2u + ratio; ++plane) {
+            for (uint32_t lo = 0; lo < per_core; lo += cap) {
+                const uint32_t ch = plane * key_dim + c * per_core + lo;
+                const uint32_t tw = std::min(cap, per_core - lo);
+                const uint32_t pitch = tm / kNpuNum * tw * 4u;
+                const uint32_t x_bf = 0;
+                const uint32_t t0 = 2u * pitch, acc = t0 + 4u * pitch;
+                const uint32_t prod = x_bf, weights = acc + pitch;
+                // The prefix and tail casts use t0. A padded BF16 stream
+                // fits in an FP32 panel since tokens >= kNpuNum.
+                const uint32_t raw = t0 + 2u * pitch;
+                const uint32_t raw_stride = (tokens / kNpuNum + 1u) * tw;
+                const uint64_t state = cfg.offset_conv_state + uint64_t(ch) * 4u;
+                const uint64_t input = cfg.offset_qkv + uint64_t(ch) * 2u;
+                const uint8_t tag = cfg.tag_conv_w ? cfg.tag_conv_w : cfg.tag_weights;
+                auto taps = make_s2l_2d(1u, tw, conv_dim, DmaFormat::Fp32, tag,
+                                         cfg.offset_conv_w + uint64_t(ch) * 4u, t0);
+                taps.src_nsize = taps.dst_nsize = 4;
+                st.emit_dma_tensor(taps, PatchRole::Weight, PatchRole::None, cfg.slot_conv_w);
+                emit_lane_bcast(st, TiuPrec::Fp32, tw, weights, t0, 4);
+
+                auto history = make_s2l_2d(3u, tw, conv_dim, DmaFormat::Fp32,
+                                            cfg.tag_conv_state, state + uint64_t(conv_dim) * 4u, t0);
+                history.src_nsize = history.dst_nsize = n;
+                history.src_nstride = state_stride;
+                st.emit_dma_tensor(history, PatchRole::Custom, PatchRole::None, cfg.slot_conv_state);
+                emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, 3u, tw, x_bf, t0, n);
+                auto prefix = make_s2l_2d(3u, tw, tw, DmaFormat::Bf16, cfg.tag_act, input, raw);
+                prefix.src_nsize = prefix.dst_nsize = n;
+                prefix.src_addr = make_lmem_dma_addr(x_bf);
+                prefix.src_nstride = tw;
+                prefix.dst_nstride = raw_stride;
+                st.emit_dma_tensor(prefix);
+
+                // These sequences have at least one full group of lanes. The last
+                // four projected rows completely determine the new state.
+                auto tail = make_s2l_2d(4u, tw, conv_dim, DmaFormat::Bf16, cfg.tag_act,
+                                         input + uint64_t(tokens - 4u) * conv_dim * 2u, x_bf);
+                tail.src_nsize = tail.dst_nsize = n;
+                tail.src_nstride = tokens * conv_dim;
+                st.emit_dma_tensor(tail);
+                emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, 4u, tw, t0, x_bf, n);
+                auto commit = make_l2s_2d(4u, tw, conv_dim, DmaFormat::Fp32, t0, cfg.tag_conv_state, state);
+                commit.src_nsize = commit.dst_nsize = n;
+                commit.dst_nstride = state_stride;
+                st.emit_dma_tensor(commit, PatchRole::None, PatchRole::Custom, cfg.slot_conv_state);
+
+                auto rows = make_s2l_2d(tokens, tw, conv_dim, DmaFormat::Bf16, cfg.tag_act, input, raw);
+                rows.src_nsize = rows.dst_nsize = n;
+                rows.dst_nstride = raw_stride;
+                rows.dst_addr = make_lmem_dma_addr(raw + 3u * kLaneSize);
+                st.emit_dma_tensor(rows);
+                for (uint32_t k = 0; k < 4; ++k) {
+                    auto d = make_s2l_2d(tokens, tw, tw, DmaFormat::Bf16, cfg.tag_act, input,
+                                         x_bf + k * pitch / 2u);
+                    d.src_addr = make_lmem_dma_addr(raw + k * kLaneSize);
+                    d.src_nsize = d.dst_nsize = n;
+                    d.src_nstride = raw_stride;
+                    st.emit_dma_tensor(d);
+                }
+                emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tm, tw, t0, x_bf, 4);
+                convolve(st, tm, tw, ch, {t0, pitch, weights, tw * 4u, acc, prod}, false);
+                auto out = make_l2s_2d(tm, D, D, DmaFormat::Fp32, acc, cfg.tag_act,
+                                       cfg.offset_qkv_act + uint64_t(ch) * tm * 4u);
+                out.src_nsize = out.dst_nsize = static_cast<uint16_t>(tw / D);
+                out.src_nstride = D;
+                out.src_cstride = tw;
+                out.dst_nstride = tm * D;
+                st.emit_dma_tensor(out);
+            }
+        }
+    }
+    return true;
+}
+
 void GdnStages::convolution(uint32_t head_rows) {
     // ------------------------------------------------------------------------
     // Stage 1: Depthwise Causal Conv1d (k=4) + persistent conv_state + SiLU
@@ -5249,7 +5387,7 @@ void GdnStages::convolution(uint32_t head_rows) {
         const uint32_t bf_sz = lmem_tensor_bytes(tm_cap, tw_cap, TiuPrec::Bf16);
         const uint32_t x_bf = alloc(4u * bf_sz + halo);
         // Four converted taps become temporary sigmoid scratch after the MACs.
-        const uint32_t t0 = alloc(f_sz), t1 = alloc(f_sz), t2 = alloc(f_sz), t3 = alloc(f_sz);
+        const uint32_t t0 = alloc(4u * f_sz);
         const uint32_t accum[2] = {alloc(f_sz), alloc(f_sz)};
         const uint32_t prod = alloc(f_sz);
         const uint32_t w0 = alloc(lmem_tensor_bytes(1u, tw_cap, TiuPrec::Fp32));
@@ -5388,27 +5526,7 @@ void GdnStages::convolution(uint32_t head_rows) {
                         st.parallel_begin();
                         if (start > 0) store(start - tm_cap, slot ^ 1u);
                         if (cfg.M - start > tm_cap) load(start + tm_cap);
-                        const uint32_t pitch = div_up(tm, kNpuNum) * tw * 4;
-                        for (uint32_t k = 0; k < 4; ++k) {
-                            const uint32_t tap = local_shift ? (k + 3u) % 4u : k;
-                            emit_ar_bcast_c(st, ArEuType::Mul, TiuPrec::Fp32, tm, tw,
-                                            k == 0 ? acc : prod, t0 + tap * pitch, w_bc[k]);
-                            if (k) emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, tm, tw, acc, acc, prod);
-                        }
-                        emit_lmem_fp32_sigmoid(st, tm, tw, acc, prod, t0, t1, t2, t3);
-                        emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, tm, tw, acc, acc, prod);
-                        if (ch < 2u * key_dim) {
-                            // Each contiguous D-element piece is one whole
-                            // head, even in a partial last lane group. Inactive
-                            // lanes are reduced independently and never stored.
-                            const uint32_t rows = div_up(tm, kNpuNum) * kNpuNum * (tw / D);
-                            emit_reduce_w(st, ReduceEuType::PowerSum, TiuPrec::Fp32, rows, D, t0, acc);
-                            emit_ar_const(st, ArEuType::Add, TiuPrec::Fp32, rows, 1, t0, t0, f32_bits(1e-6f));
-                            emit_rsqrt_fp32(st, rows, 1, t0, t0);
-                            if (ch < key_dim)
-                                emit_ar_const(st, ArEuType::Mul, TiuPrec::Fp32, rows, 1, t0, t0, f32_bits(q_scale));
-                            emit_ar_bcast_w(st, ArEuType::Mul, TiuPrec::Fp32, rows, D, acc, acc, t0);
-                        }
+                        convolve(st, tm, tw, ch, {t0, f_sz, w_bc[0], tw_cap * 4u, acc, prod}, local_shift);
                         st.parallel_end();
                     }
                     store((cfg.M - 1) / tm_cap * tm_cap, slot ^ 1u);

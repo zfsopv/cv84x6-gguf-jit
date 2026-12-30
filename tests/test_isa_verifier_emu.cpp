@@ -2362,6 +2362,7 @@ TEST_CASE(g3_emu_gdn_batched_recurrence_matches_every_slot) {
         gc.num_v_heads = nv;
         gc.head_dim = d;
         gc.serial_short = true;
+        gc.slot_conv_w = kSlotGdnConvW;
         gc.rec_state_bf16 = bf16;
         gc.offset_qkv = nl.gdn_qkv;
         gc.offset_z = nl.gdn_z;
@@ -2389,6 +2390,7 @@ TEST_CASE(g3_emu_gdn_batched_recurrence_matches_every_slot) {
         const uint32_t hist = gc.gdn_is_replay ? 3u + pending : gc.conv_kernel;
         gc.conv_state_slot_stride = hist * conv * 4u + 256u;
         gc.rec_state_slot_stride = nv * d * d * (bf16 ? 2u : 4u) + 256u;
+        size_t tap_loads[2]{};
         auto run = [&](bool grouped, size_t& commands) {
             const char* opt = gc.gdn_is_replay ? "CV84X6_NO_GDN_REPLAY_BATCH" :
                               tokens <= 32 ? "CV84X6_NO_GDN_SERIAL_BATCH" : "CV84X6_NO_GDN_PREFILL_BATCH";
@@ -2400,6 +2402,9 @@ TEST_CASE(g3_emu_gdn_batched_recurrence_matches_every_slot) {
             ASSERT_TRUE(peak <= kLaneSize);
             ASSERT_TRUE(verify_cmd_buffer(cmd).ok);
             commands = cmd.core(0).bdc_cmd_count() + cmd.core(0).gdma_cmd_count();
+            for (const auto& p : cmd.patch_table()) {
+                if (p.role == PatchRole::Weight && p.slot_id == kSlotGdnConvW) ++tap_loads[grouped];
+            }
             IsaEmulator emu;
             DetRng rng(0x351A6u);
             emu.alloc_region(gc.tag_act, nl.total_bytes);
@@ -2457,14 +2462,18 @@ TEST_CASE(g3_emu_gdn_batched_recurrence_matches_every_slot) {
         const auto got = run(true, after);
         ASSERT_TRUE(got == ref);
         ASSERT_TRUE(expect_grouped ? after < before : after == before);
+        return tap_loads[1] > 0 && tap_loads[1] < tap_loads[0];
     };
     compare(1, 16, 1, 3, 2, false, true);
     compare(2, 64, 2, 7, 3, true, true);
     compare(4, 128, 3, 32, 1, true, true);
     compare(1, 128, 4, 11, 2, false, true);
     compare(1, 256, 4, 32, 1, true, false);
-    compare(1, 64, 1, 64, 3, false, true);
-    compare(2, 128, 3, 64, 4, true, true);
+    // Complete lane groups share four convolution taps across streams.
+    ASSERT_TRUE(compare(1, 16, 2, 16, 4, false, true));
+    ASSERT_TRUE(compare(2, 64, 1, 32, 5, true, true));
+    ASSERT_TRUE(!compare(1, 64, 1, 64, 3, false, true));
+    ASSERT_TRUE(compare(2, 128, 3, 64, 4, true, true));
     compare(1, 128, 2, 128, 3, false, true);
     compare(1, 64, 1, 65, 2, true, false);
     // Verify, accept a prefix longer than the next packet, reject all and
