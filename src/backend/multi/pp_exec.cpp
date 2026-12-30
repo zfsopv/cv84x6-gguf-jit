@@ -331,9 +331,18 @@ void run_dense_pp_stage_chunk(DenseRequest& req, const PpChunkSpec& ck, uint32_t
                                                   : nullptr,
                                               batch.mask_cols);
     const uint32_t chunk_seqs = (batch.n_gdn_layers && !ck.contiguous) ? state.gdn_n_seqs : 1u;
+    // Only the terminal rank can discard hidden rows. Stage handoffs,
+    // embeddings and draft catch-up always consume the complete result.
+    const bool state_only = ck.contiguous && g.has_lm_head && !ctx.stage_output_keep_in_ion &&
+                            !g.final_hidden_tensor && !req.want_all_outputs && !state.gdn_is_replay &&
+                            ctx.host_outids_buf.size() == g.n_outputs &&
+                            std::none_of(ctx.host_outids_buf.begin(), ctx.host_outids_buf.end(), [&](int32_t id) {
+                                return uint32_t(id) - ck.c0 < cur_M;
+                            });
     uint64_t plan_key = g.structural_hash ^
                         (static_cast<uint64_t>(cur_M) << 32) ^
                         (static_cast<uint64_t>(kv_bucket) * 0x9e3779b97f4a7c15ULL) ^
+                        (static_cast<uint64_t>(state_only) << 59) ^
                         (static_cast<uint64_t>(causal) << 58) ^
                         detail::recurrent_plan_key(chunk_seqs, packed.view.rows, state.gdn_replay_n_pend,
                                                    state.gdn_replay_keep && ck.is_last,
@@ -354,6 +363,7 @@ void run_dense_pp_stage_chunk(DenseRequest& req, const PpChunkSpec& ck, uint32_t
         pcfg.kv_bucket = kv_bucket;
         pcfg.max_seq = batch.max_seq;
         pcfg.fuse_head = false;
+        pcfg.state_only_last = state_only;
         pcfg.fa_causal_suffix = causal;
         pcfg.gdn_n_seqs = chunk_seqs;
         pcfg.index_streams = packed.view.rows;
