@@ -342,7 +342,9 @@ TEST_CASE(match_mtp_graph_and_4core_jit) {
         ggml_tensor* d2t = nullptr;
 
         if (tc.use_d2t) {
-            d2t = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, draft_vocab);
+            // Exercise both SET_ROWS index types, including batched verification.
+            const auto index_type = tc.n_outputs > 1 ? GGML_TYPE_I64 : GGML_TYPE_I32;
+            d2t = ggml_new_tensor_1d(ctx, index_type, draft_vocab);
             ggml_tensor* fill_buf = ggml_fill(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, full_vocab, tc.n_outputs),
                                               -std::numeric_limits<float>::infinity());
             logits = ggml_set_rows(ctx, fill_buf,

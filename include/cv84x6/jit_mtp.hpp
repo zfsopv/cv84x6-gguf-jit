@@ -79,7 +79,7 @@ struct MatchedMtpGraph {
     const ggml_tensor* logits_tensor = nullptr;     // Final res->t_logits [full_vocab_size, n_outputs]
 
     bool has_d2t = false;
-    const ggml_tensor* d2t_tensor = nullptr;     // [draft_vocab_size] I32
+    const ggml_tensor* d2t_tensor = nullptr;     // [draft_vocab_size] I32 or I64
     uint32_t draft_vocab_size = 0;               // lm_head output dim (== full_vocab_size if !has_d2t)
     uint32_t full_vocab_size = 0;                // Final logits dim (vocab size of target model)
 
