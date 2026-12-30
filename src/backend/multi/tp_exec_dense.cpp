@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "tp_exec_internal.hpp"
+#include "tp_c2c_layer.hpp"
 #include "tp_prefill.hpp"
 #include "backend/conversion.hpp"
 #include "recurrent_move.hpp"
@@ -45,6 +46,72 @@ struct TpDenseExecContext {
 // Dense TP=N Plan Builder (Decode & Prefill)
 // ============================================================================
 
+// Each command group contains complete reductions. Consecutive layers of
+// the same kind share a launch, and only GDN spans survive a KV bucket change.
+// The image is immutable. It can be shifted only when every layer and every
+// live tensor within each tag moves by the same page-aligned displacement.
+TpDenseRankPlan::BoundSegment bind_tp_segment(BackendContext& sc, BareRuntime& rt,
+        const TransformerLayerConfig* layers, size_t& count, const C2cPrefillChunkPolicy& policy,
+        TpC2cTemplates& current, const TpC2cTemplates* previous) {
+    using Bindings = detail::LayerBindings;
+    using Bases = Bindings::Bases;
+    auto match = [&](const TpC2cSegment& image, Bases& shift) {
+        if (image.layers.size() != count) return false;
+        for (size_t i = 0; i < count; ++i) {
+            auto cfg = layers[i];
+            auto binding = unbind_tp_prefill_layer(cfg);
+            const auto& saved = image.layers[i];
+            if (!saved.shape.matches(cfg, LayerPart::Whole)) return false;
+            const auto origin = binding.rebase(image.usage, /*per_stream_kv=*/true);
+            if (!(saved.binding == binding)) return false;
+            for (size_t tag = 0; tag < shift.size(); ++tag) {
+                if (origin[tag] < saved.origin[tag]) return false;
+                const auto delta = origin[tag] - saved.origin[tag];
+                if (i && shift[tag] != delta) return false;
+                shift[tag] = delta;
+            }
+        }
+        return true;
+    };
+    Bases shift{};
+    for (const auto& segment : current.images) {
+        if (match(*segment, shift)) return {segment->program, shift, count};
+    }
+    if (previous) {
+        for (const auto& segment : previous->images) {
+            if (!match(*segment, shift)) continue;
+            current.images.push_back(segment);
+            return {segment->program, shift, count};
+        }
+    }
+
+    MultiCoreCmdBuffer cmd(rt.topology());
+    uint16_t msg = 0x18;
+    uint32_t seq = 0;
+    for (size_t i = 0; i < count; ++i) {
+        auto cfg = layers[i];
+        cfg.skip_start_barrier = i > 0;
+        append_tp_pair_layer(cmd, cfg, msg, seq);
+        if (should_flush_c2c_prefill_segment(cmd, static_cast<uint32_t>(i + 1), policy)) {
+            count = i + 1;
+            break;
+        }
+    }
+    cmd.finalize();
+    auto image = std::make_shared<TpC2cSegment>();
+    image->usage = Bindings::usage(cmd);
+    image->layers.resize(count);
+    for (size_t i = 0; i < count; ++i) {
+        auto& saved = image->layers[i];
+        saved.shape.cfg = layers[i];
+        saved.binding = unbind_tp_prefill_layer(saved.shape.cfg);
+        saved.origin = saved.binding.rebase(image->usage, /*per_stream_kv=*/true);
+    }
+    image->program = detail::StaticProgram::share(rt, cmd, sc.opt_mmap_ion);
+    current.images.push_back(image);
+    return {image->program, {}, count};
+}
+
 TpDenseRankPlan build_tp_dense_rank_plan(BackendContext& sc,
                                          BareRuntime& rt,
                                          const MatchedLlmGraph& sg,
@@ -59,7 +126,8 @@ TpDenseRankPlan build_tp_dense_rank_plan(BackendContext& sc,
                                          bool use_c2c,
                                          size_t n_ranks,
                                          uint32_t rank,
-                                         C2cTopologyKind c2c_topo) {
+                                         C2cTopologyKind c2c_topo,
+                                         TpC2cTemplates* recurrent = nullptr) {
     TpDenseRankPlan plan;
     plan.M = pcfg.M;
     plan.kv_bucket = pcfg.kv_bucket;
@@ -165,6 +233,42 @@ TpDenseRankPlan build_tp_dense_rank_plan(BackendContext& sc,
         // Decode (M <= 8): single-launch fused all-layers + OutputHead with in-graph C2C AllReduce.
         // Prefill (M > 8): layer-chunked C2C segments bounded by layer count & 20-bit cmd_id watermark.
         const int env_chunk_layers = env_int("CV84X6_C2C_PREFILL_CHUNK_LAYERS", 0);
+        if (recurrent && env_chunk_layers <= 0 && n_ranks == 2 && !ffn_only && !include_head &&
+            pcfg.M >= 128 && pcfg.fa_n_streams > 1 && pcfg.fa_per_stream_kv_read &&
+            pcfg.fa_n_streams == pcfg.gdn_n_seqs && !pcfg.gdn_is_replay && gdn_nk &&
+            !env_flag("CV84X6_NO_TP_LAYER_REBASE") &&
+            std::none_of(sg.layers.begin(), sg.layers.end(), [](const auto& l) {
+                return l.ffn_post_norm_w || l.out_scale || l.has_gated_ple;
+            })) {
+            TpC2cTemplates next, attention;
+            const auto& nl = plan.neuron_layout;
+            next.owner = {sg.structural_hash, pcfg.M, pcfg.fa_n_streams, pcfg.gdn_conv_slot_stride,
+                          pcfg.gdn_rec_slot_stride, nl.total_bytes, nl.attn_out, nl.gdn_qkv, rank,
+                          static_cast<uint64_t>(c2c_topo), rt.num_cores(), rt.core_start()};
+            const bool reuse = recurrent->owner == next.owner;
+            const auto policy = resolve_c2c_prefill_chunk_policy(pcfg.M, n_layers, env_chunk_layers);
+            std::vector<TransformerLayerConfig> layers(n_layers);
+            for (size_t i = 0; i < n_layers; ++i) {
+                auto& tc = layers[i];
+                uint64_t conv_w_off = 0;
+                fill_tp_dense_layer_cfg(sc, sg, i, pcfg.M, pcfg.kv_bucket, pcfg.max_seq,
+                                        n_heads, n_kv_heads, head_dim, rotary_dim, nl, plan.rope_layout,
+                                        wbuf, kv_buf, rec_buf, layer_gdn_conv4[i], layer_gdn_convw[i],
+                                        pcfg, fused_swiglu, tc, conv_w_off);
+                tc.fuse_input_res_norm = i > 0;
+            }
+            for (size_t i = 0; i < n_layers; ) {
+                const bool gdn = layers[i].is_gdn;
+                size_t count = 1;
+                while (i + count < n_layers && count < policy.max_layers_per_seg &&
+                       layers[i + count].is_gdn == gdn) ++count;
+                plan.c2c_segments.push_back(bind_tp_segment(sc, rt, &layers[i], count, policy,
+                        gdn ? next : attention, gdn && reuse ? recurrent : nullptr));
+                i += count;
+            }
+            *recurrent = std::move(next);
+            return plan;
+        }
         C2cPrefillChunkPolicy chunk_policy =
             resolve_c2c_prefill_chunk_policy(pcfg.M, n_layers, env_chunk_layers);
         const uint32_t ar_elems = pcfg.M * sg.hidden_size;
@@ -985,6 +1089,7 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
     ctx.pending_hidden_bf16.assign(static_cast<size_t>(collect_rows) * g.hidden_size, 0);
 
     const bool use_c2c_pp = group.c2c_allreduce_ready();
+    if (use_c2c_pp) cache.c2c_recurrent.resize(n_ranks);
     const bool disable_ab = env_flag("CV84X6_TP_NO_OVERLAP") || use_c2c_pp;
     const int env_ab = env_int("CV84X6_TP_PREFILL_AB", 0);
     const bool is_equal_ms_pp = b0.equal_streams(sc0) &&
@@ -1139,7 +1244,8 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
                                                     pcfg, rs[r].state.gdn_conv4_layer_offs,
                                                     rs[r].gdn_conv_w_offs, ffn_only, /*include_head=*/false,
                                                     use_c2c_pp, n_ranks, static_cast<uint32_t>(r),
-                                                    group.c2c_status().topology_kind);
+                                                    group.c2c_status().topology_kind,
+                                                    use_c2c_pp ? &cache.c2c_recurrent[r] : nullptr);
             });
         });
 
@@ -1296,10 +1402,20 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
         auto tp_c0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if ((*plans)[0].c2c_fused) {
             // Layer-chunked fused TP=2 Prefill with hardware C2C AllReduce (L2 SRAM tiled).
-            const size_t n_segs = (*plans)[0].c2c_fused_segs.size();
-            for (size_t r = 1; r < n_ranks; ++r) {
-                if ((*plans)[r].c2c_fused_segs.size() != n_segs) {
+            const bool rebased = !(*plans)[0].c2c_segments.empty();
+            const size_t n_segs = rebased ? (*plans)[0].c2c_segments.size() : (*plans)[0].c2c_fused_segs.size();
+            for (size_t r = 0; r < n_ranks; ++r) {
+                const auto& pl = (*plans)[r];
+                if ((rebased ? pl.c2c_segments.size() : pl.c2c_fused_segs.size()) != n_segs) {
                     return GGML_STATUS_FAILED;
+                }
+                // Rank-local command watermarks must agree on every boundary
+                // before submitting either side of the first collective.
+                if (rebased && r > 0) {
+                    for (size_t i = 0; i < n_segs; ++i) {
+                        if (pl.c2c_segments[i].layers != (*plans)[0].c2c_segments[i].layers)
+                            return GGML_STATUS_FAILED;
+                    }
                 }
             }
             auto build_fused_pp_base_req = [&](size_t r) {
@@ -1357,11 +1473,21 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
             for (size_t seg = 0; seg < n_segs; ++seg) {
                 for (size_t r = 0; r < n_ranks; ++r) {
                     MultiFullnetRequest req = base_reqs[r];
-                    (*plans)[r].c2c_fused_segs[seg].fill_request(req);
+                    const auto& pl = (*plans)[r];
+                    if (rebased) {
+                        const auto& segment = pl.c2c_segments[seg];
+                        for (auto& in : req.inputs) in.user_addr += segment.bases[extract_tag(in.compiled_addr)];
+                        segment.image->fill_request(req);
+                    } else {
+                        pl.c2c_fused_segs[seg].fill_request(req);
+                    }
                     rs[r].rt->launch_async(req);
                     ctx.multi_sub_ctxs[r]->stats.multi_fullnet_launches++;
                 }
-                sync_all_ranks();
+                // Keep both queues in lockstep and drain before either reaches
+                // its automatic per-device throttle.
+                if (!rebased || (seg + 1) % BareRuntime::kMaxInflight == 0 || seg + 1 == n_segs)
+                    sync_all_ranks();
             }
             if (prof) cache.prof.pp_compute_us += us_since(tp_c0);
             collect_final_rows(sc0.neuron_ion, (*plans)[0].neuron_layout, A);

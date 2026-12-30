@@ -4,6 +4,7 @@
 #include "cv84x6/jit_layer.hpp"
 #include "cv84x6/jit_moe.hpp"
 #include "cv84x6/runtime.hpp"
+#include "backend/multi/tp_c2c_layer.hpp"
 #include "../sim/hw_profile.hpp"
 #include "isa_emulator.hpp"
 #include "isa_verifier.hpp"
@@ -1222,6 +1223,58 @@ TEST_CASE(c2c_prefill_chunked_dual_rank_g3_bit_exact) {
         std::vector<uint16_t> chk2_r0, chk2_r1, chk4_r0, chk4_r1;
         run_c2c_policy(pol_2seg, 2u, chk2_r0, chk2_r1);
         run_c2c_policy(pol_4seg, 4u, chk4_r0, chk4_r1);
+
+        // Bind separate weight and KV bases to the same immutable layer.
+        // Compare both ranks against the fully fused command stream, including
+        // the previous FFN residual at every layer boundary.
+        if (!has_4norm && !do_embd_norm) {
+            std::array<IsaEmulator, 2> emus;
+            init_emu_pair(emus);
+            constexpr uint8_t weights = 21, keys = 22, values = 23;
+            for (size_t r = 0; r < 2; ++r) {
+                auto& emu = emus[r];
+                const auto& img = imgs[r];
+                emu.alloc_region(weights, img.weight_bytes.size(), false, false);
+                emu.write_region(weights, 0, img.weight_bytes.data(), img.weight_bytes.size());
+                emu.alloc_region(keys, img.kv_total_bytes, true, false);
+                emu.alloc_region(values, img.kv_total_bytes, true, false);
+            }
+            std::array<MultiCoreCmdBuffer, 2> templates;
+            for (uint32_t i = 0; i < kLayers; ++i) {
+                std::array<MultiCoreCmdBuffer, 2> cmds;
+                for (size_t r = 0; r < 2; ++r) {
+                    auto cfg = make_layer_cfg(r, i);
+                    cfg.fuse_input_res_norm = i > 0;
+                    auto bindings = backend::unbind_tp_prefill_layer(cfg);
+                    if (i < 2) {
+                        uint16_t msg = 0x18;
+                        uint32_t seq = 0;
+                        templates[i] = MultiCoreCmdBuffer(CoreTopology{});
+                        backend::append_tp_pair_layer(templates[i], cfg, msg, seq);
+                        templates[i].finalize();
+                    }
+                    auto& cmd = cmds[r];
+                    cmd = templates[i > 0];
+                    auto bases = bindings.rebase(detail::LayerBindings::usage(cmd));
+                    ASSERT_TRUE(bindings.apply(cmd) > 0);
+                    ASSERT_TRUE(verify_cmd_buffer(cmd).ok);
+                    const auto& img = imgs[r];
+                    auto bind = [&](uint8_t tag, uint8_t store, uint64_t size) {
+                        ASSERT_TRUE(bases[tag] < size);
+                        emus[r].bind_alias_region(tag, store, bases[tag], size - bases[tag], store != weights);
+                    };
+                    bind(kTagLayerWeights, weights, img.weight_bytes.size());
+                    bind(kTagKvKRead, keys, img.kv_total_bytes);
+                    bind(kTagKvKWrite, keys, img.kv_total_bytes);
+                    bind(kTagKvVRead, values, img.kv_total_bytes);
+                    bind(kTagKvVWrite, values, img.kv_total_bytes);
+                }
+                ASSERT_TRUE(IsaEmulator::execute_dual_rank_c2c(
+                    emus[0], emus[1], cmds[0], cmds[1], /*poison_lmem=*/true).ok);
+            }
+            ASSERT_TRUE(read_final_hidden(emus[0]) == ref_1seg_r0);
+            ASSERT_TRUE(read_final_hidden(emus[1]) == ref_1seg_r1);
+        }
 
         // 3. Host-TP reference (per-layer Attn + host BF16 sum AR + FFN + host BF16 sum AR [+ post-AR norm])
         std::array<IsaEmulator, 2> host_emus;
