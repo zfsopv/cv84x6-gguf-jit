@@ -606,7 +606,8 @@ static void emit_layer_inputs(MultiCoreCmdBuffer& cmd, const TransformerLayerCon
 }
 
 template<class Next>
-static void emit_layer_fa(MultiCoreCmdBuffer& cmd, const TransformerLayerConfig& cfg, Next next_msg) {
+static void emit_layer_fa(MultiCoreCmdBuffer& cmd, const TransformerLayerConfig& cfg, Next next_msg,
+                          bool write_only = false) {
     GqaAttentionConfig attn;
     attn.M = cfg.M;
     attn.kv_bucket = cfg.kv_bucket;
@@ -623,6 +624,7 @@ static void emit_layer_fa(MultiCoreCmdBuffer& cmd, const TransformerLayerConfig&
     attn.has_v_norm = cfg.has_v_norm;
     attn.v_norm_eps = cfg.v_norm_eps;
     attn.skip_kv_write = cfg.fa_skip_kv_write;
+    attn.kv_write_only = write_only;
     attn.attn_output_gate = cfg.attn_output_gate;
     attn.attn_output_gate_separate = cfg.attn_output_gate_separate;
     attn.attn_output_gate_per_head = cfg.attn_output_gate_per_head;
@@ -1063,6 +1065,19 @@ MultiCoreCmdBuffer jit_transformer_layer_4core(const TransformerLayerConfig& cfg
                                                uint32_t num_cores,
                                                uint32_t core_start) {
     return detail::jit_layer_part_4core(cfg, detail::LayerPart::Whole, num_cores, core_start);
+}
+
+MultiCoreCmdBuffer jit_transformer_kv_update_4core(const TransformerLayerConfig& cfg,
+                                                   uint32_t num_cores, uint32_t core_start) {
+    if (cfg.is_gdn || cfg.is_shortconv || cfg.fa_skip_kv_write)
+        throw std::invalid_argument("KV updates require a writable attention cache");
+    MultiCoreCmdBuffer cmd(num_cores, core_start);
+    uint16_t msg = 0x18;
+    auto next_msg = [&]() { return msg++; };
+    emit_layer_inputs(cmd, cfg, next_msg);
+    emit_layer_fa(cmd, cfg, next_msg, /*write_only=*/true);
+    cmd.finalize();
+    return cmd;
 }
 
 MultiCoreCmdBuffer detail::jit_layer_part_4core(const TransformerLayerConfig& cfg, LayerPart part,

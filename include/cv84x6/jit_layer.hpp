@@ -460,6 +460,11 @@ MultiCoreCmdBuffer jit_transformer_layer_4core(const TransformerLayerConfig& cfg
                                                uint32_t num_cores = kCoreNum,
                                                uint32_t core_start = 0);
 
+// Update the terminal attention cache when no hidden row is observed.
+MultiCoreCmdBuffer jit_transformer_kv_update_4core(const TransformerLayerConfig& cfg,
+                                                   uint32_t num_cores = kCoreNum,
+                                                   uint32_t core_start = 0);
+
 // Emit Attention (FA or GDN) + ResidualAdd1 + Post-Attention RMSNorm (without FFN or finalize).
 // Shared cleanly by Dense layers and MoE Attention+Router fusion!
 void emit_transformer_attn_and_resnorm_4core(MultiCoreCmdBuffer& cmd,

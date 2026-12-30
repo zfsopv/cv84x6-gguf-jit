@@ -280,6 +280,15 @@ TpDenseRankPlan build_tp_dense_rank_plan(BackendContext& sc,
                         gdn ? next : attention, gdn && reuse ? recurrent : nullptr, overlap));
                 i += count;
             }
+            // A standalone terminal attention layer needs only KV writes on
+            // chunks without outputs. The complete image remains available
+            // when the same bucket later contains requested logits.
+            if (pcfg.state_only_last && !layers.empty() && !layers.back().is_gdn &&
+                !layers.back().is_shortconv && !layers.back().fa_skip_kv_write &&
+                plan.c2c_segments.back().layers == 1) {
+                auto update = jit_transformer_kv_update_4core(layers.back(), rt.num_cores(), rt.core_start());
+                plan.cache_update = detail::StaticProgram::share(rt, update, sc.opt_mmap_ion);
+            }
             *recurrent = std::move(next);
             return plan;
         }
@@ -1239,6 +1248,7 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
                 pcfg.max_seq = rs[r].batch.max_seq;
                 pcfg.fa_causal_suffix = causal;
                 pcfg.fuse_head = false;
+                pcfg.state_only_last = !output_a && !st0.gdn_is_replay;
                 for (uint32_t s = 0; s < GqaAttentionConfig::kMaxTagStreams; ++s) {
                     pcfg.fa_kv_write_sub256_offs[s] = kv_w_sub256[s];
                 }
@@ -1432,6 +1442,8 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
                     }
                 }
             }
+            const bool update_only = rebased && !output_a && !st0.gdn_is_replay &&
+                std::all_of(plans->begin(), plans->end(), [](const auto& p) { return bool(p.cache_update); });
             auto build_fused_pp_base_req = [&](size_t r) {
                 auto& sc = *ctx.multi_sub_ctxs[r];
                 auto& st = rs[r];
@@ -1489,7 +1501,10 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
                 for (size_t r = 0; r < n_ranks; ++r) {
                     MultiFullnetRequest req = base_reqs[r];
                     const auto& pl = (*plans)[r];
-                    if (rebased) {
+                    if (update_only && seg + 1u == n_segs) {
+                        // This image was emitted with the actual layer bindings.
+                        pl.cache_update->fill_request(req);
+                    } else if (rebased) {
                         const auto& segment = pl.c2c_segments[seg];
                         for (auto& in : req.inputs) in.user_addr += segment.bases[extract_tag(in.compiled_addr)];
                         segment.image->fill_request(req);

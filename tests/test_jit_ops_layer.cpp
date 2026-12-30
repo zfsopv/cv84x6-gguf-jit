@@ -1487,6 +1487,29 @@ TEST_CASE(test_ncore_ops_and_layers_1_2_4_cores) {
                     const auto qkv = detail::jit_layer_part_4core(cfg, LayerPart::Qkv, nc, 0);
                     const auto fa = detail::jit_layer_part_4core(cfg, LayerPart::Attention, nc, 0);
                     const auto out = detail::jit_layer_part_4core(cfg, LayerPart::Output, nc, 0);
+                    const auto update = jit_transformer_kv_update_4core(cfg, nc, 0);
+                    const auto kv_count = [](const MultiCoreCmdBuffer& x, uint32_t slot) {
+                        size_t n = 0;
+                        for (const auto& p : x.patch_table())
+                            if ((p.role == PatchRole::KvCacheK || p.role == PatchRole::KvCacheV) &&
+                                p.slot_id == slot) ++n;
+                        return n;
+                    };
+                    for (const auto slot : {kSlotKvKWrite, kSlotKvVWrite}) {
+                        ASSERT_TRUE(kv_count(fa, slot) > 0);
+                        ASSERT_EQ(kv_count(update, slot), kv_count(fa, slot));
+                    }
+                    ASSERT_EQ(kv_count(update, kSlotKvKRead), 0u);
+                    ASSERT_EQ(kv_count(update, kSlotKvVRead), 0u);
+                    auto read_only = cfg;
+                    read_only.fa_skip_kv_write = true;
+                    bool rejected = false;
+                    try {
+                        (void)jit_transformer_kv_update_4core(read_only, nc, 0);
+                    } catch (const std::invalid_argument&) {
+                        rejected = true;
+                    }
+                    ASSERT_TRUE(rejected);
                     // Neither projection may depend on max_seq, mask shape or KV span.
                     auto wide = cfg;
                     wide.kv_bucket = 2048;

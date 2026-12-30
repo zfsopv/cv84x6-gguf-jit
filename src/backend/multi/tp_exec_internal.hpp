@@ -76,6 +76,7 @@ struct TpDenseRankPlan {
         size_t layers;
     };
     std::vector<BoundSegment> c2c_segments;
+    ProgramPtr cache_update;
 
     // Pre-encoded PreparedLaunch payloads for zero-alloc decode (rebuilt only if ION addresses change)
     uint64_t prep_addrs_hash = 0;
