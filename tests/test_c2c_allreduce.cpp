@@ -921,6 +921,63 @@ TEST_CASE(c2c_prefill_64layer_multistream_g2_audit) {
 // 7. Dual-Rank G3 Functional Emulation: 1-Launch vs Chunked C2C vs Host-TP
 //    (100% BF16 Bit-Exact for both 2-Norm and 4-Norm Deferred Post-Norm)
 // ============================================================================
+TEST_CASE(c2c_projection_reduces_partial_stripes_and_scatter) {
+    // Prime number of NPU groups per core leaves a short final stripe
+    // crossing the previous L2 slice boundaries.
+    Dq2MatMulConfig mm;
+    mm.M = 512;
+    mm.N = kCoreNum * 67 * kNpuNum;
+    mm.K = 32;
+    mm.force_tn = 8 * kNpuNum;
+    const uint32_t bytes = mm.M * mm.N * 2;
+    C2cProjection exchange{bytes, 1u};
+    MultiCoreCmdBuffer cmd(kCoreNum, 0);
+    const auto tiling = emit_dq2_matmul_4core(cmd, mm, &exchange);
+    cmd.finalize();
+    ASSERT_TRUE(exchange.emitted);
+    ASSERT_EQ(exchange.sequence, 1u + div_up(mm.N / kCoreNum, tiling.tn));
+    ASSERT_TRUE(verify_cmd_buffer(cmd).ok);
+
+    std::array<IsaEmulator, 2> ranks;
+    auto x = [](uint32_t i, uint32_t r) { return 1u + (i * 3 + r) % 7; };
+    auto w = [](uint32_t j, uint32_t r) { return 1u + (j * 5 + r) % 11; };
+    for (uint32_t r = 0; r < 2; ++r) {
+        auto& emu = ranks[r];
+        auto* in = emu.alloc_region(mm.tag_input, mm.M * mm.K * 2u);
+        auto* wt = emu.alloc_region(mm.tag_weight, mm.N * mm.K / 2u);
+        auto* q = emu.alloc_region(mm.tag_scale_zp, mm.N * 4u);
+        std::memset(emu.alloc_region(mm.tag_output, bytes * 2u), 0xff, bytes * 2u);
+        for (uint32_t i = 0; i < mm.M * mm.K; ++i) {
+            const auto v = f32_to_bf16(float(x(i / mm.K, r)));
+            std::memcpy(in + i * 2u, &v, sizeof(v));
+        }
+        for (uint32_t j = 0; j < mm.N; ++j) {
+            std::memset(wt + j * mm.K / 2u, w(j, r) * 0x11u, mm.K / 2u);
+            const auto scale = pack_dq2_scale_zp(f32_to_bf16(1.0f), 0);
+            std::memcpy(q + j * 4u, &scale, sizeof(scale));
+        }
+    }
+    ASSERT_TRUE(IsaEmulator::execute_dual_rank_c2c(ranks[0], ranks[1], cmd, cmd, true).ok);
+    std::vector<uint16_t> expected(mm.M * mm.N);
+    for (uint32_t i = 0; i < mm.M; ++i) {
+        for (uint32_t j = 0; j < mm.N; ++j) {
+            const auto sum = x(i, 0) * w(j, 0) + x(i, 1) * w(j, 1);
+            expected[i * mm.N + j] = f32_to_bf16(float(sum * mm.K));
+        }
+    }
+    for (auto& rank : ranks)
+        ASSERT_EQ(std::memcmp(rank.region_data(mm.tag_output), expected.data(), bytes), 0);
+
+    // A second M tile would reuse the scratch while the exchange is live.
+    MultiCoreCmdBuffer split(kCoreNum, 0);
+    const auto before = exchange.sequence;
+    mm.force_tm = mm.M / 2u;
+    emit_dq2_matmul_4core(split, mm, &exchange);
+    split.finalize();
+    ASSERT_TRUE(!exchange.emitted && !split.has_cdma());
+    ASSERT_EQ(exchange.sequence, before);
+}
+
 TEST_CASE(c2c_prefill_chunked_dual_rank_g3_bit_exact) {
     constexpr uint32_t kM = 16u; // Prefill (M > 8)
     constexpr uint32_t kLayers = 4u;

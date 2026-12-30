@@ -25,6 +25,36 @@ TEST_CASE(tp_prefill_selects_only_live_strips_and_retains_output_order) {
     ASSERT_TRUE(tp_prefill_output_rows(b, selected) == from_b);
 }
 
+TEST_CASE(tp_prefill_requires_matching_projection_tiles_on_both_peers) {
+    ggml_tensor down{}, output{}, other{};
+    down.type = output.type = GGML_TYPE_Q4_K;
+    down.ne[0] = 3072;
+    output.ne[0] = 1536;
+    down.ne[1] = output.ne[1] = 4096;
+    other = output;
+    cv84x6::MatchedLlmGraph a;
+    a.hidden_size = 4096;
+    a.layers.resize(2);
+    a.layers[0].is_gdn = true;
+    a.layers[0].gdn_wout = &output;
+    a.layers[1].wo = &output;
+    for (auto& layer : a.layers) layer.w_down = &down;
+    auto b = a;
+    b.layers[1].wo = &other;
+    ASSERT_TRUE(tp_same_projection_tiles(a, b));
+    other.type = GGML_TYPE_Q6_K;
+    ASSERT_TRUE(!tp_same_projection_tiles(a, b));
+    other = output;
+    other.ne[0] += 256;
+    ASSERT_TRUE(!tp_same_projection_tiles(a, b));
+    b = a;
+    ++b.layers[0].gdn_num_v_heads;
+    ASSERT_TRUE(!tp_same_projection_tiles(a, b));
+    b = a;
+    ++b.layers[1].ffn_size;
+    ASSERT_TRUE(!tp_same_projection_tiles(a, b));
+}
+
 TEST_CASE(tp_plan_cache_evicts_before_build_and_recovers_in_fifo_order) {
     TpPlanCache<std::shared_ptr<int>, 2> cache;
     BackendStats stats;

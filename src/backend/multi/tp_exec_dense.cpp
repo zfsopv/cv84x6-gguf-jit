@@ -65,7 +65,7 @@ struct TpDenseExecContext {
 // live tensor within each tag moves by the same page-aligned displacement.
 TpDenseRankPlan::BoundSegment bind_tp_segment(BackendContext& sc, BareRuntime& rt,
         const TransformerLayerConfig* layers, size_t& count, const C2cPrefillChunkPolicy& policy,
-        TpC2cTemplates& current, const TpC2cTemplates* previous) {
+        TpC2cTemplates& current, const TpC2cTemplates* previous, bool overlap) {
     using Bindings = detail::LayerBindings;
     using Bases = Bindings::Bases;
     auto match = [&](const TpC2cSegment& image, Bases& shift) {
@@ -104,7 +104,7 @@ TpDenseRankPlan::BoundSegment bind_tp_segment(BackendContext& sc, BareRuntime& r
     for (size_t i = 0; i < count; ++i) {
         auto cfg = layers[i];
         cfg.skip_start_barrier = i > 0;
-        append_tp_pair_layer(cmd, cfg, msg, seq);
+        append_tp_pair_layer(cmd, cfg, msg, seq, overlap);
         if (should_flush_c2c_prefill_segment(cmd, static_cast<uint32_t>(i + 1), policy)) {
             count = i + 1;
             break;
@@ -140,7 +140,8 @@ TpDenseRankPlan build_tp_dense_rank_plan(BackendContext& sc,
                                          size_t n_ranks,
                                          uint32_t rank,
                                          C2cTopologyKind c2c_topo,
-                                         TpC2cTemplates* recurrent = nullptr) {
+                                         TpC2cTemplates* recurrent = nullptr,
+                                         bool overlap = false) {
     TpDenseRankPlan plan;
     plan.M = pcfg.M;
     plan.kv_bucket = pcfg.kv_bucket;
@@ -257,7 +258,7 @@ TpDenseRankPlan build_tp_dense_rank_plan(BackendContext& sc,
             const auto& nl = plan.neuron_layout;
             next.owner = {sg.structural_hash, pcfg.M, pcfg.fa_n_streams, pcfg.gdn_conv_slot_stride,
                           pcfg.gdn_rec_slot_stride, nl.total_bytes, nl.attn_out, nl.gdn_qkv, rank,
-                          static_cast<uint64_t>(c2c_topo), rt.num_cores(), rt.core_start()};
+                          static_cast<uint64_t>(c2c_topo), rt.num_cores(), rt.core_start(), overlap};
             const bool reuse = recurrent->owner == next.owner;
             const auto policy = resolve_c2c_prefill_chunk_policy(pcfg.M, n_layers, env_chunk_layers);
             std::vector<TransformerLayerConfig> layers(n_layers);
@@ -276,7 +277,7 @@ TpDenseRankPlan build_tp_dense_rank_plan(BackendContext& sc,
                 while (i + count < n_layers && count < policy.max_layers_per_seg &&
                        layers[i + count].is_gdn == gdn) ++count;
                 plan.c2c_segments.push_back(bind_tp_segment(sc, rt, &layers[i], count, policy,
-                        gdn ? next : attention, gdn && reuse ? recurrent : nullptr));
+                        gdn ? next : attention, gdn && reuse ? recurrent : nullptr, overlap));
                 i += count;
             }
             *recurrent = std::move(next);
@@ -367,6 +368,8 @@ TpDenseRankPlan build_tp_dense_rank_plan(BackendContext& sc,
                                               plan.neuron_layout.proj_tmp,
                                               ar_elems, msg, c2c_seq);
                 emit_post_ar_ffn_norm(tcfg);
+            } else if (overlap) {
+                append_tp_pair_layer(cmd, tcfg, msg, c2c_seq, overlap);
             } else {
                 TransformerLayerConfig acfg = tcfg;
                 acfg.skip_post_attn_res_norm = true;
@@ -1081,6 +1084,10 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
 
     const bool use_c2c_pp = group.c2c_allreduce_ready();
     if (use_c2c_pp) cache.c2c_recurrent.resize(n_ranks);
+    const bool overlap = use_c2c_pp && n_ranks == 2 && !ffn_only && !env_flag("CV84X6_NO_C2C_PINGPONG") &&
+                         rs[0].rt->num_cores() == kCoreNum && rs[1].rt->num_cores() == kCoreNum &&
+                         ctx.multi_sub_ctxs[0]->opt_k_outer == ctx.multi_sub_ctxs[1]->opt_k_outer &&
+                         tp_same_projection_tiles(rank_g[0], rank_g[1]);
     const bool disable_ab = env_flag("CV84X6_TP_NO_OVERLAP") || use_c2c_pp || st0.gdn_is_replay;
     const int env_ab = env_int("CV84X6_TP_PREFILL_AB", 0);
     const bool is_equal_ms_pp = b0.equal_streams(sc0) &&
@@ -1211,6 +1218,7 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
                             (static_cast<uint64_t>(equal_ms ? 1u : 0u) << 51) ^
                             (static_cast<uint64_t>(use_c2c_pp ? 1u : 0u) << 52) ^
                             (static_cast<uint64_t>(causal) << 53) ^
+                            (static_cast<uint64_t>(overlap) << 54) ^
                             0x54505050ULL;
         const bool first = A.tok_list.front() == 0u;
         const bool last = A.tok_list.back() + 1u == g.M;
@@ -1250,7 +1258,7 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
                                                     rs[r].gdn_conv_w_offs, ffn_only, /*include_head=*/false,
                                                     use_c2c_pp, n_ranks, static_cast<uint32_t>(r),
                                                     group.c2c_status().topology_kind,
-                                                    use_c2c_pp ? &cache.c2c_recurrent[r] : nullptr);
+                                                    use_c2c_pp ? &cache.c2c_recurrent[r] : nullptr, overlap);
             });
         });
 
