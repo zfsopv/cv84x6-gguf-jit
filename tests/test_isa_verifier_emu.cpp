@@ -2315,6 +2315,87 @@ TEST_CASE(g3_emu_mxfp4_matmul_and_swiglu_exact) {
     }
 }
 
+TEST_CASE(g3_emu_gdn_serial_grouped_recurrence_matches_every_slot) {
+    auto compare = [](uint32_t cores, uint32_t d, uint32_t ratio, uint32_t tokens,
+                      uint32_t slots, bool bf16, bool expect_grouped) {
+        const uint32_t nk = 2u * cores, nv = nk * ratio;
+        const uint32_t m = slots * tokens, conv = (2u * nk + nv) * d, val = nv * d;
+        const auto nl = plan_neuron_layout(m, 256, 256, 4, 4, 64, false, nk, nv, d);
+        GdnCoreConfig gc;
+        gc.M = m;
+        gc.n_seqs = slots;
+        gc.num_k_heads = nk;
+        gc.num_v_heads = nv;
+        gc.head_dim = d;
+        gc.serial_short = true;
+        gc.rec_state_bf16 = bf16;
+        gc.offset_qkv = nl.gdn_qkv;
+        gc.offset_z = nl.gdn_z;
+        gc.offset_alpha = nl.gdn_alpha;
+        gc.offset_beta = nl.gdn_beta;
+        gc.offset_conv_buf = nl.gdn_conv_buf;
+        gc.offset_qkv_act = nl.gdn_qkv_act;
+        gc.offset_gb_buf = nl.gdn_gb_buf;
+        gc.offset_o_buf = nl.gdn_o_buf;
+        gc.offset_out = nl.attn_out;
+        gc.offset_neg_a = align_up_sz(gc.conv_kernel * conv * 4u, 256u);
+        gc.offset_dt_bias = gc.offset_neg_a + 256u;
+        gc.offset_ssm_norm = gc.offset_dt_bias + 256u;
+        gc.conv_state_slot_stride = gc.conv_kernel * conv * 4u + 256u;
+        gc.rec_state_slot_stride = nv * d * d * (bf16 ? 2u : 4u) + 256u;
+        auto run = [&](bool grouped, size_t& commands) {
+            if (!grouped) setenv("CV84X6_NO_GDN_SERIAL_BATCH", "1", 1);
+            MultiCoreCmdBuffer cmd(cores, 0);
+            const auto peak = emit_gdn_core_4core(cmd, gc);
+            unsetenv("CV84X6_NO_GDN_SERIAL_BATCH");
+            cmd.finalize();
+            ASSERT_TRUE(peak <= kLaneSize);
+            ASSERT_TRUE(verify_cmd_buffer(cmd).ok);
+            commands = cmd.core(0).bdc_cmd_count() + cmd.core(0).gdma_cmd_count();
+            IsaEmulator emu;
+            DetRng rng(0x351A6u);
+            emu.alloc_region(gc.tag_act, nl.total_bytes);
+            emu.alloc_region(gc.tag_weights, gc.offset_ssm_norm + d * 4u);
+            emu.alloc_region(gc.tag_conv_state, slots * gc.conv_state_slot_stride);
+            emu.alloc_region(gc.tag_rec_state, slots * gc.rec_state_slot_stride);
+            auto fill = [&](uint8_t tag, uint64_t off, size_t n, bool half, float lo, float hi) {
+                auto data = make_rand_f32(rng, n, lo, hi);
+                if (half) emu.write_region(tag, off, f32_vec_to_bf16(data).data(), n * 2u);
+                else emu.write_region(tag, off, data.data(), n * 4u);
+            };
+            fill(gc.tag_act, gc.offset_qkv, m * conv, true, -0.3f, 0.3f);
+            fill(gc.tag_act, gc.offset_z, m * val, true, -0.6f, 0.6f);
+            fill(gc.tag_act, gc.offset_alpha, m * nv, true, -0.4f, 0.4f);
+            fill(gc.tag_act, gc.offset_beta, m * nv, true, -0.4f, 0.4f);
+            fill(gc.tag_weights, gc.offset_conv_w, gc.conv_kernel * conv, false, -0.25f, 0.25f);
+            fill(gc.tag_weights, gc.offset_neg_a, nv, false, -0.35f, -0.05f);
+            fill(gc.tag_weights, gc.offset_dt_bias, nv, false, -0.15f, 0.15f);
+            fill(gc.tag_weights, gc.offset_ssm_norm, d, false, 0.7f, 1.3f);
+            for (uint32_t i = 0; i < slots; ++i) {
+                fill(gc.tag_conv_state, i * gc.conv_state_slot_stride, gc.conv_kernel * conv, false, -0.15f, 0.15f);
+                fill(gc.tag_rec_state, i * gc.rec_state_slot_stride, nv * d * d, bf16, -0.05f, 0.05f);
+            }
+            ASSERT_TRUE(emu.execute(cmd, true).ok);
+            // Include the poisoned padding between slots to catch an incorrect DDR pitch.
+            const size_t out_bytes = m * val * 2u;
+            std::vector<uint8_t> result(out_bytes + slots * gc.rec_state_slot_stride);
+            emu.read_region(gc.tag_act, gc.offset_out, result.data(), out_bytes);
+            emu.read_region(gc.tag_rec_state, 0, result.data() + out_bytes, slots * gc.rec_state_slot_stride);
+            return result;
+        };
+        size_t before = 0, after = 0;
+        const auto ref = run(false, before);
+        const auto got = run(true, after);
+        ASSERT_TRUE(got == ref);
+        ASSERT_TRUE(expect_grouped ? after < before : after == before);
+    };
+    compare(1, 16, 1, 3, 2, false, true);
+    compare(2, 64, 2, 7, 3, true, true);
+    compare(4, 128, 3, 32, 1, true, true);
+    compare(1, 128, 4, 11, 2, false, true);
+    compare(1, 256, 4, 32, 1, true, false);
+}
+
 TEST_CASE(g3_emu_gdn_prefill_fused_stage5_and_1pass_conv_parity) {
     DetRng rng(0x51A5E501ULL);
     // 1. Fused GDN Stage 5 (RMSNormGated * SiLU(z) inside Stage 4 WY recurrence) at M=64, D=128
