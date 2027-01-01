@@ -2669,12 +2669,12 @@ ELAPSED=$((END_TS - START_TS))
 
 echo ""
 echo "=== [G7] Final Hardware Readback ==="
-echo "  elapsed_seconds  = ${ELAPSED}s"
-echo "  mbox_fails       = ${MBOX_BEFORE} -> ${MBOX_AFTER}"
-echo "  ion_alloc_bytes  = ${ION_ALLOC}"
-echo "  dmesg_new_errors = ${DMESG_NEW_ERRORS}"
-echo "  leftover_procs   = ${LEFTOVER_PROCS:-none}"
-echo "  executed_gates   = ${EXECUTED_GATES} (${GATES[*]})"
+echo "  elapsed_seconds = ${ELAPSED}s"
+echo "  mbox_fails      = ${MBOX_BEFORE} -> ${MBOX_AFTER}"
+echo "  ion_alloc_bytes = ${ION_ALLOC}"
+echo "  dmesg_new_errs  = ${DMESG_NEW_ERRORS}"
+echo "  leftover_procs  = ${LEFTOVER_PROCS:-none}"
+echo "  executed_gates  = ${EXECUTED_GATES} (${GATES[*]})"
 
 [[ "${MBOX_AFTER}" == 0 ]] || fail "mailbox errors occurred during smoke (${MBOX_BEFORE} -> ${MBOX_AFTER})"
 [[ "${ION_ALLOC}" == "0" ]] || fail "non-zero ION allocation remaining (${ION_ALLOC} B)"
