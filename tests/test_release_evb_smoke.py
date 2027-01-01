@@ -929,9 +929,10 @@ run_sudo() {
             (1, "success", 2, "old"),
         ):
             with tempfile.TemporaryDirectory(dir=".") as tmp:
+                wd = str(Path(tmp).resolve())
                 proc = subprocess.run(
-                    ["bash", "-c", code, "fixture", tmp, str(pre), mode],
-                    cwd=tmp, env={"PATH": "/usr/bin:/bin"}, text=True, capture_output=True, check=False,
+                    ["bash", "-c", code, "fixture", wd, str(pre), mode],
+                    cwd=wd, env={"PATH": "/usr/bin:/bin"}, text=True, capture_output=True, check=False,
                 )
                 self.assertEqual(proc.returncode, exp_rc, (pre, mode, proc.stdout, proc.stderr))
                 self.assertIn(f"state={exp_state}", proc.stdout, (pre, mode, proc.stdout, proc.stderr))
