@@ -763,6 +763,7 @@ ggml_status execute_tp_hc_decode(TpHcExecContext& exec) {
     std::vector<uint64_t> qsel_order;
     std::vector<uint32_t> qsel_cells;
     std::vector<uint32_t> qsel_indices;
+    std::vector<uint8_t> qsel_upload_buf;
     if (exec.use_qsa_sparse) seg_raw_key.resize(static_cast<size_t>(M) * gr0.idx_head_dim);
     for (size_t s = 0; s < n_segs; ++s) {
         bool joined_s = false;
@@ -821,6 +822,9 @@ ggml_status execute_tp_hc_decode(TpHcExecContext& exec) {
                 qsel_indices.resize(dp.qsa_sparse_kv_b);
                 detail::stripe_kv_rows(qsel_cells.data(), static_cast<uint32_t>(n_sel),
                                        dp.qsa_sparse_kv_b, gr0.max_seq, qsel_indices.data());
+                const size_t idx_rel = static_cast<size_t>(pl0.qsa_indices_off - pl0.rope.mask_off);
+                const bool coalesce_qsa = !m0 && (pl0.qsa_bcast_bytes <= 65536u) &&
+                                          (idx_rel + idx_bytes <= pl0.qsa_bcast_bytes);
                 if (m0) {
                     auto* base0 = static_cast<uint8_t*>(sc0.rope_mask_ion.map());
                     auto* mp0 = reinterpret_cast<float*>(base0 + pl0.rope.mask_off);
@@ -828,6 +832,15 @@ ggml_status execute_tp_hc_decode(TpHcExecContext& exec) {
                     std::fill_n(mp0 + n_sel, dp.qsa_sparse_kv_b - n_sel, -1e9f);
                     std::memcpy(base0 + pl0.qsa_indices_off, qsel_indices.data(), idx_bytes);
                     sc0.rope_mask_ion.flush(static_cast<size_t>(pl0.rope.mask_off), pl0.qsa_bcast_bytes);
+                } else if (coalesce_qsa) {
+                    // Coalesce mask + sparse KV indices into 1 contiguous PCIe H2D DMA on non-mmap EP.
+                    qsel_upload_buf.assign(pl0.qsa_bcast_bytes, 0u);
+                    auto* mp0 = reinterpret_cast<float*>(qsel_upload_buf.data());
+                    std::fill_n(mp0, n_sel, 0.0f);
+                    std::fill_n(mp0 + n_sel, dp.qsa_sparse_kv_b - n_sel, -1e9f);
+                    std::memcpy(qsel_upload_buf.data() + idx_rel, qsel_indices.data(), idx_bytes);
+                    sc0.rope_mask_ion.upload(qsel_upload_buf.data(), pl0.qsa_bcast_bytes,
+                                             static_cast<size_t>(pl0.rope.mask_off));
                 } else {
                     std::fill_n(hmask.data(), n_sel, 0.0f);
                     std::fill_n(hmask.data() + n_sel, dp.qsa_sparse_kv_b - n_sel, -1e9f);
@@ -835,14 +848,25 @@ ggml_status execute_tp_hc_decode(TpHcExecContext& exec) {
                     sc0.rope_mask_ion.upload(qsel_indices.data(), idx_bytes, static_cast<size_t>(pl0.qsa_indices_off));
                 }
                 if (!pl0.c2c_bcast_inputs) {
-                    const void* src_m = m0 ? (static_cast<const uint8_t*>(sc0.rope_mask_ion.map()) + pl0.rope.mask_off)
-                                           : reinterpret_cast<const uint8_t*>(hmask.data());
-                    for (size_t r = 1; r < n_ranks; ++r) {
-                        auto& scr = *ctx.multi_sub_ctxs[r];
-                        const auto& plr = (*plans)[r];
-                        scr.rope_mask_ion.upload(src_m, gmask_bytes, static_cast<size_t>(plr.rope.mask_off));
-                        scr.rope_mask_ion.upload(qsel_indices.data(), idx_bytes,
-                                                 static_cast<size_t>(plr.qsa_indices_off));
+                    if (m0 || coalesce_qsa) {
+                        const void* src_pack =
+                            m0 ? (static_cast<const uint8_t*>(sc0.rope_mask_ion.map()) + pl0.rope.mask_off)
+                               : qsel_upload_buf.data();
+                        for (size_t r = 1; r < n_ranks; ++r) {
+                            auto& scr = *ctx.multi_sub_ctxs[r];
+                            const auto& plr = (*plans)[r];
+                            scr.rope_mask_ion.upload(src_pack, pl0.qsa_bcast_bytes,
+                                                     static_cast<size_t>(plr.rope.mask_off));
+                        }
+                    } else {
+                        for (size_t r = 1; r < n_ranks; ++r) {
+                            auto& scr = *ctx.multi_sub_ctxs[r];
+                            const auto& plr = (*plans)[r];
+                            scr.rope_mask_ion.upload(hmask.data(), gmask_bytes,
+                                                     static_cast<size_t>(plr.rope.mask_off));
+                            scr.rope_mask_ion.upload(qsel_indices.data(), idx_bytes,
+                                                     static_cast<size_t>(plr.qsa_indices_off));
+                        }
                     }
                 }
             } else {

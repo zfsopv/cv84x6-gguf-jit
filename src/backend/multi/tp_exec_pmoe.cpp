@@ -291,10 +291,12 @@ void fill_tp_pmoe_attn_cfg(const MultiDomainRequest& md, size_t rank, bool ffn_o
 
 void emit_tp_post_attn_and_norms(MultiCoreCmdBuffer& cmd, const MultiDomainRequest& md, size_t i, uint32_t M,
                                  const TpPmoeLayout& pl, bool need_router_norm, uint16_t& msg,
-                                 uint64_t& out_moe_in_off, uint64_t& out_router_in_off) {
+                                 uint64_t& out_moe_in_off, uint64_t& out_router_in_off,
+                                 bool attn_kept_in_l2 = false) {
     const auto& l = md.g.layers[i];
     const ggml_tensor* ffn_pre_w = l.is_parallel_dense_moe ? l.parallel_moe.dense_pre_norm_w : l.ffn_norm_w;
     const float ffn_pre_eps = l.is_parallel_dense_moe ? l.parallel_moe.dense_pre_norm_eps : l.ffn_norm_eps;
+    const bool direct_l2 = attn_kept_in_l2 && !l.attn_post_norm_w;
 
     if (l.attn_post_norm_w) {
         RmsNormConfig rn;
@@ -318,15 +320,18 @@ void emit_tp_post_attn_and_norms(MultiCoreCmdBuffer& cmd, const MultiDomainReque
         rrn.hidden = md.g.hidden_size;
         rrn.eps = ffn_pre_eps;
         rrn.tag_a = kTagActNeuron;
-        rrn.tag_b = kTagActNeuron;
+        rrn.tag_b = direct_l2 ? 0u : kTagActNeuron;
         rrn.tag_weight = kTagLayerWeights;
         rrn.tag_hidden_out = kTagActNeuron;
         rrn.tag_norm_out = kTagActNeuron;
         rrn.offset_a = pl.neuron.hidden;
-        rrn.offset_b = pl.neuron.proj_tmp;
+        rrn.offset_b = direct_l2 ? kL2SramBaseAddr : pl.neuron.proj_tmp;
         rrn.offset_weight = md.wbuf0->offset_of(ffn_pre_w);
         rrn.offset_hidden_out = pl.neuron.hidden;
         rrn.offset_norm_out = pl.neuron.norm;
+        if (direct_l2 && M == 1u) {
+            rrn.single_row_core = kCoreNum - 1u;
+        }
         rrn.emit_end_barrier = true;
         rrn.barrier_msg_id = adv_tp_pmoe_msg(msg);
         emit_residual_rmsnorm_4core(cmd, rrn);
@@ -335,11 +340,14 @@ void emit_tp_post_attn_and_norms(MultiCoreCmdBuffer& cmd, const MultiDomainReque
         add.M = M;
         add.hidden = md.g.hidden_size;
         add.tag_a = kTagActNeuron;
-        add.tag_b = kTagActNeuron;
+        add.tag_b = direct_l2 ? 0u : kTagActNeuron;
         add.tag_output = kTagActNeuron;
         add.offset_a = pl.neuron.hidden;
-        add.offset_b = pl.neuron.proj_tmp;
+        add.offset_b = direct_l2 ? kL2SramBaseAddr : pl.neuron.proj_tmp;
         add.offset_output = pl.neuron.hidden;
+        if (direct_l2 && M == 1u) {
+            add.single_core_id = kCoreNum - 1u;
+        }
         add.emit_end_barrier = true;
         add.barrier_msg_id = adv_tp_pmoe_msg(msg);
         emit_residual_add_4core(cmd, add);
@@ -963,10 +971,16 @@ ggml_status execute_tp_pmoe(BackendContext& ctx,
         const size_t guard_bytes = n_layers * guard_stride;
         const std::vector<std::vector<KvWriteRun>> no_runs;
 
+        const bool want_c2c_bcast = (n_ranks == 2u || n_ranks == 4u) &&
+                                    !env_flag("CV84X6_NO_C2C_BCAST") &&
+                                    rope_cursor <= 512u * 1024u &&
+                                    (rope_cursor & 1u) == 0u;
+
         uint64_t plan_key = g.structural_hash ^ 0x5450504DULL; // "TPPM"
         plan_key ^= (static_cast<uint64_t>(p2_tn) << 40);
         plan_key ^= (static_cast<uint64_t>(include_embd_norm ? 1u : 0u) << 51);
         plan_key ^= (static_cast<uint64_t>(ffn_only ? 1u : 0u) << 52);
+        plan_key ^= (static_cast<uint64_t>(want_c2c_bcast ? 1u : 0u) << 53);
         for (size_t d = 0; d < md0.domains.size(); ++d) {
             plan_key = (plan_key ^ dom_bkts[d]) * 0x9e3779b97f4a7c15ULL;
             if (dom_sub256[d][0] != 0u) {
@@ -982,6 +996,7 @@ ggml_status execute_tp_pmoe(BackendContext& ctx,
                 TpDenseRankPlan rp;
                 rp.M = 1u;
                 rp.c2c_fused = true;
+                rp.c2c_bcast_inputs = want_c2c_bcast;
                 rp.ffn_only = ffn_only;
                 rp.includes_head = true;
                 rp.vocab_rank = md.g.vocab_size;
@@ -994,6 +1009,17 @@ ggml_status execute_tp_pmoe(BackendContext& ctx,
                 MultiCoreCmdBuffer cmd(md.rt->topology());
                 uint16_t msg = 0x18;
                 uint32_t c2c_seq = 0;
+
+                if (rp.c2c_bcast_inputs) {
+                    emit_c2c_broadcast_nchip(cmd, n_ranks, static_cast<uint32_t>(r), c2c_topo,
+                                             kTagActNeuron, pl.neuron.hidden,
+                                             g.hidden_size * static_cast<uint32_t>(sizeof(uint16_t)),
+                                             msg, c2c_seq, /*skip_start_barrier=*/true);
+                    emit_c2c_broadcast_nchip(cmd, n_ranks, static_cast<uint32_t>(r), c2c_topo,
+                                             kTagRopeMask, 0ULL,
+                                             static_cast<uint32_t>(rope_cursor),
+                                             msg, c2c_seq, /*skip_start_barrier=*/true);
+                }
 
                 if (include_embd_norm) {
                     RmsNormConfig en;
@@ -1010,18 +1036,23 @@ ggml_status execute_tp_pmoe(BackendContext& ctx,
                     TransformerLayerConfig tcfg;
                     fill_tp_pmoe_attn_cfg(md, r, ffn_only, i, 1u, pl.neuron, dom_ropes, dom_bkts, no_causal, 1u,
                                           false, false, false, no_runs, dom_sub256,
-                                          /*skip_start_barrier=*/(i > 0u || include_embd_norm),
+                                          /*skip_start_barrier=*/(i > 0u || include_embd_norm || rp.c2c_bcast_inputs),
                                           /*skip_post_attn_res_norm=*/true, tcfg);
                     emit_transformer_attn_and_resnorm_4core(cmd, tcfg, msg);
+                    bool attn_kept_l2 = false;
                     if (!ffn_only) {
                         emit_c2c_allreduce_bf16_nchip(cmd, n_ranks, static_cast<uint32_t>(r), c2c_topo,
                                                       kTagActNeuron, pl.neuron.proj_tmp, pl.neuron.proj_tmp,
-                                                      ar_elems, msg, c2c_seq);
+                                                      ar_elems, msg, c2c_seq,
+                                                      /*skip_start_barrier=*/true,
+                                                      /*keep_in_l2=*/(ar_elems <= 8192u && !l.attn_post_norm_w),
+                                                      &attn_kept_l2,
+                                                      /*keep_in_l2_sync_all_gdma=*/false);
                         msg = 0x18;
                     }
                     uint64_t moe_in_off = 0, router_in_off = 0;
                     emit_tp_post_attn_and_norms(cmd, md, i, 1u, pl, /*need_router_norm=*/true, msg,
-                                                moe_in_off, router_in_off);
+                                                moe_in_off, router_in_off, attn_kept_l2);
                     if (!l.is_parallel_dense_moe && !l.is_moe) {
                         continue;
                     }
@@ -1112,7 +1143,7 @@ ggml_status execute_tp_pmoe(BackendContext& ctx,
                     emit_moe_routed_rows(cmd, rtk, omc, msg);
 
                     emit_tp_pmoe_c2c_branch_ar(cmd, n_ranks, static_cast<uint32_t>(r), c2c_topo,
-                                               l, pl, ar_elems, msg, c2c_seq, /*skip_start_barrier=*/false);
+                                               l, pl, ar_elems, msg, c2c_seq, /*skip_start_barrier=*/true);
                     emit_tp_pmoe_post_ar_combine(cmd, md, i, 1u, pl, msg);
                 }
 
@@ -1156,28 +1187,64 @@ ggml_status execute_tp_pmoe(BackendContext& ctx,
         });
 
         const std::vector<uint32_t> no_r_shifts(md0.domains.size(), 0u);
-        group.parallel_run([&](size_t r) {
+        for (size_t r = 0; r < n_ranks; ++r) {
             auto& sc = *ctx.multi_sub_ctxs[r];
-            const auto& rp = (*plans)[r];
+            auto& rp = (*plans)[r];
+            const auto& md = *rs[r];
             sc.ensure_ion(sc.neuron_ion, static_cast<size_t>(pl.total_act_bytes + guard_bytes),
                           BackendContext::ScratchPolicy::AttentionOnly);
             sc.ensure_ion(sc.rope_mask_ion, rp.total_rope_bytes, BackendContext::ScratchPolicy::AttentionOnly);
             sc.ensure_ion(sc.logits_ion, static_cast<size_t>(rp.vocab_rank) * sizeof(uint16_t),
                           BackendContext::ScratchPolicy::AttentionOnly);
-            write_tp_pmoe_hidden(g, md0, sc, sc.neuron_ion, pl.neuron.hidden, all_toks);
-            fill_tp_pmoe_rope_mask(*rs[r], rp.domain_rope_layouts, rp.total_rope_bytes,
-                                   sc.host_pos_buf.data(), all_toks, 1u, dom_bkts, no_r_shifts);
-        });
+            const bool skip_host_inputs = rp.c2c_bcast_inputs && (r > 0u);
+            if (!skip_host_inputs) {
+                write_tp_pmoe_hidden(g, md0, sc, sc.neuron_ion, pl.neuron.hidden, all_toks);
+                fill_tp_pmoe_rope_mask(md, rp.domain_rope_layouts, rp.total_rope_bytes,
+                                       sc.host_pos_buf.data(), all_toks, 1u, dom_bkts, no_r_shifts);
+            }
 
-        for (size_t r = 0; r < n_ranks; ++r) {
-            auto& sc = *ctx.multi_sub_ctxs[r];
-            const auto& md = *rs[r];
-            MultiFullnetRequest req;
-            req.inputs.push_back({sc.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
+            uint64_t ahash = sc.neuron_ion.device_addr() ^
+                             (sc.rope_mask_ion.device_addr() * 0x9e3779b97f4a7c15ULL) ^
+                             (md.wbuf0->base_addr * 0xbf58476d1ce4e5b9ULL) ^
+                             (md.pmoe_aux->aux_ion.device_addr() * 0x94d049bb133111ebULL) ^
+                             (sc.logits_ion.device_addr() * 0x517cc1b727220a95ULL);
             for (size_t d = 0; d < md.domains.size(); ++d) {
-                const auto& dom = md.domains[d];
-                req.inputs.push_back({dom.kv_buf->base_addr, make_tagged_addr(MultiDomainRequest::kDomReadTags[d], 0), 0});
-                if (dom.has_owner) {
+                ahash = (ahash ^ md.domains[d].kv_buf->base_addr) * 0x9e3779b97f4a7c15ULL;
+            }
+            if (rp.prep_addrs_hash != ahash || rp.fused_prep.empty()) {
+                rp.prep_addrs_hash = ahash;
+                rp.attn_kv_w_idx.assign(md.domains.size(), -1);
+                MultiFullnetRequest req;
+                req.inputs.push_back({sc.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
+                for (size_t d = 0; d < md.domains.size(); ++d) {
+                    const auto& dom = md.domains[d];
+                    req.inputs.push_back(
+                        {dom.kv_buf->base_addr, make_tagged_addr(MultiDomainRequest::kDomReadTags[d], 0), 0});
+                    if (dom.has_owner) {
+                        const uint32_t strm = (dom.n_kv_streams > 1u)
+                                                  ? static_cast<uint32_t>(dom.k_idxs[0] / dom.max_seq)
+                                                  : 0u;
+                        const uint32_t loc = static_cast<uint32_t>(dom.k_idxs[0] % dom.max_seq);
+                        const uint64_t wb = dom.kv_buf->base_addr +
+                                            static_cast<uint64_t>(strm) * dom.kv_stream_bytes +
+                                            static_cast<uint64_t>(loc) * dom.head_dim * 2ULL;
+                        rp.attn_kv_w_idx[d] = static_cast<int32_t>(req.inputs.size());
+                        req.inputs.push_back(
+                            {wb & ~255ULL, make_tagged_addr(MultiDomainRequest::kDomSingleWriteTags[d], 0), 0});
+                    }
+                }
+                req.inputs.push_back({md.wbuf0->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
+                req.inputs.push_back({sc.rope_mask_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0});
+                req.inputs.push_back(
+                    {md.pmoe_aux->aux_ion.device_addr(), make_tagged_addr(MultiDomainRequest::kTagPmoeAux, 0), 0});
+                req.outputs.push_back({sc.logits_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
+                req.sccl = group.sccl_info(r);
+                rp.c2c_fused_segs[0].fill_request(req);
+                rp.fused_prep = make_tp_prepared_launch(req);
+            } else {
+                for (size_t d = 0; d < md.domains.size(); ++d) {
+                    if (rp.attn_kv_w_idx[d] < 0) continue;
+                    const auto& dom = md.domains[d];
                     const uint32_t strm = (dom.n_kv_streams > 1u)
                                               ? static_cast<uint32_t>(dom.k_idxs[0] / dom.max_seq)
                                               : 0u;
@@ -1185,19 +1252,16 @@ ggml_status execute_tp_pmoe(BackendContext& ctx,
                     const uint64_t wb = dom.kv_buf->base_addr +
                                         static_cast<uint64_t>(strm) * dom.kv_stream_bytes +
                                         static_cast<uint64_t>(loc) * dom.head_dim * 2ULL;
-                    req.inputs.push_back({wb & ~255ULL, make_tagged_addr(MultiDomainRequest::kDomSingleWriteTags[d], 0), 0});
+                    rp.fused_prep.patch_input_addr(static_cast<size_t>(rp.attn_kv_w_idx[d]), wb & ~255ULL);
                 }
             }
-            req.inputs.push_back({md.wbuf0->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
-            req.inputs.push_back({sc.rope_mask_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0});
-            req.inputs.push_back({md.pmoe_aux->aux_ion.device_addr(), make_tagged_addr(MultiDomainRequest::kTagPmoeAux, 0), 0});
-            req.outputs.push_back({sc.logits_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
-            req.sccl = group.sccl_info(r);
-            (*plans)[r].c2c_fused_segs[0].fill_request(req);
-            md.rt->launch_async(req);
-            sc.stats.multi_fullnet_launches++;
         }
-        for (size_t r = 0; r < n_ranks; ++r) rs[r]->rt->sync();
+
+        for (size_t r = 0; r < n_ranks; ++r) {
+            rs[r]->rt->launch_async((*plans)[r].fused_prep);
+            ctx.multi_sub_ctxs[r]->stats.multi_fullnet_launches++;
+        }
+        group.sync_all();
 
         publish_tp_sharded_logits(ctx, group, g, 1u, (*plans)[0].vocab_rank, /*is_moe_head=*/false);
         ctx.stats.llm_fused_calls++;

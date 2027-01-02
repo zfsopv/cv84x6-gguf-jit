@@ -278,6 +278,21 @@ TpDenseRankPlan build_tp_multidomain_rank_plan(BackendContext& sc,
         uint16_t msg = 0x18;
         uint32_t c2c_seq = 0;
         uint32_t seg_layers = 0;
+        plan.c2c_bcast_inputs = mreq.include_head &&
+                                (n_ranks == 2u || n_ranks == 4u) &&
+                                (mreq.cur_M <= kC2cPrefillDecodeThresholdM) &&
+                                !env_flag("CV84X6_NO_C2C_BCAST") &&
+                                plan.total_rope_bytes <= 512u * 1024u &&
+                                (plan.total_rope_bytes & 1u) == 0u;
+        if (plan.c2c_bcast_inputs) {
+            emit_c2c_broadcast_nchip(cmd, n_ranks, rank, c2c_topo, kTagActNeuron,
+                                     plan.neuron_layout.hidden,
+                                     mreq.cur_M * sg.hidden_size * static_cast<uint32_t>(sizeof(uint16_t)),
+                                     msg, c2c_seq, /*skip_start_barrier=*/true);
+            emit_c2c_broadcast_nchip(cmd, n_ranks, rank, c2c_topo, kTagRopeMask,
+                                     0ULL, static_cast<uint32_t>(plan.total_rope_bytes),
+                                     msg, c2c_seq, /*skip_start_barrier=*/true);
+        }
         auto adv_msg = [&]() -> uint16_t {
             uint16_t m = msg;
             msg = static_cast<uint16_t>(0x18 + ((msg - 0x18 + 1) & 0x3F));
@@ -322,12 +337,19 @@ TpDenseRankPlan build_tp_multidomain_rank_plan(BackendContext& sc,
             rn.barrier_msg_id = adv_msg();
             emit_rmsnorm_4core(cmd, rn);
         };
+        const bool can_l2_fuse = (ar_elems <= 8192u) && (chunk_policy.max_layers_per_seg == 0u);
+        bool prev_ffn_kept_l2 = false;
         for (size_t i = 0; i < n_layers; ++i) {
             TransformerLayerConfig tcfg = make_layer_cfg(i);
             const bool is_first_in_seg = (seg_layers == 0u);
             const bool ffn_rep = (i < ffn_replicated.size() && ffn_replicated[i]);
-            tcfg.skip_start_barrier = (!is_first_in_seg) || (i == 0u && do_embd_norm);
+            tcfg.skip_start_barrier = (!is_first_in_seg) || (i == 0u && (do_embd_norm || plan.c2c_bcast_inputs));
             tcfg.fuse_input_res_norm = (i > 0u);
+            tcfg.input_res_b_in_l2 = (i > 0u) && !is_first_in_seg && prev_ffn_kept_l2;
+            const bool next_consumes_res = (i + 1u < n_layers) || plan.includes_head;
+            const bool allow_attn_l2 = can_l2_fuse && !tcfg.has_attn_post_norm;
+            const bool allow_ffn_l2 = can_l2_fuse && next_consumes_res && !tcfg.has_ffn_post_norm;
+            prev_ffn_kept_l2 = false;
             if (ffn_only) {
                 tcfg.skip_post_attn_res_norm = false;
                 tcfg.ffn_starts_with_res_norm = false;
@@ -339,21 +361,31 @@ TpDenseRankPlan build_tp_multidomain_rank_plan(BackendContext& sc,
                     emit_c2c_allreduce_bf16_nchip(cmd, n_ranks, rank, c2c_topo, kTagActNeuron,
                                                   plan.neuron_layout.proj_tmp,
                                                   plan.neuron_layout.proj_tmp,
-                                                  ar_elems, msg, c2c_seq);
+                                                  ar_elems, msg, c2c_seq,
+                                                  /*skip_start_barrier=*/true,
+                                                  /*keep_in_l2=*/allow_ffn_l2,
+                                                  &prev_ffn_kept_l2,
+                                                  /*keep_in_l2_sync_all_gdma=*/(mreq.cur_M > 1u));
                 }
                 emit_post_ar_ffn_norm(tcfg);
             } else {
+                bool attn_kept_l2 = false;
                 TransformerLayerConfig acfg = tcfg;
                 acfg.skip_post_attn_res_norm = true;
                 emit_transformer_attn_and_resnorm_4core(cmd, acfg, msg);
                 emit_c2c_allreduce_bf16_nchip(cmd, n_ranks, rank, c2c_topo, kTagActNeuron,
                                               plan.neuron_layout.proj_tmp,
                                               plan.neuron_layout.proj_tmp,
-                                              ar_elems, msg, c2c_seq);
+                                              ar_elems, msg, c2c_seq,
+                                              /*skip_start_barrier=*/true,
+                                              /*keep_in_l2=*/allow_attn_l2,
+                                              &attn_kept_l2,
+                                              /*keep_in_l2_sync_all_gdma=*/(mreq.cur_M > 1u));
 
                 TransformerLayerConfig fcfg = tcfg;
                 fcfg.skip_start_barrier = true;
                 fcfg.ffn_starts_with_res_norm = true;
+                fcfg.ffn_res_b_in_l2 = attn_kept_l2;
                 fcfg.skip_end_residual = true;
                 fcfg.defer_ffn_post_norm = fcfg.has_ffn_post_norm;
                 emit_transformer_ffn_4core(cmd, fcfg, msg);
@@ -361,18 +393,24 @@ TpDenseRankPlan build_tp_multidomain_rank_plan(BackendContext& sc,
                     emit_c2c_allreduce_bf16_nchip(cmd, n_ranks, rank, c2c_topo, kTagActNeuron,
                                                   plan.neuron_layout.proj_tmp,
                                                   plan.neuron_layout.proj_tmp,
-                                                  ar_elems, msg, c2c_seq);
+                                                  ar_elems, msg, c2c_seq,
+                                                  /*skip_start_barrier=*/true,
+                                                  /*keep_in_l2=*/allow_ffn_l2,
+                                                  &prev_ffn_kept_l2,
+                                                  /*keep_in_l2_sync_all_gdma=*/(mreq.cur_M > 1u));
                 }
                 emit_post_ar_ffn_norm(fcfg);
             }
             ++seg_layers;
             if (i + 1u < n_layers && should_flush_c2c_prefill_segment(cmd, seg_layers, chunk_policy)) {
                 flush_seg();
+                prev_ffn_kept_l2 = false;
             }
         }
         if (plan.includes_head) {
             OutputHeadConfig hc = make_head_cfg(/*apply_prev_ffn_post_norm=*/false);
             hc.skip_start_barrier = (seg_layers > 0u);
+            hc.res_b_in_l2 = (seg_layers > 0u) && prev_ffn_kept_l2;
             emit_output_head_4core(cmd, hc, msg);
         }
         if (seg_layers > 0u || plan.includes_head || plan.c2c_fused_segs.empty()) {
@@ -600,6 +638,8 @@ ggml_status execute_tp_multidomain_decode(TpMdExecContext& exec) {
     const bool per_stream_read = !md0.all_unified_kv && !use_stride_read;
     const bool per_token_write = (g.M > 1u);
     const bool use_c2c = group.c2c_allreduce_ready();
+    const bool want_c2c_bcast = use_c2c && (n_ranks == 2u || n_ranks == 4u) &&
+                                !env_flag("CV84X6_NO_C2C_BCAST");
 
     uint64_t plan_key = g.structural_hash ^ 0x54504D44ULL;
     plan_key ^= (static_cast<uint64_t>(g.M) << 32);
@@ -609,6 +649,7 @@ ggml_status execute_tp_multidomain_decode(TpMdExecContext& exec) {
     plan_key ^= (static_cast<uint64_t>(exec.include_embd_norm ? 1u : 0u) << 51);
     plan_key ^= (static_cast<uint64_t>(ffn_only ? 1u : 0u) << 52);
     plan_key ^= (static_cast<uint64_t>(use_c2c ? 1u : 0u) << 53);
+    plan_key ^= (static_cast<uint64_t>(want_c2c_bcast ? 1u : 0u) << 54);
     for (size_t d = 0; d < md0.domains.size(); ++d) {
         plan_key = (plan_key ^ dom_bkts[d]) * 0x9e3779b97f4a7c15ULL;
     }
@@ -641,7 +682,7 @@ ggml_status execute_tp_multidomain_decode(TpMdExecContext& exec) {
         });
     });
 
-    group.parallel_run([&](size_t r) {
+    auto stage_md_rank = [&](size_t r) {
         auto& sc = *ctx.multi_sub_ctxs[r];
         const auto& pl = (*plans)[r];
         sc.ensure_ion(sc.neuron_ion, pl.neuron_layout.total_bytes, BackendContext::ScratchPolicy::AttentionOnly);
@@ -650,9 +691,17 @@ ggml_status execute_tp_multidomain_decode(TpMdExecContext& exec) {
             sc.ensure_ion(sc.logits_ion, static_cast<size_t>(g.M) * pl.vocab_rank * sizeof(uint16_t),
                           BackendContext::ScratchPolicy::AttentionOnly);
         }
-        write_md_hidden_to_rank(exec, r, sc.neuron_ion, pl.neuron_layout.hidden, all_toks);
-        fill_md_rank_rope_mask(exec, r, pl, sc.host_pos_buf.data(), all_toks, g.M, dom_bkts);
-    });
+        const bool skip_host_inputs = pl.c2c_bcast_inputs && (r > 0u);
+        if (!skip_host_inputs) {
+            write_md_hidden_to_rank(exec, r, sc.neuron_ion, pl.neuron_layout.hidden, all_toks);
+            fill_md_rank_rope_mask(exec, r, pl, sc.host_pos_buf.data(), all_toks, g.M, dom_bkts);
+        }
+    };
+    if ((*plans)[0].c2c_bcast_inputs || g.M == 1u) {
+        for (size_t r = 0; r < n_ranks; ++r) stage_md_rank(r);
+    } else {
+        group.parallel_run(stage_md_rank);
+    }
 
     auto make_md_decode_req = [&](size_t r, bool with_logits) {
         auto& sc = *ctx.multi_sub_ctxs[r];
@@ -716,15 +765,71 @@ ggml_status execute_tp_multidomain_decode(TpMdExecContext& exec) {
     if ((*plans)[0].c2c_fused) {
         auto t0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         for (size_t r = 0; r < n_ranks; ++r) {
-            MultiFullnetRequest req = make_md_decode_req(r, (*plans)[r].includes_head);
-            req.sccl = group.sccl_info(r);
-            (*plans)[r].c2c_fused_segs[0].fill_request(req);
-            rs[r]->rt->launch_async(req);
-            ctx.multi_sub_ctxs[r]->stats.multi_fullnet_launches++;
+            auto& sc = *ctx.multi_sub_ctxs[r];
+            auto& pl = (*plans)[r];
+            const auto& md = *rs[r];
+            if (!per_stream_read && !per_token_write) {
+                uint64_t ahash = sc.neuron_ion.device_addr() ^
+                                 (sc.rope_mask_ion.device_addr() * 0x9e3779b97f4a7c15ULL) ^
+                                 (md.wbuf0->base_addr * 0xbf58476d1ce4e5b9ULL) ^
+                                 (pl.includes_head ? (sc.logits_ion.device_addr() * 0x517cc1b727220a95ULL) : 0ULL);
+                for (size_t d = 0; d < md.domains.size(); ++d) {
+                    ahash = (ahash ^ md.domains[d].kv_buf->base_addr) * 0x9e3779b97f4a7c15ULL;
+                }
+                if (pl.prep_addrs_hash != ahash || pl.fused_prep.empty()) {
+                    pl.prep_addrs_hash = ahash;
+                    pl.attn_kv_w_idx.assign(md.domains.size(), -1);
+                    MultiFullnetRequest req;
+                    req.inputs.push_back({sc.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
+                    for (size_t d = 0; d < md.domains.size(); ++d) {
+                        const auto& dom = md.domains[d];
+                        req.inputs.push_back(
+                            {dom.kv_buf->base_addr, make_tagged_addr(MultiDomainRequest::kDomReadTags[d], 0), 0});
+                        if (dom.has_owner) {
+                            const uint32_t strm = (dom.n_kv_streams > 1u)
+                                                      ? static_cast<uint32_t>(dom.k_idxs[0] / dom.max_seq)
+                                                      : 0u;
+                            const uint32_t loc = static_cast<uint32_t>(dom.k_idxs[0] % dom.max_seq);
+                            const uint64_t wb = dom.kv_buf->base_addr +
+                                                static_cast<uint64_t>(strm) * dom.kv_stream_bytes +
+                                                static_cast<uint64_t>(loc) * dom.head_dim * 2ULL;
+                            pl.attn_kv_w_idx[d] = static_cast<int32_t>(req.inputs.size());
+                            req.inputs.push_back(
+                                {wb, make_tagged_addr(MultiDomainRequest::kDomSingleWriteTags[d], 0), 0});
+                        }
+                    }
+                    req.inputs.push_back({md.wbuf0->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
+                    req.inputs.push_back({sc.rope_mask_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0});
+                    if (pl.includes_head) {
+                        req.outputs.push_back({sc.logits_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
+                    }
+                    req.sccl = group.sccl_info(r);
+                    pl.c2c_fused_segs[0].fill_request(req);
+                    pl.fused_prep = make_tp_prepared_launch(req);
+                } else {
+                    for (size_t d = 0; d < md.domains.size(); ++d) {
+                        if (pl.attn_kv_w_idx[d] < 0) continue;
+                        const auto& dom = md.domains[d];
+                        const uint32_t strm = (dom.n_kv_streams > 1u)
+                                                  ? static_cast<uint32_t>(dom.k_idxs[0] / dom.max_seq)
+                                                  : 0u;
+                        const uint32_t loc = static_cast<uint32_t>(dom.k_idxs[0] % dom.max_seq);
+                        const uint64_t wb = dom.kv_buf->base_addr +
+                                            static_cast<uint64_t>(strm) * dom.kv_stream_bytes +
+                                            static_cast<uint64_t>(loc) * dom.head_dim * 2ULL;
+                        pl.fused_prep.patch_input_addr(static_cast<size_t>(pl.attn_kv_w_idx[d]), wb);
+                    }
+                }
+                rs[r]->rt->launch_async(pl.fused_prep);
+            } else {
+                MultiFullnetRequest req = make_md_decode_req(r, pl.includes_head);
+                req.sccl = group.sccl_info(r);
+                pl.c2c_fused_segs[0].fill_request(req);
+                rs[r]->rt->launch_async(req);
+            }
+            sc.stats.multi_fullnet_launches++;
         }
-        for (size_t r = 0; r < n_ranks; ++r) {
-            rs[r]->rt->sync();
-        }
+        group.sync_all();
         if (prof) {
             cache.prof.dec_npu_attn_us += us_since(t0);
             t0 = std::chrono::steady_clock::now();

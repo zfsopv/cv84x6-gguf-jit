@@ -144,7 +144,8 @@ TpDenseRankPlan build_tp_dense_rank_plan(BackendContext& sc,
                                          const std::vector<uint8_t>& ffn_replicated,
                                          TpC2cTemplates* recurrent = nullptr,
                                          bool overlap = false,
-                                         std::vector<TpDecodeHalfTpl>* decode_half_cache = nullptr) {
+                                         std::vector<TpDecodeHalfTpl>* decode_half_cache = nullptr,
+                                         bool peer_no_mmap = false) {
     TpDenseRankPlan plan;
     plan.M = pcfg.M;
     plan.kv_bucket = pcfg.kv_bucket;
@@ -380,13 +381,14 @@ TpDenseRankPlan build_tp_dense_rank_plan(BackendContext& sc,
         uint32_t c2c_seq = 0;
         uint32_t seg_layers = 0;
         // For 4-chip PCIe-EP clusters, broadcast inputs on every M <= 8 step.
-        // For 2-chip SoC+EP, M=1 simple causal decode uses 4-byte incremental
-        // mask updates, while M >= 2 (CB / speculative verify) uploads full rows
-        // and masks so C2C broadcast eliminates Rank 1's PCIe H2D staging cleanly.
-        plan.c2c_bcast_inputs = ((n_ranks == 4u) || (n_ranks == 2u && pcfg.M >= 2u)) &&
+        // For 2-chip clusters, broadcast when M >= 2 (full rows + masks) OR when M == 1
+        // and Rank 1 has non-mmap ION (SoC+EP or 2xEP PCIe Switch) with rope_mask <= 64 KiB,
+        // replacing 2 PCIe H2D ioctls (~50 us) with a single C2C broadcast (~6-8 us).
+        const size_t max_bcast_rope = (n_ranks == 2u && pcfg.M == 1u) ? (64u * 1024u) : (512u * 1024u);
+        plan.c2c_bcast_inputs = ((n_ranks == 4u) || (n_ranks == 2u && (pcfg.M >= 2u || peer_no_mmap))) &&
                                 (pcfg.M <= kC2cPrefillDecodeThresholdM) &&
                                 !env_flag("CV84X6_NO_C2C_BCAST") &&
-                                plan.rope_layout.total_bytes <= 512u * 1024u &&
+                                plan.rope_layout.total_bytes <= max_bcast_rope &&
                                 (plan.rope_layout.total_bytes & 1u) == 0u;
         if (plan.c2c_bcast_inputs) {
             emit_c2c_broadcast_nchip(cmd, n_ranks, rank, c2c_topo, kTagActNeuron,
@@ -936,7 +938,15 @@ ggml_status execute_tp_dense_decode(TpDenseExecContext& exec) {
     const bool per_stream_read = (b0.n_kv_streams > 1u);
     const bool per_token_write = (g.M > 1u);
     const bool use_c2c = group.c2c_allreduce_ready();
-    const bool want_c2c_bcast = use_c2c && ((n_ranks == 4u) || (n_ranks == 2u && g.M >= 2u)) &&
+    bool peer_no_mmap = false;
+    for (size_t r = 1; r < n_ranks; ++r) {
+        if (!ctx.multi_sub_ctxs[r]->opt_mmap_ion) {
+            peer_no_mmap = true;
+            break;
+        }
+    }
+    const bool want_c2c_bcast = use_c2c &&
+                                ((n_ranks == 4u) || (n_ranks == 2u && (g.M >= 2u || peer_no_mmap))) &&
                                 !env_flag("CV84X6_NO_C2C_BCAST");
 
     uint32_t kv_w_sub256[GqaAttentionConfig::kMaxTagStreams] = {};
@@ -1001,7 +1011,8 @@ ggml_status execute_tp_dense_decode(TpDenseExecContext& exec) {
                                                 use_c2c, n_ranks, static_cast<uint32_t>(r),
                                                 group.c2c_status().topology_kind, ffn_replicated,
                                                 nullptr, false,
-                                                use_c2c ? &cache.c2c_decode_half_tpls[r] : nullptr);
+                                                use_c2c ? &cache.c2c_decode_half_tpls[r] : nullptr,
+                                                peer_no_mmap);
         });
     });
 
@@ -1295,9 +1306,29 @@ ggml_status execute_tp_dense_decode(TpDenseExecContext& exec) {
     if (prof) cache.prof.dec_prep_us += us_since(exec.tp_prep0);
 
     auto publish_nextn = [&] {
-        if (g.h_nextn_dev || (g.h_nextn_tensor && (g.h_nextn_tensor->flags & GGML_TENSOR_FLAG_OUTPUT))) {
+        if (g.h_nextn_dev) {
             NextTokenRows{sc0, rank_g[0], rs[0].wbuf}.materialize_h_nextn_from_ion_norm(
                 (*plans)[0].neuron_layout, g.M);
+        } else if (g.h_nextn_tensor && (g.h_nextn_tensor->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            auto* nb = g.h_nextn_tensor->buffer ? find_buffer(g.h_nextn_tensor->buffer) : nullptr;
+            if (nb) {
+                PendingLogitsEntry hpe;
+                hpe.kind = PendingLogitsKind::ReadyNormIon;
+                hpe.backend_ctx = &ctx;
+                hpe.gen = ctx.pending_logits_gen;
+                hpe.n_outputs = g.M;
+                hpe.hidden_size = g.hidden_size;
+                hpe.vocab_size = g.hidden_size;
+                hpe.norm_ion_off = (*plans)[0].neuron_layout.norm;
+                hpe.structural_hash = g.structural_hash;
+                const uint64_t noff = nb->offset_of(g.h_nextn_tensor);
+                std::lock_guard<std::mutex> lk(nb->mu);
+                nb->host_shadows.erase(noff);
+                nb->pending_logits[noff] = std::move(hpe);
+            } else {
+                NextTokenRows{sc0, rank_g[0], rs[0].wbuf}.materialize_h_nextn_from_ion_norm(
+                    (*plans)[0].neuron_layout, g.M);
+            }
         }
     };
     if ((*plans)[0].c2c_fused) {
