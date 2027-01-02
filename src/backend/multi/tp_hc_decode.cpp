@@ -80,7 +80,8 @@ void build_tp_hc_decode_rank_plan(TpHcExecContext& exec,
             static_cast<size_t>(pl.rope.mask_off) + static_cast<size_t>(M) * dp.qsa_sparse_kv_b * sizeof(float),
             256u);
         pl.rope_total_bytes = align_up_sz(
-            static_cast<size_t>(pl.qsa_indices_off) + static_cast<size_t>(dp.qsa_sparse_kv_b) * sizeof(uint32_t),
+            static_cast<size_t>(pl.qsa_indices_off) +
+                static_cast<size_t>(M) * dp.qsa_sparse_kv_b * sizeof(uint32_t),
             256u);
         pl.qsa_bcast_bytes = static_cast<uint32_t>(
             pl.rope_total_bytes - static_cast<size_t>(pl.rope.mask_off));
@@ -314,7 +315,7 @@ void build_tp_hc_decode_rank_plan(TpHcExecContext& exec,
                     ac.offset_kv_rows = pl.qsa_indices_off;
                 }
                 const bool sp_splitk = ac.can_shard_splitk(cmd.num_cores());
-                ac.kv_ready_msg_id = 0;
+                ac.kv_ready_msg_id = ac.can_shard_streams(cmd.num_cores()) ? next_m() : 0;
                 ac.splitk_ready_msg_id = sp_splitk ? next_m() : 0;
                 ac.emit_end_barrier = true;
                 ac.barrier_msg_id = next_m();
@@ -697,10 +698,10 @@ ggml_status execute_tp_hc_decode(TpHcExecContext& exec) {
     dp.want_c2c_bcast = (n_ranks == 2u || n_ranks == 4u) && !env_flag("CV84X6_NO_C2C_BCAST");
     dp.want_sharded_router =
         (n_ranks == 2u || n_ranks == 4u) && !dp.is_batched && !env_flag("CV84X6_NO_SHARDED_ROUTER");
-    dp.direct_archive = exec.use_qsa_sparse && !dp.is_batched && !env_flag("CV84X6_NO_QSA_DIRECT");
+    dp.direct_archive = exec.use_qsa_sparse && !env_flag("CV84X6_NO_QSA_DIRECT");
     dp.join_scores = exec.use_qsa_sparse && !dp.is_batched && !env_flag("CV84X6_NO_QSA_JOIN");
     dp.settled = dp.join_scores && detail::qsa_pool_settled(gr0.host_pool_cells, gr0.host_new_pool_rep);
-    dp.qsa_sparse_kv_b = dp.direct_archive
+    dp.qsa_sparse_kv_b = (dp.direct_archive && gr0.qsa_kpool > 0)
                              ? align_up(gr0.qsa_top_k + gr0.qsa_kpool - 1u, 64u)
                              : exec.kv_bucket;
     dp.eff_score_width = dp.join_scores ? align_up(exec.qsa_score_width, 2048u) : exec.qsa_score_width;
@@ -711,8 +712,12 @@ ggml_status execute_tp_hc_decode(TpHcExecContext& exec) {
                               (static_cast<uint64_t>(M) * 0x2545f4914f6cdd1dULL) ^
                               (static_cast<uint64_t>(rs[0].history.gdn_n_seqs) << 36) ^
                               (static_cast<uint64_t>(dp.plan_kv_bucket) * 0x9e3779b97f4a7c15ULL) ^
+                              (static_cast<uint64_t>(dp.qsa_sparse_kv_b) * 0xd6e8feb86659fd93ULL) ^
+                              (static_cast<uint64_t>(gr0.qsa_top_k) * 0xa0761d6478bd642fULL) ^
+                              (static_cast<uint64_t>(gr0.qsa_kpool) * 0xe7037ed1a0b428dbULL) ^
                               (static_cast<uint64_t>(dp.p2_tn) << 44) ^
                               (static_cast<uint64_t>(exec.ffn_only ? 1u : 0u) << 50) ^
+                              (static_cast<uint64_t>(exec.all_same_stream ? 1u : 0u) << 51) ^
                               (static_cast<uint64_t>(dp.want_c2c_bcast ? 1u : 0u) << 52) ^
                               (static_cast<uint64_t>(dp.want_sharded_router ? 1u : 0u) << 53) ^
                               (static_cast<uint64_t>(exec.use_qsa_sparse ? 1u : 0u) << 54) ^
@@ -809,33 +814,38 @@ ggml_status execute_tp_hc_decode(TpHcExecContext& exec) {
                 const float* scores_ptr = run_qsa_score_rank0(
                     sc0, rs[0].rt, gr0, ql, M, dp.eff_score_width,
                     pl0.q4_base + pl0.hc.qsa_qidx, joined_s, score_copy);
-                detail::select_qsa_single_row(
-                    scores_ptr, gr0.host_pool_idxs.data(), gr0.host_tail_idxs.data(),
-                    gr0.n_pool, gr0.qsa_kpool, gr0.qsa_top_k, exec.qsa_n_kv, qsel_order, qsel_cells);
-                if (qsel_cells.size() > dp.qsa_sparse_kv_b) {
-                    throw std::logic_error("cv84x6-tp-hc: QSA selection exceeds sparse capacity");
+                const size_t gmask_bytes = static_cast<size_t>(M) * dp.qsa_sparse_kv_b * sizeof(float);
+                const size_t idx_bytes = static_cast<size_t>(M) * dp.qsa_sparse_kv_b * sizeof(uint32_t);
+                qsel_indices.resize(static_cast<size_t>(M) * dp.qsa_sparse_kv_b);
+                auto* base0 = m0 ? static_cast<uint8_t*>(sc0.rope_mask_ion.map()) : nullptr;
+                float* mask_dst0 = m0 ? reinterpret_cast<float*>(base0 + pl0.rope.mask_off) : hmask.data();
+                for (uint32_t m = 0; m < M; ++m) {
+                    const float* row_scores = scores_ptr + static_cast<size_t>(m) * dp.eff_score_width;
+                    const int32_t* row_tail =
+                        gr0.host_tail_idxs.data() + static_cast<size_t>(m) * (gr0.qsa_kpool - 1u);
+                    detail::select_qsa_single_row(
+                        row_scores, gr0.host_pool_idxs.data(), row_tail,
+                        gr0.n_pool, gr0.qsa_kpool, gr0.qsa_top_k, exec.qsa_n_kv, qsel_order, qsel_cells);
+                    if (qsel_cells.size() > dp.qsa_sparse_kv_b) {
+                        throw std::logic_error("cv84x6-tp-hc: QSA selection exceeds sparse capacity");
+                    }
+                    const size_t n_sel = qsel_cells.size();
+                    float* mp = mask_dst0 + static_cast<size_t>(m) * dp.qsa_sparse_kv_b;
+                    std::fill_n(mp, n_sel, 0.0f);
+                    std::fill_n(mp + n_sel, dp.qsa_sparse_kv_b - n_sel, -1e9f);
+                    detail::stripe_kv_rows(qsel_cells.data(), static_cast<uint32_t>(n_sel),
+                                           dp.qsa_sparse_kv_b, gr0.max_seq,
+                                           qsel_indices.data() + static_cast<size_t>(m) * dp.qsa_sparse_kv_b);
                 }
-                const size_t n_sel = qsel_cells.size();
-                const size_t gmask_bytes = static_cast<size_t>(dp.qsa_sparse_kv_b) * sizeof(float);
-                const size_t idx_bytes = static_cast<size_t>(dp.qsa_sparse_kv_b) * sizeof(uint32_t);
-                qsel_indices.resize(dp.qsa_sparse_kv_b);
-                detail::stripe_kv_rows(qsel_cells.data(), static_cast<uint32_t>(n_sel),
-                                       dp.qsa_sparse_kv_b, gr0.max_seq, qsel_indices.data());
                 if (m0) {
-                    auto* base0 = static_cast<uint8_t*>(sc0.rope_mask_ion.map());
-                    auto* mp0 = reinterpret_cast<float*>(base0 + pl0.rope.mask_off);
-                    std::fill_n(mp0, n_sel, 0.0f);
-                    std::fill_n(mp0 + n_sel, dp.qsa_sparse_kv_b - n_sel, -1e9f);
                     std::memcpy(base0 + pl0.qsa_indices_off, qsel_indices.data(), idx_bytes);
                     sc0.rope_mask_ion.flush(static_cast<size_t>(pl0.rope.mask_off), pl0.qsa_bcast_bytes);
                 } else {
-                    std::fill_n(hmask.data(), n_sel, 0.0f);
-                    std::fill_n(hmask.data() + n_sel, dp.qsa_sparse_kv_b - n_sel, -1e9f);
                     sc0.rope_mask_ion.upload(hmask.data(), gmask_bytes, static_cast<size_t>(pl0.rope.mask_off));
                     sc0.rope_mask_ion.upload(qsel_indices.data(), idx_bytes, static_cast<size_t>(pl0.qsa_indices_off));
                 }
                 if (!pl0.c2c_bcast_inputs) {
-                    const void* src_m = m0 ? (static_cast<const uint8_t*>(sc0.rope_mask_ion.map()) + pl0.rope.mask_off)
+                    const void* src_m = m0 ? (base0 + pl0.rope.mask_off)
                                            : reinterpret_cast<const uint8_t*>(hmask.data());
                     for (size_t r = 1; r < n_ranks; ++r) {
                         auto& scr = *ctx.multi_sub_ctxs[r];

@@ -339,6 +339,26 @@ ggml_status execute_tp_hc_prefill_host(TpHcExecContext& exec, TpHcPrefillPrepare
                     if (l.k_norm_w) ac.offset_k_norm_w = st.wbuf->offset_of(l.k_norm_w);
                     ac.tag_kv_k_read = kTagKvKRead; ac.offset_kv_k_read = st.graph.kv_buf->offset_of(l.k_cache);
                     ac.tag_kv_v_read = kTagKvVRead; ac.offset_kv_v_read = st.graph.kv_buf->offset_of(l.v_cache);
+                    std::vector<TensorBinding> fin = {
+                        {sc.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0},
+                        {st.wbuf->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0},
+                        {sc.rope_mask_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0},
+                    };
+                    if (prep.equal_ms) {
+                        ac.n_streams = st.history.gdn_n_seqs;
+                        ac.per_stream_kv_read = true;
+                        for (uint32_t s = 0; s < st.history.gdn_n_seqs; ++s) {
+                            ac.kv_read_tags[s] = kMoeMultiKvReadTags[s];
+                            const uint64_t c0 = static_cast<uint64_t>(sc0.host_kidxs_buf[s * prep.ms_tps]);
+                            const uint64_t s_off = (c0 / st.graph.max_seq) * st.graph.kv_stream_bytes;
+                            fin.push_back({st.graph.kv_buf->base_addr + s_off,
+                                           make_tagged_addr(kMoeMultiKvReadTags[s], 0), 0});
+                        }
+                    } else {
+                        const uint64_t kv_s_off = static_cast<uint64_t>(exec.strm0) * st.graph.kv_stream_bytes;
+                        fin.push_back({st.graph.kv_buf->base_addr + kv_s_off, make_tagged_addr(kTagKvKRead, 0), 0});
+                        fin.push_back({st.graph.kv_buf->base_addr + kv_s_off, make_tagged_addr(kTagKvVRead, 0), 0});
+                    }
                     ac.tag_rope_mask = kTagRopeMask;
                     ac.offset_rope_cos = rml[r].cos_off;
                     ac.offset_rope_sin = rml[r].sin_off;
@@ -350,14 +370,6 @@ ggml_status execute_tp_hc_prefill_host(TpHcExecContext& exec, TpHcPrefillPrepare
                     ac.barrier_msg_id = next_fm();
                     emit_gqa_attention_4core(fcmd, ac);
                     emit_fa_wo_proj(fcmd, l, M, rg.hidden_size, nl[r], fmsg);
-                    const uint64_t kv_s_off = static_cast<uint64_t>(exec.strm0) * st.graph.kv_stream_bytes;
-                    std::vector<TensorBinding> fin = {
-                        {sc.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0},
-                        {st.wbuf->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0},
-                        {sc.rope_mask_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0},
-                        {st.graph.kv_buf->base_addr + kv_s_off, make_tagged_addr(kTagKvKRead, 0), 0},
-                        {st.graph.kv_buf->base_addr + kv_s_off, make_tagged_addr(kTagKvVRead, 0), 0},
-                    };
                     emit_ephemeral_tp(sc, st.rt, fcmd, fin, 0);
                 });
             }

@@ -14,18 +14,18 @@ namespace cv84x6::backend {
 void HcRequest::sparse_attention(const HcPrefill& opts, size_t i) {
     const auto& l = g.layers[i];
     const auto& st = ctx.qsa_idx_mirrors[l.qsa.idx_cache];
-    // Pack k_pool [n_pool, idx_head_dim] BF16 directly into mapped qsa_kpool_ion in parallel
-    const size_t kp_bytes = static_cast<size_t>(graph.n_pool) * graph.idx_head_dim * sizeof(uint16_t);
+    // Pack k_pool [score_width, idx_head_dim] BF16 directly into mapped qsa_kpool_ion in parallel
+    const size_t kp_bytes = static_cast<size_t>(score_width) * graph.idx_head_dim * sizeof(uint16_t);
     ctx.ensure_ion(ctx.qsa_kpool_ion, kp_bytes);
     {
         const size_t total_cells = static_cast<size_t>(graph.max_seq) * graph.n_kv_streams;
         const size_t row_bytes = static_cast<size_t>(graph.idx_head_dim) * sizeof(uint16_t);
         const bool mapped_kp = ctx.opt_mmap_ion && ctx.qsa_kpool_ion.is_mapped();
-        std::vector<uint16_t> kp_h(mapped_kp ? 0u : static_cast<size_t>(graph.n_pool) * graph.idx_head_dim, 0);
+        std::vector<uint16_t> kp_h(mapped_kp ? 0u : static_cast<size_t>(score_width) * graph.idx_head_dim, 0);
         uint16_t* dst_kp = mapped_kp ? static_cast<uint16_t*>(ctx.qsa_kpool_ion.map()) : kp_h.data();
         auto copy_kp = [&](size_t pb, size_t pe) {
             for (size_t p = pb; p < pe; ++p) {
-                const int32_t c = graph.host_pool_cells[p];
+                const int32_t c = (p < graph.n_pool) ? graph.host_pool_cells[p] : -1;
                 uint16_t* out = dst_kp + p * graph.idx_head_dim;
                 if (c >= 0 && static_cast<size_t>(c) < total_cells) {
                     std::memcpy(out, st.pooled_k_bf16.data() + static_cast<size_t>(c) * graph.idx_head_dim, row_bytes);
@@ -34,12 +34,23 @@ void HcRequest::sparse_attention(const HcPrefill& opts, size_t i) {
                 }
             }
         };
-        if (graph.n_pool < 128u) copy_kp(0u, graph.n_pool);
-        else g_thread_pool().parallel_for(graph.n_pool, 64u, copy_kp, detail::WorkerPool::host_workers());
+        if (score_width < 128u) copy_kp(0u, score_width);
+        else g_thread_pool().parallel_for(score_width, 64u, copy_kp, detail::WorkerPool::host_workers());
         if (mapped_kp) ctx.qsa_kpool_ion.flush(0, kp_bytes);
         else ctx.qsa_kpool_ion.upload(kp_h.data(), kp_bytes, 0);
     }
-    auto scores_h = score_pool(ctx.qsa_kpool_ion);
+    auto scores_raw = score_pool(ctx.qsa_kpool_ion);
+    std::vector<float> compact_scores;
+    const float* scores_h = scores_raw;
+    if (score_width != graph.n_pool) {
+        compact_scores.resize(static_cast<size_t>(M) * graph.n_pool);
+        for (uint32_t m = 0; m < M; ++m) {
+            std::memcpy(compact_scores.data() + static_cast<size_t>(m) * graph.n_pool,
+                        scores_raw + static_cast<size_t>(m) * score_width,
+                        static_cast<size_t>(graph.n_pool) * sizeof(float));
+        }
+        scores_h = compact_scores.data();
+    }
     const uint32_t n_group = (M <= 8u) ? 1u : 8u;
     // A single dense FA pass tiles M in 64-row Q blocks (M/64 KV passes, 1 launch)
     // whereas grouped sparse gather splits M into M/n_group (64 at M=512) separate
@@ -48,10 +59,33 @@ void HcRequest::sparse_attention(const HcPrefill& opts, size_t i) {
     // beat grouped gather (up to 16K KV for M>=64 prefill, 4K for small batches).
     const bool dense = opts.dense_qsa_prefill;
     std::vector<QsaGroupSelection> groups;
+    std::vector<uint32_t> group_streams;
     if (!dense) {
-        groups = detail::select_qsa_groups(g_thread_pool(),
-            scores_h, graph.host_pool_idxs.data(), graph.host_tail_idxs.data(),
-            M, graph.n_pool, graph.qsa_kpool, graph.qsa_top_k, qsa_n_kv, n_group);
+        if (all_same_stream) {
+            groups = detail::select_qsa_groups(g_thread_pool(),
+                scores_h, graph.host_pool_idxs.data(), graph.host_tail_idxs.data(),
+                M, graph.n_pool, graph.qsa_kpool, graph.qsa_top_k, qsa_n_kv, n_group);
+        } else {
+            const uint32_t n_streams = history.gdn_n_seqs;
+            const uint32_t n_tps = M / n_streams;
+            const uint32_t n_group_s = (n_tps <= 8u) ? 1u : 8u;
+            for (uint32_t s = 0; s < n_streams; ++s) {
+                const uint32_t tok0 = s * n_tps;
+                const uint32_t phys_strm =
+                    static_cast<uint32_t>(static_cast<uint64_t>(ctx.host_kidxs_buf[tok0]) / graph.max_seq);
+                auto part = detail::select_qsa_groups(
+                    g_thread_pool(),
+                    scores_h + static_cast<size_t>(tok0) * graph.n_pool,
+                    graph.host_pool_idxs.data(),
+                    graph.host_tail_idxs.data() + static_cast<size_t>(tok0) * (graph.qsa_kpool - 1u),
+                    n_tps, graph.n_pool, graph.qsa_kpool, graph.qsa_top_k, qsa_n_kv, n_group_s);
+                for (auto& gs : part) {
+                    gs.tok_begin += tok0;
+                    groups.push_back(std::move(gs));
+                    group_streams.push_back(phys_strm);
+                }
+            }
+        }
     }
     // Execute FlashAttention over the exact top-K selected cells.
     const bool any_do_gather = !dense && kv_bucket_full > 4096u &&
@@ -81,8 +115,18 @@ void HcRequest::sparse_attention(const HcPrefill& opts, size_t i) {
         else buf.upload(dst, bytes, scratch.rope.mask_off);
 
         const uint32_t sk = (i < opts.prefill_selection.size()) ? opts.prefill_selection[i] : 0u;
+        std::vector<TensorBinding> att_inputs = make_base_inputs(all_same_stream, false, false, true, false);
+        if (!all_same_stream) {
+            const uint32_t n_tps = M / history.gdn_n_seqs;
+            for (uint32_t s = 0; s < history.gdn_n_seqs; ++s) {
+                const uint64_t cell0 = static_cast<uint64_t>(ctx.host_kidxs_buf[s * n_tps]);
+                const uint64_t s_off = (cell0 / graph.max_seq) * graph.kv_stream_bytes;
+                att_inputs.push_back({graph.kv_buf->base_addr + s_off,
+                                      make_tagged_addr(kMoeMultiKvReadTags[s], 0), 0});
+            }
+        }
         run_sparse_plan(ctx.sparse_stage_plans, make_stage_key(i, SparseStage::Attention, kv_bucket_full, sk),
-                        make_base_inputs(true, false, false, true, false), [&](MultiCoreCmdBuffer& cmd) {
+                        att_inputs, [&](MultiCoreCmdBuffer& cmd) {
             uint16_t smsg = 0x18;
             GqaAttentionConfig ac;
             ac.M = M;
@@ -107,6 +151,13 @@ void HcRequest::sparse_attention(const HcPrefill& opts, size_t i) {
             if (l.k_norm_w) ac.offset_k_norm_w = wbuf0->offset_of(l.k_norm_w);
             ac.tag_kv_k_read = kTagKvKRead; ac.offset_kv_k_read = graph.kv_buf->offset_of(l.k_cache);
             ac.tag_kv_v_read = kTagKvVRead; ac.offset_kv_v_read = graph.kv_buf->offset_of(l.v_cache);
+            if (!all_same_stream) {
+                ac.n_streams = history.gdn_n_seqs;
+                ac.per_stream_kv_read = true;
+                for (uint32_t s = 0; s < history.gdn_n_seqs; ++s) {
+                    ac.kv_read_tags[s] = kMoeMultiKvReadTags[s];
+                }
+            }
             ac.tag_rope_mask = kTagRopeMask;
             ac.offset_rope_cos = scratch.rope.cos_off;
             ac.offset_rope_sin = scratch.rope.sin_off;
@@ -125,7 +176,9 @@ void HcRequest::sparse_attention(const HcPrefill& opts, size_t i) {
         // single reduction or adding padding. Tag-shift Q, O and
         // positions independently. Masks and row IDs stream once.
         const bool combine = direct_archive && !env_flag("CV84X6_NO_QSA_BATCH");
-        const auto batches = detail::batch_qsa_groups(groups, kv_bucket_full, combine);
+        const auto batches = all_same_stream
+                                 ? detail::batch_qsa_groups(groups, kv_bucket_full, combine)
+                                 : detail::batch_qsa_groups_by_stream(groups, group_streams, kv_bucket_full, combine);
         auto q_tag = [](uint32_t j) { return uint8_t(14u + j); };
         auto out_tag = [](uint32_t j) { return uint8_t(18u + j); };
         auto rope_tag = [](uint32_t j) { return uint8_t(22u + j); };
@@ -159,7 +212,10 @@ void HcRequest::sparse_attention(const HcPrefill& opts, size_t i) {
             const size_t gmask_bytes = stride * sizeof(float);
             const size_t total = gmask_bytes * batch.count;
             if (scratch.rope.mask_off + total > scratch.routing_w_off) throw std::logic_error("QSA mask exceeds scratch");
-            const uint64_t kv = graph.kv_buf->base_addr + kv_stream_off0;
+            const uint64_t kv =
+                graph.kv_buf->base_addr +
+                (all_same_stream ? kv_stream_off0
+                                 : (static_cast<uint64_t>(group_streams[batch.first]) * graph.kv_stream_bytes));
             const uint64_t q = ctx.neuron_ion.device_addr() + scratch.neuron.q;
             const uint64_t out = ctx.neuron_ion.device_addr() + scratch.neuron.attn_out;
             const uint64_t rope = ctx.rope_mask_ion.device_addr();

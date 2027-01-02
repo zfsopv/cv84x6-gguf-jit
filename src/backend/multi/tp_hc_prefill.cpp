@@ -44,6 +44,8 @@ ggml_status execute_tp_hc_prefill_c2c(TpHcExecContext& exec, TpHcPrefillPrepared
                           (static_cast<uint64_t>(kv_bucket) * 0x517cc1b727220a95ULL) ^
                           (static_cast<uint64_t>(rs[0].history.gdn_n_seqs) << 36) ^
                           (static_cast<uint64_t>(gr0.max_seq) * 0x94d049bb133111ebULL) ^
+                          (static_cast<uint64_t>(gr0.qsa_top_k) * 0xa0761d6478bd642fULL) ^
+                          (static_cast<uint64_t>(gr0.qsa_kpool) * 0xe7037ed1a0b428dbULL) ^
                           (static_cast<uint64_t>(exec.use_qsa_sparse ? 1u : 0u) << 52) ^
                           (static_cast<uint64_t>(prep.equal_ms ? 1u : 0u) << 53) ^
                           (static_cast<uint64_t>(exec.ffn_only ? 1u : 0u) << 54) ^

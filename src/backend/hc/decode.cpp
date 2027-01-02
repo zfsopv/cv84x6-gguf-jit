@@ -81,8 +81,12 @@ ggml_status HcRequest::decode() {
                         (static_cast<uint64_t>(history.gdn_n_seqs) << 36) ^
                         (static_cast<uint64_t>(kv_bucket) * 0x9e3779b97f4a7c15ULL) ^
                         (scratch.routing_w_off * 0x517cc1b727220a95ULL) ^
+                        (static_cast<uint64_t>(scratch.qsa_sparse_kv_b) * 0xd6e8feb86659fd93ULL) ^
+                        (static_cast<uint64_t>(graph.qsa_top_k) * 0xa0761d6478bd642fULL) ^
+                        (static_cast<uint64_t>(graph.qsa_kpool) * 0xe7037ed1a0b428dbULL) ^
                         (static_cast<uint64_t>(dec_mode) << 40) ^
                         (static_cast<uint64_t>(p2_tn) << 44) ^
+                        (static_cast<uint64_t>(all_same_stream ? 1u : 0u) << 56) ^
                         (static_cast<uint64_t>(gdn_fp32 ? 1u : 0u) << 57) ^
                         (static_cast<uint64_t>(use_qsa_sparse ? 1u : 0u) << 58) ^
                         (static_cast<uint64_t>(graph.max_seq) * 0x94d049bb133111ebULL) ^
@@ -92,7 +96,9 @@ ggml_status HcRequest::decode() {
                         (static_cast<uint64_t>(ctx.stage_output_keep_in_ion ? 1u : 0u) << 63) ^ 0x51573444ULL;
 
     if (join_scores) plan_key ^= uint64_t(score_width) * 0xb4c2839be125e89bULL;
-    const uint8_t sparse_tag = scratch.gather ? 17u : 12u;
+    // Tag 21 is disjoint from kMoeMultiKvReadTags ({5..8,16..19}), ple_conv_tag (20),
+    // and kMoeMultiKvWriteTags ({22..29}) across all batched stream counts M=2..8.
+    const uint8_t sparse_tag = is_batched ? 21u : (scratch.gather ? 17u : 12u);
     const HcDecodeConfig opts{is_batched, kv_bucket, dec_mode, p2_tn, eu_pad_rw, ple_conv_tag, sparse_tag};
     auto* plan = decode_plan(plan_key, opts);
 
@@ -254,40 +260,51 @@ ggml_status HcRequest::decode() {
                 auto& st = ctx.qsa_idx_mirrors[ql.qsa.idx_cache];
                 if (!joined) prepare_pool(st);
                 auto scores_h = score_pool(st.kpool_packed_ion, joined);
-                detail::select_qsa_single_row(
-                    scores_h, graph.host_pool_idxs.data(), graph.host_tail_idxs.data(),
-                    graph.n_pool, graph.qsa_kpool, graph.qsa_top_k, qsa_n_kv, qsel_order, qsel_cells);
                 const uint32_t fixed_kv_b = plan->qsa_sparse_kv_bucket;
-                if (qsel_cells.size() > fixed_kv_b) {
-                    throw std::logic_error("QSA selection exceeds gather capacity");
+                const size_t total_mask_bytes = static_cast<size_t>(M) * fixed_kv_b * sizeof(float);
+                if (scratch.rope.mask_off + total_mask_bytes > scratch.routing_w_off) {
+                    throw std::logic_error("QSA decode mask exceeds scratch");
                 }
-                const size_t n_sel = qsel_cells.size();
-                const size_t gmask_bytes = static_cast<size_t>(fixed_kv_b) * sizeof(float);
-                ctx.ensure_ion(ctx.rope_mask_ion, static_cast<size_t>(scratch.rope.mask_off + gmask_bytes));
-                if (ctx.opt_mmap_ion && ctx.rope_mask_ion.is_mapped()) {
-                    auto* mp = reinterpret_cast<float*>(
-                        static_cast<uint8_t*>(ctx.rope_mask_ion.map()) + scratch.rope.mask_off);
-                    std::fill_n(mp, n_sel, 0.0f);
-                    std::fill_n(mp + n_sel, fixed_kv_b - n_sel, -1e9f);
-                    ctx.rope_mask_ion.flush(static_cast<size_t>(scratch.rope.mask_off), gmask_bytes);
-                } else {
-                    std::vector<float> gmask_pad(fixed_kv_b, -1e9f);
-                    std::fill_n(gmask_pad.data(), n_sel, 0.0f);
-                    ctx.rope_mask_ion.upload(gmask_pad.data(), gmask_bytes, static_cast<size_t>(scratch.rope.mask_off));
-                }
-
+                ctx.ensure_ion(ctx.rope_mask_ion, static_cast<size_t>(scratch.rope.mask_off + total_mask_bytes));
+                const bool mapped_rm = ctx.opt_mmap_ion && ctx.rope_mask_ion.is_mapped();
+                std::vector<float> gmask_pad(mapped_rm ? 0u : static_cast<size_t>(M) * fixed_kv_b, -1e9f);
+                float* mask_base = mapped_rm
+                                       ? reinterpret_cast<float*>(
+                                             static_cast<uint8_t*>(ctx.rope_mask_ion.map()) + scratch.rope.mask_off)
+                                       : gmask_pad.data();
                 const size_t sp_one = align_up_sz(
                     static_cast<size_t>(ql.n_kv_heads) * fixed_kv_b * ql.head_dim * 2u, 4096u);
-                indices.resize(fixed_kv_b);
-                if (direct_archive) {
-                    detail::stripe_kv_rows(qsel_cells.data(), static_cast<uint32_t>(n_sel),
-                                           fixed_kv_b, graph.max_seq, indices.data());
-                    upload_indices(0u);
-                } else {
-                    std::fill(indices.begin(), indices.end(), graph.max_seq);
-                    std::copy(qsel_cells.begin(), qsel_cells.end(), indices.begin());
-                    upload_indices(2u * sp_one);
+                indices.resize(static_cast<size_t>(M) * fixed_kv_b);
+                for (uint32_t m = 0; m < M; ++m) {
+                    const float* row_scores = scores_h + static_cast<size_t>(m) * score_width;
+                    const int32_t* row_tail =
+                        graph.host_tail_idxs.data() + static_cast<size_t>(m) * (graph.qsa_kpool - 1u);
+                    detail::select_qsa_single_row(
+                        row_scores, graph.host_pool_idxs.data(), row_tail,
+                        graph.n_pool, graph.qsa_kpool, graph.qsa_top_k, qsa_n_kv, qsel_order, qsel_cells);
+                    if (qsel_cells.size() > fixed_kv_b) {
+                        throw std::logic_error("QSA selection exceeds gather capacity");
+                    }
+                    const size_t n_sel = qsel_cells.size();
+                    float* mp = mask_base + static_cast<size_t>(m) * fixed_kv_b;
+                    std::fill_n(mp, n_sel, 0.0f);
+                    std::fill_n(mp + n_sel, fixed_kv_b - n_sel, -1e9f);
+                    uint32_t* idx_dst = indices.data() + static_cast<size_t>(m) * fixed_kv_b;
+                    if (direct_archive) {
+                        detail::stripe_kv_rows(qsel_cells.data(), static_cast<uint32_t>(n_sel),
+                                               fixed_kv_b, graph.max_seq, idx_dst);
+                    } else {
+                        std::fill_n(idx_dst, fixed_kv_b, graph.max_seq);
+                        std::copy(qsel_cells.begin(), qsel_cells.end(), idx_dst);
+                    }
                 }
+                if (mapped_rm) {
+                    ctx.rope_mask_ion.flush(static_cast<size_t>(scratch.rope.mask_off), total_mask_bytes);
+                } else {
+                    ctx.rope_mask_ion.upload(gmask_pad.data(), total_mask_bytes,
+                                             static_cast<size_t>(scratch.rope.mask_off));
+                }
+                upload_indices(direct_archive ? 0u : (2u * sp_one));
                 if (scratch.gather) {
                     pending_sparse = true;
                 } else {

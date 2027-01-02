@@ -333,10 +333,30 @@ ggml_status execute_tp_hc(BackendContext& ctx,
     const uint32_t top_k_pools = (gr0.qsa_kpool > 0) ? (gr0.qsa_top_k / gr0.qsa_kpool) : 0u;
     exec.use_qsa_sparse = (gr0.n_qsa_layers > 0) && (max_visible_pools > top_k_pools);
     if (exec.use_qsa_sparse && !exec.all_same_stream) {
-        if (ctx.debug) {
-            std::fprintf(stderr, "[cv84x6-tp-hc] reject: use_qsa_sparse with multi-stream M=%u\n", M);
+        const uint32_t n_streams = rs[0].history.gdn_n_seqs;
+        bool equal_ms = (n_streams >= 2u && n_streams <= GqaAttentionConfig::kMaxTagStreams && (M % n_streams) == 0u);
+        if (equal_ms) {
+            const uint32_t n_tps = M / n_streams;
+            for (uint32_t s = 0; s < n_streams && equal_ms; ++s) {
+                const uint64_t cell0 = static_cast<uint64_t>(sc0.host_kidxs_buf[s * n_tps]);
+                if ((cell0 % gr0.max_seq) + n_tps > gr0.max_seq) {
+                    equal_ms = false;
+                    break;
+                }
+                for (uint32_t t = 1u; t < n_tps; ++t) {
+                    if (static_cast<uint64_t>(sc0.host_kidxs_buf[s * n_tps + t]) != cell0 + t) {
+                        equal_ms = false;
+                        break;
+                    }
+                }
+            }
         }
-        return GGML_STATUS_FAILED;
+        if (!equal_ms) {
+            if (ctx.debug) {
+                std::fprintf(stderr, "[cv84x6-tp-hc] reject: use_qsa_sparse with non-equal multi-stream M=%u\n", M);
+            }
+            return GGML_STATUS_FAILED;
+        }
     }
     exec.qsa_score_width = exec.use_qsa_sparse ? align_up(gr0.n_pool, 64u) : 0u;
 
@@ -384,8 +404,9 @@ ggml_status execute_tp_hc(BackendContext& ctx,
 
     ctx.begin_logits_generation();
 
-    // Path A: Fused C2C=1 Decode (1-Launch dense, or QSA-segmented sparse!)
-    if (exec.all_gather_ok && group.c2c_allreduce_ready() && (!exec.use_qsa_sparse || !exec.is_batched_decode)) {
+    // Path A: Fused C2C=1 Decode (1-Launch dense, or QSA-segmented sparse for M=1..8!)
+    if (exec.all_gather_ok && group.c2c_allreduce_ready() &&
+        (!exec.use_qsa_sparse || !exec.is_batched_decode || !env_flag("CV84X6_NO_QSA_DIRECT"))) {
         return execute_tp_hc_decode(exec);
     }
 
