@@ -382,7 +382,23 @@ bool HcRequest::prepare_visibility() {
     const uint32_t top_k_pools = (graph.qsa_kpool > 0) ? (graph.qsa_top_k / graph.qsa_kpool) : 0u;
     use_qsa_sparse = (graph.n_qsa_layers > 0) && (max_visible_pools > top_k_pools);
     if (!all_same_stream && use_qsa_sparse) {
-        return false;
+        // Multi-stream sparse QSA requires equal-length contiguous per-stream slices.
+        const uint32_t n_streams = history.gdn_n_seqs;
+        if (n_streams < 2u || n_streams > GqaAttentionConfig::kMaxTagStreams || (g.M % n_streams) != 0u) {
+            return false;
+        }
+        const uint32_t n_tps = g.M / n_streams;
+        for (uint32_t s = 0; s < n_streams; ++s) {
+            const uint64_t cell0 = static_cast<uint64_t>(ctx.host_kidxs_buf[s * n_tps]);
+            if ((cell0 % graph.max_seq) + n_tps > graph.max_seq) {
+                return false;
+            }
+            for (uint32_t t = 1u; t < n_tps; ++t) {
+                if (static_cast<uint64_t>(ctx.host_kidxs_buf[s * n_tps + t]) != cell0 + t) {
+                    return false;
+                }
+            }
+        }
     }
     kv_bucket_full = choose_kv_bucket(max_active_col + 1u, graph.max_seq);
     if (g.M >= 64u && use_qsa_sparse && kv_bucket_full > 4096u) {

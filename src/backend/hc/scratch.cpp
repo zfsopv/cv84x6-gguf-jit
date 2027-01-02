@@ -41,7 +41,8 @@ void HcRequest::prepare_scratch() {
                                 (g.n_outputs == 1u || ctx.stage_output_keep_in_ion) && graph.all_fast_tag_shift;
     const bool batched_cb_decode =
         M >= 2u && M <= GqaAttentionConfig::kMaxTagStreams &&
-        !use_qsa_sparse && history.gdn_n_seqs == M &&
+        (!use_qsa_sparse || !env_flag("CV84X6_NO_QSA_DIRECT")) &&
+        history.gdn_n_seqs == M &&
         has_output_stage && (identity_out_ids || ctx.stage_output_keep_in_ion) &&
         graph.all_fast_tag_shift && !env_flag("CV84X6_NO_BATCHED_1LAUNCH");
 
@@ -95,7 +96,7 @@ void HcRequest::prepare_scratch() {
     scratch.guard_stride = scratch.route_score_bytes + route_w_bytes;
     scratch.guard_bytes = scratch.gather ? scratch.guard_stride * g.layers.size() : 0;
     scratch.half_R = graph.rotary_dim / 2u;
-    scratch.qsa_sparse_kv_b = (graph.n_qsa_layers > 0)
+    scratch.qsa_sparse_kv_b = (graph.n_qsa_layers > 0 && graph.qsa_kpool > 0)
                                          ? align_up(graph.qsa_top_k + graph.qsa_kpool - 1u, 64u)
                                          : 0u;
     scratch.n_pool_aligned = (graph.n_qsa_layers > 0)

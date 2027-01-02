@@ -1508,6 +1508,7 @@ bool match_qsa_indexer(const ggml_tensor* fa_node,
     out.new_pool_idxs = new_pool_idxs;
     out.new_pool_rep = new_pool_rep;
     out.new_pool_pos = new_pool_pos;
+    out.top_k_node = top_k_node;
     out.idx_n_heads = static_cast<uint32_t>(q_idx->ne[1]);
     out.idx_head_dim = static_cast<uint32_t>(q_idx->ne[0]);
     out.kpool = kpool;
@@ -1793,6 +1794,7 @@ bool match_direct_indexer(const ggml_tensor* fa_node,
     layer.direct_idx.w_proj = wp;
     layer.direct_idx.w_scale = w_scale;
     layer.direct_idx.raw_mask = raw_mask;
+    layer.direct_idx.top_k_node = top_k_node;
     layer.direct_idx.idx_n_heads = idx_n_heads;
     layer.direct_idx.top_k_tokens = static_cast<uint32_t>(top_k_node->ne[0]);
     return true;
@@ -5352,6 +5354,17 @@ bool LlmMatcher::match() {
             hash_combine(h, l.rope.freq_factors ? reinterpret_cast<uintptr_t>(l.rope.freq_factors->data) : 0ULL);
             // Distinguish SWA vs Full mask domain without keying on transient buffer address
             hash_combine(h, (l.kq_mask && l.kq_mask != first_fa_mask) ? 0xA5A5ULL : 0x5A5AULL);
+            hash_combine(h, l.qsa.active ? 1ULL : 0ULL);
+            if (l.qsa.active) {
+                hash_combine(h, static_cast<uint64_t>(l.qsa.idx_n_heads));
+                hash_combine(h, static_cast<uint64_t>(l.qsa.idx_head_dim));
+                hash_combine(h, static_cast<uint64_t>(l.qsa.kpool));
+                hash_combine(h, static_cast<uint64_t>(l.qsa.top_k_tokens));
+            }
+            hash_combine(h, l.direct_idx.sparse_active ? 1ULL : 0ULL);
+            if (l.direct_idx.sparse_active) {
+                hash_combine(h, static_cast<uint64_t>(l.direct_idx.top_k_tokens));
+            }
         }
     }
     out.structural_hash = h;

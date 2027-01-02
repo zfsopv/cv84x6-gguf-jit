@@ -76,6 +76,57 @@ inline std::vector<QsaBatch> batch_qsa_groups(std::vector<QsaGroupSelection>& gr
     return batches;
 }
 
+// Stream-partitioned variant of batch_qsa_groups: reorders groups only within the
+// same KV stream so every batch reads a single stream archive while preserving
+// identical widths and token counts.
+inline std::vector<QsaBatch> batch_qsa_groups_by_stream(std::vector<QsaGroupSelection>& groups,
+                                                        std::vector<uint32_t>& group_streams,
+                                                        uint32_t full_width, bool combine) {
+    if (groups.size() != group_streams.size()) {
+        throw std::invalid_argument("batch_qsa_groups_by_stream: size mismatch");
+    }
+    auto width = [=](const QsaGroupSelection& g) {
+        return g.n_sel_aligned < (full_width * 3u) / 4u ? g.n_sel_aligned : full_width;
+    };
+    if (combine && groups.size() > 1u) {
+        std::vector<size_t> perm(groups.size());
+        for (size_t i = 0; i < perm.size(); ++i) perm[i] = i;
+        std::sort(perm.begin(), perm.end(), [&](size_t a, size_t b) {
+            if (group_streams[a] != group_streams[b]) return group_streams[a] < group_streams[b];
+            const uint32_t wa = width(groups[a]), wb = width(groups[b]);
+            if (wa != wb) return wa < wb;
+            if (groups[a].tok_count != groups[b].tok_count) return groups[a].tok_count < groups[b].tok_count;
+            return groups[a].tok_begin < groups[b].tok_begin;
+        });
+        std::vector<QsaGroupSelection> sorted_g;
+        std::vector<uint32_t> sorted_s;
+        sorted_g.reserve(groups.size());
+        sorted_s.reserve(group_streams.size());
+        for (size_t idx : perm) {
+            sorted_g.push_back(std::move(groups[idx]));
+            sorted_s.push_back(group_streams[idx]);
+        }
+        groups = std::move(sorted_g);
+        group_streams = std::move(sorted_s);
+    }
+    std::vector<QsaBatch> batches;
+    for (uint32_t i = 0; i < groups.size();) {
+        const auto w = width(groups[i]);
+        const uint32_t strm = group_streams[i];
+        uint32_t count = 1;
+        while (combine && count < 4 && i + count < groups.size() &&
+               group_streams[i + count] == strm &&
+               width(groups[i + count]) == w &&
+               groups[i + count].tok_count == groups[i].tok_count) {
+            ++count;
+        }
+        if (count == 3) count = 2;
+        batches.push_back({i, count, w, w != full_width});
+        i += count;
+    }
+    return batches;
+}
+
 // The same pool cell can appear more than once, including in the padded
 // tail. Require every referenced row to be independent of the pending write.
 inline bool qsa_pool_settled(const std::vector<int32_t>& cells, const std::vector<int64_t>& writes) {

@@ -1265,6 +1265,111 @@ TEST_CASE(tp_hc_4rank_native_bcast_and_sharded_router_emit) {
     }
 }
 
+TEST_CASE(qsa_stream_partitioned_batching_keeps_streams_separate) {
+    // Multi-stream QSA prefill batches must never combine groups from different KV streams.
+    constexpr uint32_t M = 16u, n_streams = 2u, n_tps = 8u;
+    constexpr uint32_t kpool = 4u, top_k = 32u, n_kv = 256u, n_pool = 64u;
+    std::vector<float> scores(static_cast<size_t>(M) * n_pool, -1e9f);
+    std::vector<int32_t> pool_idxs(static_cast<size_t>(n_pool) * kpool, int32_t(n_kv));
+    std::vector<int32_t> tail_idxs(static_cast<size_t>(M) * (kpool - 1u), int32_t(n_kv));
+    for (uint32_t s = 0; s < n_streams; ++s) {
+        const uint32_t p_base = s * 32u;
+        for (uint32_t p = 0; p < 24u; ++p) {
+            for (uint32_t k = 0; k < kpool; ++k) {
+                pool_idxs[(p_base + p) * kpool + k] = static_cast<int32_t>(p * kpool + k);
+            }
+        }
+        for (uint32_t t = 0; t < n_tps; ++t) {
+            const uint32_t m = s * n_tps + t;
+            for (uint32_t p = 0; p < 24u; ++p) {
+                scores[m * n_pool + p_base + p] = static_cast<float>(24u - ((p + t + s * 5u) % 24u));
+            }
+            tail_idxs[m * (kpool - 1u)] = static_cast<int32_t>(96u + t);
+        }
+    }
+
+    // Partition groups per stream (2 groups of 4 tokens per stream -> 4 groups total).
+    std::vector<QsaGroupSelection> groups;
+    std::vector<uint32_t> group_streams;
+    for (uint32_t s = 0; s < n_streams; ++s) {
+        const uint32_t row0 = s * n_tps;
+        auto sg = qsa_select_top_k_groups(
+            scores.data() + static_cast<size_t>(row0) * n_pool,
+            pool_idxs.data(),
+            tail_idxs.data() + static_cast<size_t>(row0) * (kpool - 1u),
+            n_tps, n_pool, kpool, top_k, n_kv, 4u);
+        for (auto& g : sg) {
+            g.tok_begin += row0;
+            groups.push_back(std::move(g));
+            group_streams.push_back(s);
+        }
+    }
+    ASSERT_EQ(groups.size(), size_t(4));
+
+    const auto batches = detail::batch_qsa_groups_by_stream(groups, group_streams, n_kv, /*combine=*/true);
+    ASSERT_EQ(batches.size(), size_t(2));
+    ASSERT_EQ(batches[0].first, 0u);
+    ASSERT_EQ(batches[0].count, 2u);
+    ASSERT_EQ(batches[1].first, 2u);
+    ASSERT_EQ(batches[1].count, 2u);
+    for (const auto& b : batches) {
+        const uint32_t expected_stream = group_streams[b.first];
+        for (uint32_t i = 0; i < b.count; ++i) {
+            ASSERT_EQ(group_streams[b.first + i], expected_stream);
+        }
+    }
+
+    // Single-stream parity: all stream_ids == 0 matches batch_qsa_groups.
+    auto groups_copy = groups;
+    std::vector<uint32_t> same_stream(groups_copy.size(), 0u);
+    const auto single_a = detail::batch_qsa_groups_by_stream(groups_copy, same_stream, n_kv, /*combine=*/true);
+    const auto single_b = detail::batch_qsa_groups(groups, n_kv, /*combine=*/true);
+    ASSERT_EQ(single_a.size(), single_b.size());
+    for (size_t i = 0; i < single_a.size(); ++i) {
+        ASSERT_EQ(single_a[i].first, single_b[i].first);
+        ASSERT_EQ(single_a[i].count, single_b[i].count);
+        ASSERT_EQ(single_a[i].width, single_b[i].width);
+        ASSERT_EQ(single_a[i].indexed, single_b[i].indexed);
+    }
+}
+
+TEST_CASE(qsa_multistream_indexed_gqa_isa_valid) {
+    // Verify multi-stream sparse indexed GQA decode emits valid hardware descriptors across 1/2/4 cores
+    // with per-stream KV read tags, disjoint sparse index tag (21), and stream-sharded kv_ready_msg_id.
+    for (const auto& topo : all_topologies()) {
+        for (uint32_t M : {2u, 4u}) {
+            for (uint32_t kv_bucket : {320u, 576u, 2112u}) {
+                MultiCoreCmdBuffer cmd(topo);
+                GqaAttentionConfig ac;
+                ac.M = M;
+                ac.kv_bucket = kv_bucket;
+                ac.max_seq = 65536u;
+                ac.n_heads = 16u;
+                ac.n_kv_heads = 2u;
+                ac.head_dim = 256u;
+                ac.rotary_dim = 64u;
+                ac.has_qk_norm = true;
+                ac.attn_output_gate = true;
+                ac.skip_kv_write = true;
+                ac.n_streams = M;
+                ac.per_stream_kv_read = true;
+                for (uint32_t s = 0; s < M; ++s) {
+                    ac.kv_read_tags[s] = static_cast<uint8_t>(5u + s);
+                }
+                ac.tag_rope_mask = 10u;
+                ac.tag_attn_mask = 10u;
+                ac.offset_attn_mask = 4096u;
+                ac.tag_kv_rows = 21u;
+                ac.offset_kv_rows = 0u;
+                if (topo.num_cores > 1u && M > 1u && (M % topo.num_cores == 0u || topo.num_cores % M == 0u)) {
+                    ac.kv_ready_msg_id = 0x18u;
+                }
+                verify_cmd_valid(cmd, emit_gqa_attention_4core(cmd, ac));
+            }
+        }
+    }
+}
+
 int main() {
     return test_fw::run_all("test_qwen4_primitives");
 }

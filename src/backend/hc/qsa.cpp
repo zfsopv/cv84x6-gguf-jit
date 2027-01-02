@@ -105,19 +105,22 @@ void HcRequest::prepare_scores() {
     // The dummy pool address changes on nearly every token. Refresh its
     // mapping before launch if none of the addressed keys is being rewritten.
     // A new completed pool must wait for the projection of this token.
-    join_scores = scratch.gather && use_qsa_sparse && !env_flag("CV84X6_NO_QSA_JOIN");
+    join_scores = (M == 1u) && scratch.gather && use_qsa_sparse && !env_flag("CV84X6_NO_QSA_JOIN");
     settled = join_scores && detail::qsa_pool_settled(graph.host_pool_cells, graph.host_new_pool_rep);
     // Coarse buckets avoid rebuilding the full decode program every 64 pools.
-    // Only one row is scored on this path. Invisible padding is initialized
-    // to zero and has its own negative mask.
+    // Invisible padding is initialized to zero and has its own negative mask.
     score_width = join_scores ? align_up(scratch.n_pool_aligned, 2048u) :
                                  scratch.fast_decode ? scratch.n_pool_aligned : graph.n_pool;
     const size_t score_bytes = static_cast<size_t>(M) * score_width * sizeof(float);
     if (use_qsa_sparse) {
         std::vector<float> mask(static_cast<size_t>(M) * score_width, -1e9f);
-        for (size_t j = 0; j < graph.host_pool_mask_f16.size(); ++j) {
-            float v = f16_to_f32(graph.host_pool_mask_f16[j]);
-            if (std::isfinite(v)) mask[j] = std::max(v, -1e9f);
+        for (uint32_t m = 0; m < M; ++m) {
+            const uint16_t* src = graph.host_pool_mask_f16.data() + static_cast<size_t>(m) * graph.n_pool;
+            float* dst = mask.data() + static_cast<size_t>(m) * score_width;
+            for (uint32_t p = 0; p < graph.n_pool; ++p) {
+                float v = f16_to_f32(src[p]);
+                if (std::isfinite(v)) dst[p] = std::max(v, -1e9f);
+            }
         }
         ctx.ensure_ion(ctx.qsa_scores_ion, score_bytes);
         ctx.ensure_ion(ctx.qsa_mask_ion, score_bytes);
@@ -167,7 +170,7 @@ const float* HcRequest::score_pool(const IonBuffer& keys, bool joined) {
         run_sparse_plan(ctx.qsa_score_cmd_cache, key, in, [&](MultiCoreCmdBuffer& cmd) { emit_score(cmd); });
     }
     // Scores are consumed before the next submission touches this buffer.
-    const size_t count = static_cast<size_t>(M) * graph.n_pool;
+    const size_t count = static_cast<size_t>(M) * score_width;
     const size_t bytes = count * sizeof(float);
     if (ctx.opt_mmap_ion && ctx.qsa_scores_ion.is_mapped()) {
         ctx.qsa_scores_ion.invalidate(0, bytes);

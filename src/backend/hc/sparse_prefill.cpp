@@ -84,8 +84,9 @@ bool HcRequest::sparse_prefill(HcPrefill& opts) {
 BackendContext::SparseKey HcRequest::make_stage_key(size_t layer_idx, SparseStage phase, uint32_t bucket,
                                                     uint32_t select_k) {
     const auto& sl = g.layers[layer_idx];
+    const uint64_t phase_key = static_cast<uint64_t>(phase) | (all_same_stream ? 0ULL : (1ULL << 8));
     return BackendContext::SparseKey{
-        g.structural_hash, layer_idx, M, history.gdn_n_seqs, scratch.q4_base, static_cast<uint64_t>(phase), bucket, graph.max_seq,
+        g.structural_hash, layer_idx, M, history.gdn_n_seqs, scratch.q4_base, phase_key, bucket, graph.max_seq,
         graph.kv_buf->offset_of(sl.k_cache), graph.kv_buf->offset_of(sl.v_cache), scratch.rope.mask_off, select_k};
 }
 
@@ -137,6 +138,13 @@ void HcRequest::prepare_qsa_plans(HcPrefill& opts) {
                     if (sl.k_norm_w) ac.offset_k_norm_w = wbuf0->offset_of(sl.k_norm_w);
                     ac.tag_kv_k_read = kTagKvKRead; ac.offset_kv_k_read = graph.kv_buf->offset_of(sl.k_cache);
                     ac.tag_kv_v_read = kTagKvVRead; ac.offset_kv_v_read = graph.kv_buf->offset_of(sl.v_cache);
+                    if (!all_same_stream) {
+                        ac.n_streams = history.gdn_n_seqs;
+                        ac.per_stream_kv_read = true;
+                        for (uint32_t s = 0; s < history.gdn_n_seqs; ++s) {
+                            ac.kv_read_tags[s] = kMoeMultiKvReadTags[s];
+                        }
+                    }
                     ac.tag_rope_mask = kTagRopeMask;
                     ac.offset_rope_cos = scratch.rope.cos_off;
                     ac.offset_rope_sin = scratch.rope.sin_off;

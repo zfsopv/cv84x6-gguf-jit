@@ -405,7 +405,7 @@ void HcRequest::build_step(const HcDecodeConfig& opts, HcStages& parts, CachedMo
                 emit_qsa_indexed_gather_kv(pcmd, gc, opts.sparse_tag, 2u * sp_one);
             }
             GqaAttentionConfig ac;
-            ac.M = 1u;
+            ac.M = M;
             ac.kv_bucket = scratch.qsa_sparse_kv_b;
             ac.max_seq = direct_archive ? graph.max_seq : scratch.qsa_sparse_kv_b;
             ac.n_heads = ql.n_heads;
@@ -429,16 +429,26 @@ void HcRequest::build_step(const HcDecodeConfig& opts, HcStages& parts, CachedMo
             ac.tag_kv_v_read = direct_archive ? kTagKvVRead : opts.sparse_tag;
             ac.offset_kv_k_read = direct_archive ? graph.kv_buf->offset_of(ql.k_cache) : 0;
             ac.offset_kv_v_read = direct_archive ? graph.kv_buf->offset_of(ql.v_cache) : sp_one;
+            if (opts.is_batched) {
+                ac.n_streams = M;
+                ac.per_stream_kv_read = true;
+                for (uint32_t s = 0; s < M; ++s) {
+                    ac.kv_read_tags[s] = kMoeMultiKvReadTags[s];
+                }
+            }
             ac.tag_kv_rows = direct_archive ? opts.sparse_tag : 0;
             ac.tag_rope_mask = kTagRopeMask;
             ac.offset_rope_cos = scratch.rope.cos_off;
             ac.offset_rope_sin = scratch.rope.sin_off;
             ac.offset_attn_mask = scratch.rope.mask_off;
+            if (opts.is_batched && ac.can_shard_streams(pcmd.num_cores())) {
+                ac.kv_ready_msg_id = pmsg++;
+            }
             ac.emit_end_barrier = true;
             ac.barrier_msg_id = pmsg++;
             emit_gqa_attention_4core(pcmd, ac);
             const bool defer_router = scratch.gather && !opts.is_batched;
-            emit_qwen4_post_attn_to_router_4core(pcmd, g, step, 1u, scratch.neuron, scratch.hc, scratch.q4_base,
+            emit_qwen4_post_attn_to_router_4core(pcmd, g, step, M, scratch.neuron, scratch.hc, scratch.q4_base,
                                                  wbuf0, aux, /*emit_wo=*/true, pmsg,
                                                  scratch.gather ? &parts.routes[step] : nullptr, defer_router);
             pcmd.finalize();

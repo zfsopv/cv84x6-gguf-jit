@@ -161,6 +161,7 @@ struct MatchedDirectIndexer {
     const ggml_tensor* w_proj = nullptr;      // [hidden, idx_n_heads]
     float w_scale = 1.0f;
     const ggml_tensor* raw_mask = nullptr;    // Underlying causal mask before top-k masking
+    const ggml_tensor* top_k_node = nullptr;  // GGML_OP_TOP_K node defining top_k_tokens
     uint32_t idx_n_heads = 0;
     uint32_t idx_head_dim = 0;
     uint32_t top_k_tokens = 0;
@@ -212,6 +213,7 @@ struct MatchedQsaIndexer {
     const ggml_tensor* new_pool_idxs = nullptr; // I32 [kpool, n_new] or [kpool*n_new]
     const ggml_tensor* new_pool_rep = nullptr;  // I64 [n_new]
     const ggml_tensor* new_pool_pos = nullptr;  // I32 [4*n_new]
+    const ggml_tensor* top_k_node = nullptr;    // GGML_OP_TOP_K node defining top_k_tokens
     uint32_t idx_n_heads = 0;
     uint32_t idx_head_dim = 0;
     uint32_t kpool = 0;

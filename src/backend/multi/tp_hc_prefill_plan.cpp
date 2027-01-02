@@ -266,7 +266,17 @@ void build_tp_hc_prefill_c2c_rank_plan(TpHcExecContext& exec,
                 ac.attn_output_gate = l.attn_output_gate;
                 ac.rms_eps = l.qk_norm_eps;
                 ac.kv_write_only = true;
-                ac.kv_write_runs = {KvWriteRun{0u, M, 0u}};
+                if (prep.equal_ms) {
+                    ac.n_streams = st.history.gdn_n_seqs;
+                    ac.per_stream_kv_read = true;
+                    ac.per_token_kv_write = true;
+                    for (uint32_t s = 0; s < st.history.gdn_n_seqs; ++s) {
+                        ac.kv_read_tags[s] = kMoeMultiKvReadTags[s];
+                        ac.kv_write_tags[s] = kMoeMultiKvWriteTags[s];
+                    }
+                } else {
+                    ac.kv_write_runs = {KvWriteRun{0u, M, 0u}};
+                }
                 ac.tag_q = kTagActNeuron; ac.offset_q = pl.neuron.q;
                 ac.tag_k = kTagActNeuron; ac.offset_k = pl.neuron.k;
                 ac.tag_v = kTagActNeuron; ac.offset_v = pl.neuron.v;
@@ -323,6 +333,13 @@ void build_tp_hc_prefill_c2c_rank_plan(TpHcExecContext& exec,
                 if (l.k_norm_w) ac.offset_k_norm_w = st.wbuf->offset_of(l.k_norm_w);
                 ac.tag_kv_k_read = kTagKvKRead; ac.offset_kv_k_read = st.graph.kv_buf->offset_of(l.k_cache);
                 ac.tag_kv_v_read = kTagKvVRead; ac.offset_kv_v_read = st.graph.kv_buf->offset_of(l.v_cache);
+                if (prep.equal_ms) {
+                    ac.n_streams = st.history.gdn_n_seqs;
+                    ac.per_stream_kv_read = true;
+                    for (uint32_t s = 0; s < st.history.gdn_n_seqs; ++s) {
+                        ac.kv_read_tags[s] = kMoeMultiKvReadTags[s];
+                    }
+                }
                 ac.tag_rope_mask = kTagRopeMask;
                 ac.offset_rope_cos = pl.rope.cos_off;
                 ac.offset_rope_sin = pl.rope.sin_off;

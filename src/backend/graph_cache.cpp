@@ -80,6 +80,14 @@ const CachedCgraphLlmEntry* lookup_cgraph_llm_cache(BackendContext& ctx, ggml_cg
             }
         }
         if (ok) {
+            for (const auto& l : e.matched.layers) {
+                if (l.qsa.active && (!l.qsa.pool_idxs || l.qsa.pool_idxs->ne[0] != static_cast<int64_t>(l.qsa.kpool))) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if (ok) {
             ctx.stats.cgraph_cache_hits++;
             return &e;
         }
@@ -124,6 +132,42 @@ const CachedCgraphLlmEntry& insert_cgraph_llm_cache(BackendContext& ctx, ggml_cg
     add_probe(n_nodes - 1);
     add_probe(e.matched.h_nextn_write_idx);
     if (e.matched.last_node_idx >= 0) add_probe(e.matched.last_node_idx);
+    // Probe every QSA / direct-indexer GGML_OP_TOP_K node so dynamic top_k growth
+    // (e.g. n_top_pool = min(n_pool, indexer_top_k / kpool)) never hits a stale entry.
+    {
+        std::vector<const ggml_tensor*> required_topk;
+        for (const auto& l : e.matched.layers) {
+            if (l.qsa.active && l.qsa.top_k_node) required_topk.push_back(l.qsa.top_k_node);
+            if (l.direct_idx.sparse_active && l.direct_idx.top_k_node) {
+                required_topk.push_back(l.direct_idx.top_k_node);
+            }
+        }
+        if (!required_topk.empty()) {
+            size_t guarded = 0;
+            for (int i = 0; i < n_nodes && guarded < required_topk.size(); ++i) {
+                const ggml_tensor* t = ggml_graph_node(cgraph, i);
+                if (t && t->op == GGML_OP_TOP_K &&
+                    std::find(required_topk.begin(), required_topk.end(), t) != required_topk.end()) {
+                    add_probe(i);
+                    bool present = false;
+                    for (size_t k = 0; k < e.n_probes; ++k) {
+                        if (e.probe_idx[k] == i) {
+                            present = true;
+                            break;
+                        }
+                    }
+                    if (!present) {
+                        e.cgraph = nullptr; // Never cache with an unguarded top_k node.
+                        break;
+                    }
+                    ++guarded;
+                }
+            }
+            if (guarded < required_topk.size()) {
+                e.cgraph = nullptr;
+            }
+        }
+    }
     // Reserve probes for every use of the same selection, not just the
     // first GET_ROWS. Guard the consumers too, in case an edge is rewired.
     if (const auto* ids = e.matched.inp_out_ids) {
