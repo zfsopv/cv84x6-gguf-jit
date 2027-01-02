@@ -96,6 +96,125 @@ void bind_hc_mix_weights(const MatchedHcMix& hm, BufferContext* wbuf0, HcMixConf
     }
 }
 
+namespace {
+
+uint64_t split_plane1_offset(const RepackedTensorInfo& m) {
+    if (m.weight_bits == 5u || m.weight_bits == 6u) {
+        return m.w_offset + static_cast<uint64_t>(m.N) * (m.K / 2u);
+    }
+    return 0ULL;
+}
+
+} // namespace
+
+bool validate_ple_table(const MatchedLlmGraph& g) {
+    if (!g.ple_table_w || g.ple_table_w->data == nullptr || !g.ple_rows_ids) return false;
+    GgmlType ple_gt{};
+    if (!map_ggml_embd_type(g.ple_table_w->type, ple_gt)) return false;
+    if (g.ple_head_dim == 0 || g.ple_table_w->ne[0] != static_cast<int64_t>(g.ple_head_dim)) return false;
+    size_t blk_elems = 0, blk_bytes = 0;
+    ggml_type_block_info(ple_gt, blk_elems, blk_bytes);
+    if (blk_elems == 0 || (g.ple_head_dim % blk_elems) != 0) return false;
+    const size_t min_row_bytes = (static_cast<size_t>(g.ple_head_dim) / blk_elems) * blk_bytes;
+    if (g.ple_table_w->nb[1] < min_row_bytes) return false;
+    return true;
+}
+
+bool validate_bf16_or_repacked_proj(const ggml_tensor* t, BufferContext* wbuf0, uint32_t expected_k) {
+    if (!t || !wbuf0 || t->buffer == nullptr || find_buffer(t->buffer) != wbuf0) return false;
+    if (t->type == GGML_TYPE_BF16) {
+        return ggml_is_matrix(t) && ggml_is_contiguous(t) &&
+               t->ne[0] == static_cast<int64_t>(expected_k) && (expected_k % 16u) == 0 && t->ne[1] > 0;
+    }
+    BufferContext* tb = nullptr;
+    RepackedTensorInfo m;
+    if (!resolve_weight_meta(t, tb, m) || tb != wbuf0) return false;
+    if (m.K != expected_k || m.N == 0 || m.group_size == 0 || (m.K % m.group_size) != 0) return false;
+    if (m.weight_bits == 6u && (m.K % 128u) != 0) return false;
+    if (m.weight_bits == 5u && (m.K % 32u) != 0) return false;
+    return true;
+}
+
+bool fill_ple_kv_weights(const MatchedPleLayer& ple, BufferContext* wbuf0, PleLayerConfig& pc) {
+    if (!ple.ple_key || !ple.ple_value || !wbuf0) return false;
+    if (ple.ple_key->type == GGML_TYPE_BF16) {
+        pc.key_is_bf16 = true;
+        pc.offset_w_key = wbuf0->offset_of(ple.ple_key);
+        pc.offset_w_key_hi = 0ULL;
+        pc.offset_q_key = 0ULL;
+    } else {
+        BufferContext* tb = nullptr;
+        RepackedTensorInfo mk;
+        if (!resolve_weight_meta(ple.ple_key, tb, mk) || tb != wbuf0) return false;
+        pc.key_is_bf16 = false;
+        pc.key_bits = mk.weight_bits;
+        pc.key_group_size = mk.group_size;
+        pc.key_sym_zp = mk.sym_zp_bf16;
+        pc.offset_w_key = mk.w_offset;
+        pc.offset_w_key_hi = split_plane1_offset(mk);
+        pc.offset_q_key = mk.q_offset;
+    }
+
+    if (ple.ple_value->type == GGML_TYPE_BF16) {
+        pc.val_is_bf16 = true;
+        pc.offset_w_value = wbuf0->offset_of(ple.ple_value);
+        pc.offset_w_value_hi = 0ULL;
+        pc.offset_q_value = 0ULL;
+    } else {
+        BufferContext* tb = nullptr;
+        RepackedTensorInfo mv;
+        if (!resolve_weight_meta(ple.ple_value, tb, mv) || tb != wbuf0) return false;
+        pc.val_is_bf16 = false;
+        pc.val_bits = mv.weight_bits;
+        pc.val_group_size = mv.group_size;
+        pc.val_sym_zp = mv.sym_zp_bf16;
+        pc.offset_w_value = mv.w_offset;
+        pc.offset_w_value_hi = split_plane1_offset(mv);
+        pc.offset_q_value = mv.q_offset;
+    }
+    return true;
+}
+
+bool fill_qsa_indexer_weights(const MatchedQsaIndexer& qsa, BufferContext* wbuf0, QsaIndexerPrepConfig& qc) {
+    if (!qsa.index_q_proj || !qsa.index_k_proj || !wbuf0) return false;
+    if (qsa.index_q_proj->type == GGML_TYPE_BF16) {
+        qc.q_is_bf16 = true;
+        qc.offset_q_proj_w = wbuf0->offset_of(qsa.index_q_proj);
+        qc.offset_q_proj_w_hi = 0ULL;
+        qc.offset_q_proj_q = 0ULL;
+    } else {
+        BufferContext* tb = nullptr;
+        RepackedTensorInfo mq;
+        if (!resolve_weight_meta(qsa.index_q_proj, tb, mq) || tb != wbuf0) return false;
+        qc.q_is_bf16 = false;
+        qc.q_bits = mq.weight_bits;
+        qc.q_group_size = mq.group_size;
+        qc.q_sym_zp = mq.sym_zp_bf16;
+        qc.offset_q_proj_w = mq.w_offset;
+        qc.offset_q_proj_w_hi = split_plane1_offset(mq);
+        qc.offset_q_proj_q = mq.q_offset;
+    }
+
+    if (qsa.index_k_proj->type == GGML_TYPE_BF16) {
+        qc.k_is_bf16 = true;
+        qc.offset_k_proj_w = wbuf0->offset_of(qsa.index_k_proj);
+        qc.offset_k_proj_w_hi = 0ULL;
+        qc.offset_k_proj_q = 0ULL;
+    } else {
+        BufferContext* tb = nullptr;
+        RepackedTensorInfo mk;
+        if (!resolve_weight_meta(qsa.index_k_proj, tb, mk) || tb != wbuf0) return false;
+        qc.k_is_bf16 = false;
+        qc.k_bits = mk.weight_bits;
+        qc.k_group_size = mk.group_size;
+        qc.k_sym_zp = mk.sym_zp_bf16;
+        qc.offset_k_proj_w = mk.w_offset;
+        qc.offset_k_proj_w_hi = split_plane1_offset(mk);
+        qc.offset_k_proj_q = mk.q_offset;
+    }
+    return true;
+}
+
 // Helper: emit GDN attention (supports merged wqkv_z & ssm_beta_alpha_cat + sigmoid output gate!)
 // Input: norm_x [M, hidden] at nlayout.norm; Output: attn_out [M, hidden] at nlayout.hidden
 void emit_qwen4_gdn_attn_4core(MultiCoreCmdBuffer& cmd, const MatchedLlmLayer& l, uint32_t M, uint32_t hidden_size,

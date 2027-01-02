@@ -110,7 +110,6 @@ CachedMoePrefillAttnPlan* HcRequest::prefill_plan(const HcPrefill& opts) {
             pc.rms_eps = l.ple.rms_eps;
             pc.n_seqs = history.gdn_n_seqs;
             pc.conv_state_slot_stride = history.ple_conv_slot_bytes;
-            pc.kv_weights_are_bf16 = (l.ple.ple_key->type == GGML_TYPE_BF16);
             pc.tag_act = kTagActNeuron;
             pc.offset_ple_emb = scratch.q4_base + scratch.hc.ple_emb;
             pc.offset_res_hc = scratch.q4_base + scratch.hc.hc_res;
@@ -118,25 +117,8 @@ CachedMoePrefillAttnPlan* HcRequest::prefill_plan(const HcPrefill& opts) {
             pc.offset_value = scratch.neuron.norm;
             pc.offset_conv_buf = scratch.q4_base + scratch.hc.ple_cbuf;
             pc.tag_weights = kTagLayerWeights;
-            if (pc.kv_weights_are_bf16) {
-                pc.offset_w_key = wbuf0->offset_of(l.ple.ple_key);
-                pc.offset_w_value = wbuf0->offset_of(l.ple.ple_value);
-            } else {
-                BufferContext* tb = nullptr;
-                RepackedTensorInfo mk, mv;
-                if (!resolve_weight_meta(l.ple.ple_key, tb, mk) ||
-                    !resolve_weight_meta(l.ple.ple_value, tb, mv)) {
-                    throw std::runtime_error("cv84x6-hc: missing ple_key/ple_value meta");
-                }
-                pc.key_bits = mk.weight_bits;
-                pc.key_sym_zp = mk.sym_zp_bf16;
-                pc.val_bits = mv.weight_bits;
-                pc.val_sym_zp = mv.sym_zp_bf16;
-                pc.group_size = mk.group_size;
-                pc.offset_w_key = mk.w_offset;
-                pc.offset_q_key = mk.q_offset;
-                pc.offset_w_value = mv.w_offset;
-                pc.offset_q_value = mv.q_offset;
+            if (!fill_ple_kv_weights(l.ple, wbuf0, pc)) {
+                throw std::runtime_error("cv84x6-hc: missing ple_key/ple_value meta");
             }
             pc.offset_norm_key = wbuf0->offset_of(l.ple.ple_norm_key);
             pc.offset_norm_query = wbuf0->offset_of(l.ple.ple_norm_query);

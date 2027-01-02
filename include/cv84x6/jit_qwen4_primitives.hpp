@@ -144,11 +144,13 @@ struct QsaIndexerPrepConfig {
     bool rope_interleaved = false;
     float rms_eps = 1e-6f;
 
-    // Weight storage mode: BF16 dense (default in Qwen4 GGUF) or dq2 quantized
-    bool weights_are_bf16 = true;
+    // Weight storage mode: BF16 dense or dq2 quantized (independent per Q/K projection)
+    bool q_is_bf16 = true;
+    bool k_is_bf16 = true;
     uint32_t q_bits = 8;
     uint32_t k_bits = 8;
-    uint32_t group_size = 32;
+    uint32_t q_group_size = 32;
+    uint32_t k_group_size = 32;
     uint16_t q_sym_zp = 0, k_sym_zp = 0;
 
     uint8_t tag_act = 4;
@@ -158,8 +160,10 @@ struct QsaIndexerPrepConfig {
 
     uint8_t tag_weights = 9;
     uint64_t offset_q_proj_w = 0;
+    uint64_t offset_q_proj_w_hi = 0; // Optional split-plane Plane-1 base for W5/W6
     uint64_t offset_q_proj_q = 0;
     uint64_t offset_k_proj_w = 0;
+    uint64_t offset_k_proj_w_hi = 0; // Optional split-plane Plane-1 base for W5/W6
     uint64_t offset_k_proj_q = 0;
     uint64_t offset_q_norm_w = 0; // [idx_head_dim] F32
 
@@ -294,11 +298,13 @@ struct PleLayerConfig {
     uint32_t n_seqs = 1;
     uint64_t conv_state_slot_stride = 0; // Byte stride between sequence slots in tag_conv_state
 
-    // Key/Value projection weight mode (BF16 dense in Qwen4 GGUF, or dq2 quantized)
-    bool kv_weights_are_bf16 = true;
+    // Key/Value projection weight mode (BF16 dense or dq2 quantized, independent per K/V)
+    bool key_is_bf16 = true;
+    bool val_is_bf16 = true;
     uint32_t key_bits = 8;
     uint32_t val_bits = 8;
-    uint32_t group_size = 32;
+    uint32_t key_group_size = 32;
+    uint32_t val_group_size = 32;
     uint16_t key_sym_zp = 0, val_sym_zp = 0;
 
     // Activations in tag_act (BF16 except conv_buf FP32)
@@ -312,8 +318,10 @@ struct PleLayerConfig {
     // Weights
     uint8_t tag_weights = 9;
     uint64_t offset_w_key = 0;      // [hc * hidden, ple_emb_dim] BF16 or dq2
+    uint64_t offset_w_key_hi = 0;   // Optional split-plane Plane-1 base for W5/W6
     uint64_t offset_q_key = 0;
     uint64_t offset_w_value = 0;    // [hidden, ple_emb_dim] BF16 or dq2
+    uint64_t offset_w_value_hi = 0; // Optional split-plane Plane-1 base for W5/W6
     uint64_t offset_q_value = 0;
     uint64_t offset_norm_key = 0;   // [hc, hidden] F32
     uint64_t offset_norm_query = 0; // [hc, hidden] F32

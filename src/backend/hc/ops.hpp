@@ -22,6 +22,10 @@ Qwen4ScratchLayout plan_qwen4_scratch_layout(uint32_t M, uint32_t hidden, uint32
                                              uint32_t ple_emb_dim, uint32_t ple_hist, uint32_t n_seqs,
                                              uint32_t idx_n_heads, uint32_t idx_head_dim);
 void bind_hc_mix_weights(const MatchedHcMix& hm, BufferContext* wbuf0, HcMixConfig& cfg);
+bool validate_ple_table(const MatchedLlmGraph& g);
+bool validate_bf16_or_repacked_proj(const ggml_tensor* t, BufferContext* wbuf0, uint32_t expected_k);
+bool fill_ple_kv_weights(const MatchedPleLayer& ple, BufferContext* wbuf0, PleLayerConfig& pc);
+bool fill_qsa_indexer_weights(const MatchedQsaIndexer& qsa, BufferContext* wbuf0, QsaIndexerPrepConfig& qc);
 void emit_qwen4_gdn_attn_4core(MultiCoreCmdBuffer& cmd, const MatchedLlmLayer& l, uint32_t M, uint32_t hidden_size,
                                const NeuronLayout& nlayout, BufferContext* wbuf0, BufferContext* rec_buf,
                                const MoeAuxLayerOffsets& ao, uint64_t gdn_conv4_layer_off, uint32_t gdn_n_seqs,

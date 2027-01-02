@@ -2409,6 +2409,7 @@ uint32_t emit_dq2_multi_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
         Dq2MatMulConfig check;
         check.M = cfg.M; check.K = cfg.K; check.N = pr.N;
         check.group_size = pr.group_size; check.weight_bits = pr.weight_bits;
+        check.sym_zp_bf16 = pr.sym_zp_bf16;
         validate_config(check);
         partition_n_cores(pr.N, num_cores, metas[p].core_n_start, metas[p].core_n_len);
         metas[p].max_core_n = *std::max_element(metas[p].core_n_len, metas[p].core_n_len + num_cores);
