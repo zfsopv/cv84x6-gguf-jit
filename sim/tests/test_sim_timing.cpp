@@ -1674,6 +1674,62 @@ TEST_CASE(timing_l2_direct_resnorm_fusion_gain) {
     }
 }
 
+TEST_CASE(timing_projection_exchange_direct_l2_cuts_ddr_traffic) {
+    struct EnvGuard {
+        const char* k;
+        explicit EnvGuard(const char* name, bool enable) : k(name) {
+            if (enable) ::setenv(k, "1", 1);
+            else ::unsetenv(k);
+        }
+        ~EnvGuard() { ::unsetenv(k); }
+    };
+
+    // Large projection (M=512, K=2048, N=5120 -> 5 MiB output): direct L2 eliminates 3x packed DDR traffic
+    auto run_proj = [&](bool disable_direct) -> LaunchTimingSample {
+        EnvGuard g("CV84X6_NO_C2C_L2_DIRECT", disable_direct);
+        const auto prof = load_default_profile(SimTopoKind::DualC2c, false);
+        const auto topo = build_topology_config(SimTopoKind::DualC2c);
+        SimTimingEngine eng(prof, topo);
+        std::vector<std::array<std::vector<SimDecodedBdc>, kCoreNum>> bdc(2);
+        std::vector<std::array<std::vector<SimDecodedGdma>, kCoreNum>> gdma(2);
+        std::vector<std::vector<SimDecodedCdma>> cdma(2);
+        for (uint32_t r = 0; r < 2u; ++r) {
+            MultiCoreCmdBuffer cmd(4, 0);
+            Dq2MatMulConfig mc;
+            mc.M = 512u;
+            mc.K = 2048u;
+            mc.N = 5120u;
+            mc.group_size = 32u;
+            mc.weight_bits = 4u;
+            mc.tag_input = kTagUserStart;
+            mc.tag_output = kTagUserStart;
+            mc.tag_weight = 9u;
+            mc.tag_scale_zp = 9u;
+            mc.offset_input = 0ULL;
+            mc.offset_output = 4ULL * 1024ULL * 1024ULL;
+            mc.offset_weight = 0ULL;
+            mc.offset_scale_zp = 8ULL * 1024ULL * 1024ULL;
+            C2cProjection ex{12ULL * 1024ULL * 1024ULL, 0u};
+            emit_dq2_matmul_4core(cmd, mc, &ex);
+            ASSERT_TRUE(ex.emitted);
+            cmd.finalize();
+            for (uint32_t c = 0; c < kCoreNum; ++c) {
+                ASSERT_TRUE(decode_sim_bdc_stream(cmd.core(c).bdc_data(), cmd.core(c).bdc_size(), bdc[r][c]));
+                ASSERT_TRUE(decode_sim_gdma_stream(cmd.core(c).gdma_data(), cmd.core(c).gdma_size(), gdma[r][c]));
+            }
+            ASSERT_TRUE(decode_sim_cdma_stream(cmd.cdma().data(), cmd.cdma().size(),
+                                               cmd.cdma().cmd_count(), cdma[r]));
+        }
+        return eng.simulate_multi_chip_launch(2u, kCoreNum, bdc, gdma, cdma);
+    };
+
+    const auto direct = run_proj(false);
+    const auto packed = run_proj(true);
+    ASSERT_TRUE(direct.valid && packed.valid);
+    ASSERT_TRUE(direct.ddr_bytes < packed.ddr_bytes);
+    ASSERT_TRUE(direct.total_ms < packed.total_ms);
+}
+
 } // namespace
 
 int main() {

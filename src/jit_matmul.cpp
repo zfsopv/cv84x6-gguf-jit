@@ -1366,6 +1366,7 @@ struct ProjectionExchange {
     uint32_t tn;
     uint32_t n_per_core;
     const std::vector<StripeSpec>& stripes;
+    bool direct_l2 = true;
 
     uint64_t packed_addr(uint32_t s) const {
         return make_tagged_addr(cfg.tag_output, scratch + stripes[s].packed_off);
@@ -1376,7 +1377,8 @@ struct ProjectionExchange {
     }
 
     // Stage one sub-tile (t_idx in [first_tile, first_tile + tile_count)) of stripe s
-    // into core's contiguous slice of p.packed and p.l2.
+    // into core's contiguous slice of p.packed (for CDMA_send) and p.l2 (for CDMA_recv NMC Add).
+    // With direct_l2, LMEM writes directly to L2 via DMA_tensor, eliminating the DDR(packed)->L2 read.
     void stage_subtile(uint32_t s, uint32_t t_idx, uint32_t local) const {
         auto& st = cmd.core(core);
         const auto& sp = stripes[s];
@@ -1389,11 +1391,17 @@ struct ProjectionExchange {
         auto store = make_l2s_y(sp.tm, cols, cols, local, cfg.tag_output, 0, 0, 0);
         store.dst_addr = packed_addr(s) + core_base + sub_off;
         st.emit_dma_tensor(store);
-        DmaGeneralDesc copy;
-        copy.src_addr = store.dst_addr;
-        copy.dst_addr = l2_addr(s) + core_base + sub_off;
-        copy.src_wsize = tile_elems;
-        st.emit_dma_general(copy);
+        if (direct_l2) {
+            auto store_l2 = store;
+            store_l2.dst_addr = l2_addr(s) + core_base + sub_off;
+            st.emit_dma_tensor(store_l2);
+        } else {
+            DmaGeneralDesc copy;
+            copy.src_addr = store.dst_addr;
+            copy.dst_addr = l2_addr(s) + core_base + sub_off;
+            copy.src_wsize = tile_elems;
+            st.emit_dma_general(copy);
+        }
     }
 
     void drain(uint32_t s) const {
@@ -1401,12 +1409,16 @@ struct ProjectionExchange {
         const auto& sp = stripes[s];
         const uint64_t core_base = static_cast<uint64_t>(core) * sp.elems * 2u;
         const uint64_t p_addr = packed_addr(s) + core_base;
-        DmaGeneralDesc copy;
-        copy.src_addr = l2_addr(s) + core_base;
-        copy.dst_addr = p_addr;
-        copy.src_wsize = sp.elems;
-        st.emit_dma_general(copy);
-        // DMA_general addresses L2, DMA_tensor restores the DDR stride per sub-tile.
+        if (!direct_l2) {
+            DmaGeneralDesc copy;
+            copy.src_addr = l2_addr(s) + core_base;
+            copy.dst_addr = p_addr;
+            copy.src_wsize = sp.elems;
+            st.emit_dma_general(copy);
+        }
+        // With direct_l2, DMA_tensor unpacks straight from L2 SRAM to strided DDR output,
+        // eliminating both the L2->DDR(packed) write and DDR(packed)->DDR(output) read.
+        const uint64_t src_base = direct_l2 ? (l2_addr(s) + core_base) : p_addr;
         for (uint32_t i = 0; i < sp.tile_count; ++i) {
             const uint32_t t_idx = sp.first_tile + i;
             const uint32_t local_n_off = t_idx * tn;
@@ -1414,7 +1426,7 @@ struct ProjectionExchange {
             const uint64_t sub_off = static_cast<uint64_t>(local_n_off - sp.n_start) * sp.tm * 2u;
             auto unpack = make_l2s_y(sp.tm, cols, cfg.N, 0, cfg.tag_output, cfg.offset_output,
                                      sp.m_off, core * n_per_core + local_n_off);
-            unpack.src_addr = p_addr + sub_off;
+            unpack.src_addr = src_base + sub_off;
             unpack.src_nstride = unpack.src_hstride = 1;
             unpack.src_cstride = cols;
             st.emit_dma_tensor(unpack, PatchRole::None, PatchRole::Output, cfg.patch_slot_id);
@@ -1582,6 +1594,8 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
         exchange_stripes = build_exchange_stripes(cfg.M, tiling.tm, max_core_n, tiling.tn, exchange_coalesce);
     }
     if (exchange) exchange->emitted = reduce;
+    const char* no_l2_direct = std::getenv("CV84X6_NO_C2C_L2_DIRECT");
+    const bool direct_l2 = (!no_l2_direct || no_l2_direct[0] == '\0' || no_l2_direct[0] == '0');
     if (cfg.emit_barriers) {
         cmd_buf.emit_all_cores_barrier(cfg.start_msg_id);
     }
@@ -1593,7 +1607,7 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
         if (n_len == 0) continue;
         const ProjectionExchange stripe{cmd_buf, cfg, reduce ? exchange->scratch : 0,
                                         reduce ? exchange->sequence : 0, c, tiling.tn, n_len,
-                                        exchange_stripes};
+                                        exchange_stripes, direct_l2};
         const uint64_t core_w_off = cfg.offset_weight + (cfg.weight_per_core_sliced ? c * cfg.weight_core_stride : 0ULL);
         const uint64_t core_whi_off = plane1_base_off + (cfg.weight_per_core_sliced ? c * cfg.weight_hi_core_stride : 0ULL);
         const uint64_t core_q_off = cfg.offset_scale_zp + (cfg.weight_per_core_sliced ? c * cfg.scale_core_stride : 0ULL);
