@@ -104,14 +104,21 @@ inline bool same_tensor_slice(const ggml_tensor* a, const ggml_tensor* b) noexce
     return ra != nullptr && ra == rb && oa == ob;
 }
 
-inline bool is_1d_channel_broadcast(const ggml_tensor* t, int64_t C) {
+// Layout-explicit 1D channel broadcast predicates:
+// - NCHW [W, H, C, N] tensors carry channels on ne[2] -> require [1, 1, C, 1].
+// - Dim-0-channel layouts (e.g. NHWC/NLC/2D rows [C, ...]) carry channels on ne[0] -> require [C, 1, 1, 1].
+inline bool is_dim2_channel_broadcast(const ggml_tensor* t, int64_t C) noexcept {
     if (!is_valid_contiguous_f32_view(t, C)) return false;
-    return (t->ne[0] == 1 && t->ne[1] == 1 && t->ne[2] == C && t->ne[3] == 1) ||
-           (t->ne[0] == C && t->ne[1] == 1 && t->ne[2] == 1 && t->ne[3] == 1);
+    return t->ne[0] == 1 && t->ne[1] == 1 && t->ne[2] == C && t->ne[3] == 1;
 }
 
-inline bool is_temb_channel_broadcast(const ggml_tensor* t, int64_t C, int64_t N) {
-    if (is_1d_channel_broadcast(t, C)) return true;
+inline bool is_dim0_channel_broadcast(const ggml_tensor* t, int64_t C) noexcept {
+    if (!is_valid_contiguous_f32_view(t, C)) return false;
+    return t->ne[0] == C && t->ne[1] == 1 && t->ne[2] == 1 && t->ne[3] == 1;
+}
+
+inline bool is_temb_channel_broadcast(const ggml_tensor* t, int64_t C, int64_t N) noexcept {
+    if (is_dim2_channel_broadcast(t, C)) return true;
     if (!t || N <= 1 || !is_valid_contiguous_f32_view(t, C * N)) return false;
     return t->ne[0] == 1 && t->ne[1] == 1 && t->ne[2] == C && t->ne[3] == N;
 }
