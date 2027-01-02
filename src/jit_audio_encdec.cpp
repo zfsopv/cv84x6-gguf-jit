@@ -2652,9 +2652,17 @@ uint32_t emit_relpos_self_attn_4core(MultiCoreCmdBuffer& cmd_buf, const RelPosSe
     const uint32_t q_stride = cfg.q_row_stride ? cfg.q_row_stride : H;
     const uint32_t k_stride = cfg.k_row_stride ? cfg.k_row_stride : H;
     const uint32_t v_stride = cfg.v_row_stride ? cfg.v_row_stride : H;
-    const float attn_scale = (cfg.attn_scale > 0.0f)
-                                 ? cfg.attn_scale
-                                 : (1.0f / std::sqrt(static_cast<float>(D)));
+    float attn_scale = 0.0f;
+    if (cfg.has_explicit_attn_scale) {
+        if (!std::isfinite(cfg.attn_scale)) {
+            throw std::invalid_argument("RelPosSelfAttnConfig: non-finite explicit attn_scale");
+        }
+        attn_scale = cfg.attn_scale;
+    } else {
+        attn_scale = (cfg.attn_scale > 0.0f)
+                         ? cfg.attn_scale
+                         : (1.0f / std::sqrt(static_cast<float>(D)));
+    }
 
     const uint32_t B_q = sp.b_q;
     const uint32_t B_kv = sp.b_kv;

@@ -1399,11 +1399,16 @@ bool match_audio_causal_decoder_graph(const ggml_cgraph* cgraph, MatchedAudioCau
             uint32_t head_dim = 0;
 
             if (ctx_n->op == GGML_OP_FLASH_ATTN_EXT && ctx_n->src[0] && ctx_n->src[1] && ctx_n->src[2]) {
+                if (ctx_n->src[4] != nullptr) return false;
+                const float max_bias = ac_op_f32(ctx_n, 1);
+                const float logit_softcap = ac_op_f32(ctx_n, 2);
+                if (max_bias != 0.0f || logit_softcap != 0.0f) return false;
                 q_src = ctx_n->src[0];
                 k_src = ctx_n->src[1];
                 v_src = ctx_n->src[2];
                 mask_src = ctx_n->src[3];
                 ly.attn_scale = ac_op_f32(ctx_n, 0);
+                if (!std::isfinite(ly.attn_scale) || ly.attn_scale <= 0.0f) return false;
                 head_dim = static_cast<uint32_t>(q_src->ne[0]);
                 n_heads = static_cast<uint32_t>(q_src->ne[2]);
                 n_kv_heads = static_cast<uint32_t>(k_src->ne[2]);
@@ -1416,7 +1421,9 @@ bool match_audio_causal_decoder_graph(const ggml_cgraph* cgraph, MatchedAudioCau
                     v_cand = ctx_n->src[1];
                 }
                 if (!sm || sm->op != GGML_OP_SOFT_MAX || !sm->src[0]) return false;
+                if (sm->src[2] != nullptr || ac_op_f32(sm, 1) != 0.0f) return false;
                 ly.attn_scale = ac_op_f32(sm, 0);
+                if (!std::isfinite(ly.attn_scale) || ly.attn_scale <= 0.0f) return false;
                 mask_src = sm->src[1];
                 v_src = v_cand;
 
@@ -1427,8 +1434,10 @@ bool match_audio_causal_decoder_graph(const ggml_cgraph* cgraph, MatchedAudioCau
                 }
 #endif
                 if (sc && sc->op == GGML_OP_SCALE && sc->src[0]) {
+                    if (ac_op_f32(sc, 1) != 0.0f) return false;
                     const float sf = ac_op_f32(sc, 0);
-                    if (sf > 0.0f) ly.attn_scale = sf;
+                    if (!std::isfinite(sf) || sf <= 0.0f) return false;
+                    ly.attn_scale *= sf;
                     sc = ac_strip_views(sc->src[0], true);
                 }
                 if (!sc || sc->op != GGML_OP_MUL_MAT || !sc->src[0] || !sc->src[1]) return false;
@@ -1677,14 +1686,24 @@ bool match_audio_causal_decoder_graph(const ggml_cgraph* cgraph, MatchedAudioCau
     }
 
     // 5. Compute structural weight slab hash
+    auto fbits = [](float v) -> uint32_t {
+        uint32_t b = 0;
+        std::memcpy(&b, &v, sizeof(b));
+        return b;
+    };
     uint64_t h = 0x4155444341555331ULL;
     h = mix_hash(h, (static_cast<uint64_t>(out.layers.size()) << 32) | out.H);
     h = mix_hash(h, (static_cast<uint64_t>(out.n_heads) << 32) | (static_cast<uint64_t>(out.n_kv_heads) << 16) | out.head_dim);
     h = mix_hash(h, (static_cast<uint64_t>(out.vocab) << 32) | out.H_in);
+    h = mix_hash(h, fbits(out.final_norm_eps));
     h = mix_hash(h, reinterpret_cast<uintptr_t>(out.lm_head_w->data));
     h = mix_hash(h, reinterpret_cast<uintptr_t>(out.layers.front().o_w->data));
     h = mix_hash(h, reinterpret_cast<uintptr_t>(out.layers.back().o_w->data));
     if (out.inp_proj_w) h = mix_hash(h, reinterpret_cast<uintptr_t>(out.inp_proj_w->data));
+    for (const auto& ly : out.layers) {
+        h = mix_hash(h, (static_cast<uint64_t>(fbits(ly.attn_norm_eps)) << 32) | fbits(ly.ffn_norm_eps));
+        h = mix_hash(h, (static_cast<uint64_t>(fbits(ly.qk_norm_eps)) << 32) | fbits(ly.attn_scale));
+    }
     out.slab_hash = h;
     return true;
 }
@@ -3145,7 +3164,9 @@ bool match_audio_dit_cfm_graph(const ggml_cgraph* cgraph, MatchedAudioDitCfmGrap
             if (!ac_match_linear(br, ctx_in, dl.o_w, b_unused)) return false;
             const ggml_tensor* fa = ac_strip_views(ctx_in, true);
             if (!fa || fa->op != GGML_OP_FLASH_ATTN_EXT || !fa->src[0] || !fa->src[1] || !fa->src[2]) return false;
+            if (fa->src[4] != nullptr || ac_op_f32(fa, 1) != 0.0f || ac_op_f32(fa, 2) != 0.0f) return false;
             dl.attn_scale = ac_op_f32(fa, 0);
+            if (!std::isfinite(dl.attn_scale) || dl.attn_scale <= 0.0f) return false;
             const uint32_t hd = static_cast<uint32_t>(fa->src[0]->ne[0]);
             const uint32_t nh = static_cast<uint32_t>(fa->src[0]->ne[2]);
             if (out.n_heads == 0) {
@@ -3251,12 +3272,21 @@ bool match_audio_dit_cfm_graph(const ggml_cgraph* cgraph, MatchedAudioDitCfmGrap
     out.prompt_bct = ac_strip_views(cat1->src[1], true);
     if (!ac_is_leaf(out.prompt_bct)) return false;
 
+    auto fbits = [](float v) -> uint32_t {
+        uint32_t b = 0;
+        std::memcpy(&b, &v, sizeof(b));
+        return b;
+    };
     uint64_t h = 0x44495443464D3031ULL;
     h = mix_hash(h, (static_cast<uint64_t>(out.B) << 32) | out.T);
     h = mix_hash(h, (static_cast<uint64_t>(out.H) << 32) | (static_cast<uint64_t>(out.mel_dim) << 16) | out.style_dim);
     h = mix_hash(h, (static_cast<uint64_t>(out.dit_layers.size()) << 32) | out.wn_layers.size());
+    h = mix_hash(h, fbits(out.final_ln_eps));
     h = mix_hash(h, reinterpret_cast<uintptr_t>(out.cond_x_merge_w->data));
     h = mix_hash(h, reinterpret_cast<uintptr_t>(out.final_lin_w->data));
+    for (const auto& dl : out.dit_layers) {
+        h = mix_hash(h, fbits(dl.attn_scale));
+    }
     out.hash = h;
     return true;
 }
@@ -4605,7 +4635,9 @@ bool match_audio_hybrid_gdn_moe_graph(const ggml_cgraph* cgraph, MatchedAudioHyb
             // GGML_OP_SET_ROWS(dst_cache, new_vals, indices): src[0]=new_vals, src[1]=indices, src[2]=dst_cache
             if (!vset || vset->op != GGML_OP_SET_ROWS || !vset->src[0] || !vset->src[1] || !vset->src[2]) return hdbg("att_vset", vset, (int)il);
             if (!sm || sm->op != GGML_OP_SOFT_MAX || !sm->src[0] || !sm->src[1]) return hdbg("att_sm", sm, (int)il);
+            if (sm->src[2] != nullptr || ac_op_f32(sm, 1) != 0.0f) return hdbg("att_sm_params", sm, (int)il);
             ly.attn_scale = ac_op_f32(sm, 0);
+            if (!std::isfinite(ly.attn_scale) || ly.attn_scale <= 0.0f) return hdbg("att_sm_scale", sm, (int)il);
             if (!out.attn_mask_tensor) out.attn_mask_tensor = sm->src[1];
             else if (out.attn_mask_tensor != sm->src[1]) return hdbg("att_mask_mm", sm->src[1], (int)il);
             if (!out.kv_rows_tensor) out.kv_rows_tensor = vset->src[1];
@@ -4769,11 +4801,20 @@ bool match_audio_hybrid_gdn_moe_graph(const ggml_cgraph* cgraph, MatchedAudioHyb
         (void)route_w_node;
     }
 
+    auto fbits = [](float v) -> uint32_t {
+        uint32_t b = 0;
+        std::memcpy(&b, &v, sizeof(b));
+        return b;
+    };
     uint64_t h = 0x48594247444E3031ULL;
     h = mix_hash(h, (static_cast<uint64_t>(out.H) << 32) | out.out_vocab_total);
     h = mix_hash(h, (static_cast<uint64_t>(out.layers.size()) << 32) | out.n_queries);
     h = mix_hash(h, reinterpret_cast<uintptr_t>(out.output_w->data));
     h = mix_hash(h, reinterpret_cast<uintptr_t>(out.attnres_q_w->data));
+    for (const auto& ly : out.layers) {
+        h = mix_hash(h, (static_cast<uint64_t>(fbits(ly.attn_norm_eps)) << 32) | fbits(ly.ffn_norm_eps));
+        h = mix_hash(h, (static_cast<uint64_t>(fbits(ly.router_norm_eps)) << 32) | fbits(ly.attn_scale));
+    }
     out.slab_hash = h;
     return true;
 }
@@ -11332,6 +11373,12 @@ struct CaStaticTensorKey {
     }
 };
 
+inline uint32_t ca_f32_bits(float v) noexcept {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    return bits;
+}
+
 struct CaStemStage {
     bool is_dw = false;
     bool is_pw1x1 = false;
@@ -11347,6 +11394,8 @@ struct CaStemStage {
     const ggml_tensor* sub_cache_in = nullptr;
     const ggml_tensor* sub_cache_out = nullptr;
     const ggml_tensor* pad_freq_node = nullptr;
+    const ggml_tensor* sub_concat_node = nullptr;
+    const ggml_tensor* sub_outer_concat_node = nullptr;
 };
 
 struct CaFfnBlock {
@@ -11381,7 +11430,12 @@ struct CaConfLayer {
     const ggml_tensor* v_cache_in = nullptr;
     const ggml_tensor* k_cache_out = nullptr;
     const ggml_tensor* v_cache_out = nullptr;
+    const ggml_tensor* k_concat_node = nullptr;
+    const ggml_tensor* v_concat_node = nullptr;
+    const ggml_tensor* k_cur_node = nullptr;
+    const ggml_tensor* v_cur_node = nullptr;
     float attn_scale = 0.0f;
+    float attn_max_bias = 0.0f;
 
     CaBiasSpec conv_norm_w;
     CaBiasSpec conv_norm_b;
@@ -11397,14 +11451,226 @@ struct CaConfLayer {
     CaBiasSpec conv_pw2_b;
     const ggml_tensor* conv_cache_in = nullptr;
     const ggml_tensor* conv_cache_out = nullptr;
+    const ggml_tensor* conv_concat_node = nullptr;
+    const ggml_tensor* conv_cur_node = nullptr;
     uint32_t conv_kernel = 9;
     uint32_t conv_pad_left = 8;
     uint32_t conv_pad_right = 0;
+    uint32_t conv_stride = 1;
+    uint32_t conv_dilation = 1;
 
     CaFfnBlock ffn2;
     CaBiasSpec out_norm_w;
     CaBiasSpec out_norm_b;
     float out_norm_eps = 1e-5f;
+};
+
+struct CaStemStageDesc {
+    bool is_dw = false;
+    bool is_pw1x1 = false;
+    bool has_relu = false;
+    bool has_zero_time_prefix = false;
+    bool has_bias = false;
+    bool has_time_mask = false;
+    uint32_t in_h = 0, in_w = 0, in_c = 0;
+    uint32_t out_h = 0, out_w = 0, out_c = 0;
+    uint32_t kh = 0, kw = 0, sh = 1, sw = 1, dh = 1, dw = 1;
+    uint32_t pad_top = 0, pad_bottom = 0, pad_left = 0, pad_right = 0;
+    uint64_t off_sub_cache_in = 0;
+    uint64_t off_sub_cache_out = 0;
+
+    bool operator==(const CaStemStageDesc& o) const noexcept {
+        return is_dw == o.is_dw && is_pw1x1 == o.is_pw1x1 && has_relu == o.has_relu &&
+               has_zero_time_prefix == o.has_zero_time_prefix &&
+               has_bias == o.has_bias && has_time_mask == o.has_time_mask &&
+               in_h == o.in_h && in_w == o.in_w && in_c == o.in_c &&
+               out_h == o.out_h && out_w == o.out_w && out_c == o.out_c &&
+               kh == o.kh && kw == o.kw && sh == o.sh && sw == o.sw && dh == o.dh && dw == o.dw &&
+               pad_top == o.pad_top && pad_bottom == o.pad_bottom &&
+               pad_left == o.pad_left && pad_right == o.pad_right &&
+               off_sub_cache_in == o.off_sub_cache_in && off_sub_cache_out == o.off_sub_cache_out;
+    }
+};
+
+struct CaConfLayerDesc {
+    uint32_t ffn1_norm_eps_bits = 0;
+    uint32_t ffn1_ffn_size = 0;
+    uint32_t ffn1_res_scale_bits = 0;
+    bool ffn1_has_norm_b = false;
+    bool ffn1_has_fc1_b = false;
+    bool ffn1_has_fc2_b = false;
+
+    uint32_t attn_norm_eps_bits = 0;
+    uint32_t attn_scale_bits = 0;
+    uint32_t attn_max_bias_bits = 0;
+    bool attn_has_norm_b = false;
+    bool attn_has_q_b = false;
+    bool attn_has_k_b = false;
+    bool attn_has_v_b = false;
+    bool attn_has_o_b = false;
+    bool attn_has_pos_bias = false;
+    uint64_t off_projected_pos_emb = 0;
+    uint64_t off_k_cache_in = 0;
+    uint64_t off_v_cache_in = 0;
+    uint64_t off_k_cache_out = 0;
+    uint64_t off_v_cache_out = 0;
+
+    uint32_t conv_norm_eps_bits = 0;
+    uint32_t conv_post_ln_eps_bits = 0;
+    uint32_t conv_kernel = 0;
+    uint32_t conv_pad_left = 0;
+    uint32_t conv_pad_right = 0;
+    uint32_t conv_stride = 1;
+    uint32_t conv_dilation = 1;
+    bool conv_has_norm_b = false;
+    bool conv_has_pw1_b = false;
+    bool conv_has_dw_b = false;
+    bool conv_has_post_ln_b = false;
+    bool conv_has_pw2_b = false;
+    uint64_t off_conv_cache_in = 0;
+    uint64_t off_conv_cache_out = 0;
+
+    uint32_t ffn2_norm_eps_bits = 0;
+    uint32_t ffn2_ffn_size = 0;
+    uint32_t ffn2_res_scale_bits = 0;
+    bool ffn2_has_norm_b = false;
+    bool ffn2_has_fc1_b = false;
+    bool ffn2_has_fc2_b = false;
+
+    uint32_t out_norm_eps_bits = 0;
+    bool out_has_norm_b = false;
+
+    bool operator==(const CaConfLayerDesc& o) const noexcept {
+        return ffn1_norm_eps_bits == o.ffn1_norm_eps_bits &&
+               ffn1_ffn_size == o.ffn1_ffn_size &&
+               ffn1_res_scale_bits == o.ffn1_res_scale_bits &&
+               ffn1_has_norm_b == o.ffn1_has_norm_b &&
+               ffn1_has_fc1_b == o.ffn1_has_fc1_b &&
+               ffn1_has_fc2_b == o.ffn1_has_fc2_b &&
+               attn_norm_eps_bits == o.attn_norm_eps_bits &&
+               attn_scale_bits == o.attn_scale_bits &&
+               attn_max_bias_bits == o.attn_max_bias_bits &&
+               attn_has_norm_b == o.attn_has_norm_b &&
+               attn_has_q_b == o.attn_has_q_b &&
+               attn_has_k_b == o.attn_has_k_b &&
+               attn_has_v_b == o.attn_has_v_b &&
+               attn_has_o_b == o.attn_has_o_b &&
+               attn_has_pos_bias == o.attn_has_pos_bias &&
+               off_projected_pos_emb == o.off_projected_pos_emb &&
+               off_k_cache_in == o.off_k_cache_in &&
+               off_v_cache_in == o.off_v_cache_in &&
+               off_k_cache_out == o.off_k_cache_out &&
+               off_v_cache_out == o.off_v_cache_out &&
+               conv_norm_eps_bits == o.conv_norm_eps_bits &&
+               conv_post_ln_eps_bits == o.conv_post_ln_eps_bits &&
+               conv_kernel == o.conv_kernel &&
+               conv_pad_left == o.conv_pad_left &&
+               conv_pad_right == o.conv_pad_right &&
+               conv_stride == o.conv_stride &&
+               conv_dilation == o.conv_dilation &&
+               conv_has_norm_b == o.conv_has_norm_b &&
+               conv_has_pw1_b == o.conv_has_pw1_b &&
+               conv_has_dw_b == o.conv_has_dw_b &&
+               conv_has_post_ln_b == o.conv_has_post_ln_b &&
+               conv_has_pw2_b == o.conv_has_pw2_b &&
+               off_conv_cache_in == o.off_conv_cache_in &&
+               off_conv_cache_out == o.off_conv_cache_out &&
+               ffn2_norm_eps_bits == o.ffn2_norm_eps_bits &&
+               ffn2_ffn_size == o.ffn2_ffn_size &&
+               ffn2_res_scale_bits == o.ffn2_res_scale_bits &&
+               ffn2_has_norm_b == o.ffn2_has_norm_b &&
+               ffn2_has_fc1_b == o.ffn2_has_fc1_b &&
+               ffn2_has_fc2_b == o.ffn2_has_fc2_b &&
+               out_norm_eps_bits == o.out_norm_eps_bits &&
+               out_has_norm_b == o.out_has_norm_b;
+    }
+};
+
+struct CacheAwareConfPlanDesc {
+    uint32_t num_cores = 0;
+    uint32_t core_start = 0;
+    uint64_t wbuf_base_addr = 0;
+    bool is_streaming = false;
+    bool first_chunk = false;
+    bool has_keep_mask = false;
+    bool has_pre_enc_b = false;
+    bool has_prompt_l1_b = false;
+    bool has_prompt_l2_b = false;
+    bool has_out_proj_b = false;
+    uint32_t in_frames = 0;
+    uint32_t in_feat = 0;
+    uint32_t S = 0;
+    uint32_t S_kv = 0;
+    uint32_t S_prefix = 0;
+    uint32_t H = 0;
+    uint32_t n_heads = 0;
+    uint32_t head_dim = 0;
+    uint32_t prompt_dim = 0;
+    uint32_t prompt_mid = 0;
+    uint32_t out_dim = 0;
+    uint64_t off_input = 0;
+    uint64_t off_prompt = 0;
+    uint64_t off_output = 0;
+    std::vector<CaStemStageDesc> stem_stages;
+    std::vector<CaConfLayerDesc> layers;
+    std::vector<CaStaticTensorKey> static_tensors;
+
+    bool operator==(const CacheAwareConfPlanDesc& o) const noexcept {
+        return num_cores == o.num_cores && core_start == o.core_start &&
+               wbuf_base_addr == o.wbuf_base_addr &&
+               is_streaming == o.is_streaming && first_chunk == o.first_chunk &&
+               has_keep_mask == o.has_keep_mask &&
+               has_pre_enc_b == o.has_pre_enc_b &&
+               has_prompt_l1_b == o.has_prompt_l1_b &&
+               has_prompt_l2_b == o.has_prompt_l2_b &&
+               has_out_proj_b == o.has_out_proj_b &&
+               in_frames == o.in_frames && in_feat == o.in_feat &&
+               S == o.S && S_kv == o.S_kv && S_prefix == o.S_prefix &&
+               H == o.H && n_heads == o.n_heads && head_dim == o.head_dim &&
+               prompt_dim == o.prompt_dim && prompt_mid == o.prompt_mid && out_dim == o.out_dim &&
+               off_input == o.off_input && off_prompt == o.off_prompt && off_output == o.off_output &&
+               stem_stages == o.stem_stages && layers == o.layers &&
+               static_tensors == o.static_tensors;
+    }
+};
+
+struct RnntJointPlanDesc {
+    uint32_t num_cores = 0;
+    uint32_t core_start = 0;
+    uint64_t wbuf_base_addr = 0;
+    uint32_t K = 0;
+    uint32_t N = 0;
+    uint32_t N_pad = 0;
+    bool has_bias = false;
+    std::vector<CaStaticTensorKey> static_tensors;
+
+    bool operator==(const RnntJointPlanDesc& o) const noexcept {
+        return num_cores == o.num_cores && core_start == o.core_start &&
+               wbuf_base_addr == o.wbuf_base_addr &&
+               K == o.K && N == o.N && N_pad == o.N_pad &&
+               has_bias == o.has_bias && static_tensors == o.static_tensors;
+    }
+};
+
+struct RnntPredJointPlanDesc {
+    uint32_t num_cores = 0;
+    uint32_t core_start = 0;
+    uint64_t wbuf_base_addr = 0;
+    uint32_t D = 0;
+    uint32_t V = 0;
+    uint32_t V_pad = 0;
+    uint32_t n_layers = 0;
+    bool has_dec_proj_b = false;
+    bool has_joint_b = false;
+    std::vector<CaStaticTensorKey> static_tensors;
+
+    bool operator==(const RnntPredJointPlanDesc& o) const noexcept {
+        return num_cores == o.num_cores && core_start == o.core_start &&
+               wbuf_base_addr == o.wbuf_base_addr &&
+               D == o.D && V == o.V && V_pad == o.V_pad && n_layers == o.n_layers &&
+               has_dec_proj_b == o.has_dec_proj_b && has_joint_b == o.has_joint_b &&
+               static_tensors == o.static_tensors;
+    }
 };
 
 struct MatchedCacheAwareConfGraph {
@@ -11443,6 +11709,7 @@ struct MatchedCacheAwareConfGraph {
 
 struct CacheAwareConfPlan {
     uint64_t key = 0;
+    CacheAwareConfPlanDesc desc;
     uint32_t num_cores = 0;
     uint32_t core_start = 0;
     uint32_t S = 0;
@@ -11463,6 +11730,7 @@ struct CacheAwareConfPlan {
 
 struct RnntJointPlan {
     uint64_t key = 0;
+    RnntJointPlanDesc desc;
     uint32_t K = 0;
     uint32_t N = 0;
     uint32_t N_pad = 0;
@@ -11478,6 +11746,7 @@ struct RnntJointPlan {
 
 struct RnntPredJointPlan {
     uint64_t key = 0;
+    RnntPredJointPlanDesc desc;
     uint32_t D = 0;
     uint32_t V = 0;
     uint32_t V_pad = 0;
@@ -11622,15 +11891,26 @@ inline bool ca_is_weight_like(const ggml_tensor* t,
     return false;
 }
 
-const ggml_tensor* ca_strip_reshape(const ggml_tensor* t) {
-    while (t && t->op == GGML_OP_RESHAPE && t->src[0]) t = t->src[0];
+const ggml_tensor* ca_unwrap_cont_identity(const ggml_tensor* t, bool keep_ne0 = false) noexcept {
+    int guard = 0;
+    while (t && guard++ < 16) {
+        if (t->op == GGML_OP_CONT && t->src[0]) {
+            if (keep_ne0 && t->ne[0] != t->src[0]->ne[0]) break;
+            t = t->src[0];
+        } else if (t->op == GGML_OP_RESHAPE && t->src[0] && ca_is_identity_reshape(t, t->src[0])) {
+            if (keep_ne0 && t->ne[0] != t->src[0]->ne[0]) break;
+            t = t->src[0];
+        } else {
+            break;
+        }
+    }
     return t;
 }
 
-const ggml_tensor* ca_strip_views(const ggml_tensor* t, bool strip_cont = true) {
+const ggml_tensor* ca_strip_layout_ops_zero_off(const ggml_tensor* t, bool strip_cont = true) noexcept {
     for (int guard = 0; t && guard < 16; ++guard) {
-        if (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW ||
-            t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE) {
+        if (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE) {
+            if (t->view_offs != 0) return nullptr;
             const ggml_tensor* next = t->src[0] ? t->src[0] : t->view_src;
             if (!next) break;
             t = next;
@@ -11640,6 +11920,204 @@ const ggml_tensor* ca_strip_views(const ggml_tensor* t, bool strip_cont = true) 
             break;
         }
     }
+    return t;
+}
+
+bool ca_verify_axis_slice_view(const ggml_tensor* view_t, const ggml_tensor* expected_src,
+                               int slice_axis, int64_t slice_start, int64_t slice_len) noexcept {
+    if (!view_t || !expected_src || slice_axis < 0 || slice_axis >= 4 || slice_start < 0 || slice_len <= 0) {
+        return false;
+    }
+    if (view_t->op != GGML_OP_VIEW || !view_t->src[0]) return false;
+    const ggml_tensor* src = view_t->src[0];
+    if (ca_unwrap_cont_identity(src) != ca_unwrap_cont_identity(expected_src)) return false;
+    if (view_t->type != GGML_TYPE_F32 || src->type != GGML_TYPE_F32) return false;
+    for (int d = 0; d < 4; ++d) {
+        if (src->ne[d] != expected_src->ne[d]) return false;
+        const int64_t exp_d = (d == slice_axis) ? slice_len : src->ne[d];
+        if (view_t->ne[d] != exp_d) return false;
+    }
+    if (slice_start + slice_len > src->ne[slice_axis]) return false;
+    if (view_t->nb[0] != sizeof(float) || src->nb[0] != sizeof(float)) return false;
+    for (int d = 1; d < 4; ++d) {
+        if (view_t->ne[d] > 1 && view_t->nb[d] != src->nb[d]) return false;
+    }
+    const size_t exp_offs = static_cast<size_t>(slice_start) * src->nb[slice_axis];
+    size_t rel_offs = 0;
+    std::memcpy(&rel_offs, view_t->op_params, sizeof(rel_offs));
+    return rel_offs == exp_offs && view_t->view_offs == src->view_offs + rel_offs;
+}
+
+bool ca_verify_tail_cache_output(const ggml_tensor* nd,
+                                 const ggml_tensor* cache_in,
+                                 const ggml_tensor* cur_node,
+                                 const ggml_tensor* concat_node,
+                                 const ggml_tensor* outer_concat_node,
+                                 int slice_axis,
+                                 int64_t cur_len,
+                                 int64_t cache_len) noexcept {
+    if (!nd || !cache_in || !cur_node || slice_axis < 0 || slice_axis >= 4 || cur_len <= 0 || cache_len <= 0) {
+        return false;
+    }
+    if (nd->type != GGML_TYPE_F32 || !ggml_is_contiguous(nd) || nd->nb[0] != sizeof(float)) return false;
+    for (int d = 0; d < 4; ++d) {
+        if (nd->ne[d] != cache_in->ne[d]) return false;
+    }
+    if (cache_in->ne[slice_axis] != cache_len || cur_node->ne[slice_axis] != cur_len) return false;
+
+    const ggml_tensor* body = ca_unwrap_cont_identity(nd);
+    if (!body) return false;
+
+    // Form A: direct tail slice from concat(cache_in, cur_node, slice_axis) (or outer zero-prefixed concat)
+    if (concat_node &&
+        ca_verify_axis_slice_view(body, concat_node, slice_axis,
+                                  concat_node->ne[slice_axis] - cache_len, cache_len)) {
+        return true;
+    }
+    if (outer_concat_node &&
+        ca_verify_axis_slice_view(body, outer_concat_node, slice_axis,
+                                  outer_concat_node->ne[slice_axis] - cache_len, cache_len)) {
+        return true;
+    }
+
+    // Form B (short history: cur_len >= cache_len): direct tail slice of cur_node (or cur_node itself if equal)
+    if (cur_len >= cache_len) {
+        if (cur_len == cache_len && body == ca_unwrap_cont_identity(cur_node)) {
+            return true;
+        }
+        if (ca_verify_axis_slice_view(body, cur_node, slice_axis, cur_len - cache_len, cache_len)) {
+            return true;
+        }
+    }
+
+    // Form C (long history: cache_len > cur_len): CONCAT(axis, tail_of_cache_in, cur_node)
+    if (cache_len > cur_len && body->op == GGML_OP_CONCAT && body->src[0] && body->src[1] &&
+        ca_op_i32(body, 0) == slice_axis) {
+        const ggml_tensor* pref = ca_unwrap_cont_identity(body->src[0]);
+        const ggml_tensor* tail_cur = ca_unwrap_cont_identity(body->src[1]);
+        if (pref && tail_cur &&
+            ca_verify_axis_slice_view(pref, cache_in, slice_axis, cur_len, cache_len - cur_len) &&
+            tail_cur == ca_unwrap_cont_identity(cur_node)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ca_validate_split_glu_half_view(const ggml_tensor* half_t, uint32_t H, uint32_t S,
+                                     size_t expected_view_offs,
+                                     const ggml_tensor*& out_pw1) noexcept {
+    out_pw1 = nullptr;
+    if (!half_t || H == 0 || S == 0) return false;
+    const ggml_tensor* v = ca_unwrap_cont_identity(half_t, /*keep_ne0=*/true);
+    if (!v || v->op != GGML_OP_VIEW || !v->src[0]) return false;
+    if (v->type != GGML_TYPE_F32) return false;
+    if (v->ne[0] != static_cast<int64_t>(H) || v->ne[1] != static_cast<int64_t>(S) ||
+        v->ne[2] != 1 || v->ne[3] != 1) {
+        return false;
+    }
+    if (v->nb[0] != sizeof(float)) return false;
+    const ggml_tensor* src = v->src[0];
+    if (src->type != GGML_TYPE_F32 || !ggml_is_contiguous(src) || src->nb[0] != sizeof(float)) return false;
+    if (src->ne[0] != static_cast<int64_t>(2u * H) || src->ne[1] != static_cast<int64_t>(S) ||
+        src->ne[2] != 1 || src->ne[3] != 1) {
+        return false;
+    }
+    if (src->nb[1] != static_cast<size_t>(2u * H) * sizeof(float)) return false;
+    if (S > 1u && v->nb[1] != src->nb[1]) return false;
+    size_t rel_offs = 0;
+    std::memcpy(&rel_offs, v->op_params, sizeof(rel_offs));
+    if (rel_offs != expected_view_offs || v->view_offs != src->view_offs + rel_offs) return false;
+    out_pw1 = ca_unwrap_cont_identity(src, /*keep_ne0=*/true);
+    return out_pw1 != nullptr;
+}
+
+uint64_t ca_hash_static_keys(uint64_t h, const std::vector<CaStaticTensorKey>& keys) noexcept;
+
+uint64_t ca_hash_conf_plan_desc(const CacheAwareConfPlanDesc& d) noexcept {
+    uint64_t h = 0x517cc1b727220a95ULL;
+    h = mix_hash(h, (static_cast<uint64_t>(d.num_cores) << 8) | d.core_start);
+    h = mix_hash(h, d.wbuf_base_addr);
+    uint64_t flags = (static_cast<uint64_t>(d.is_streaming) << 0) |
+                     (static_cast<uint64_t>(d.first_chunk) << 1) |
+                     (static_cast<uint64_t>(d.has_keep_mask) << 2) |
+                     (static_cast<uint64_t>(d.has_pre_enc_b) << 3) |
+                     (static_cast<uint64_t>(d.has_prompt_l1_b) << 4) |
+                     (static_cast<uint64_t>(d.has_prompt_l2_b) << 5) |
+                     (static_cast<uint64_t>(d.has_out_proj_b) << 6);
+    h = mix_hash(h, flags);
+    h = mix_hash(h, (static_cast<uint64_t>(d.in_frames) << 32) | d.in_feat);
+    h = mix_hash(h, (static_cast<uint64_t>(d.S) << 32) | d.S_kv);
+    h = mix_hash(h, (static_cast<uint64_t>(d.S_prefix) << 32) | d.H);
+    h = mix_hash(h, (static_cast<uint64_t>(d.n_heads) << 32) | d.head_dim);
+    h = mix_hash(h, (static_cast<uint64_t>(d.prompt_dim) << 32) | d.prompt_mid);
+    h = mix_hash(h, d.out_dim);
+    h = mix_hash(h, d.off_input);
+    h = mix_hash(h, d.off_prompt);
+    h = mix_hash(h, d.off_output);
+    h = mix_hash(h, d.stem_stages.size());
+    for (const auto& st : d.stem_stages) {
+        uint64_t sf = (static_cast<uint64_t>(st.is_dw) << 0) |
+                      (static_cast<uint64_t>(st.is_pw1x1) << 1) |
+                      (static_cast<uint64_t>(st.has_relu) << 2) |
+                      (static_cast<uint64_t>(st.has_zero_time_prefix) << 3) |
+                      (static_cast<uint64_t>(st.has_bias) << 4) |
+                      (static_cast<uint64_t>(st.has_time_mask) << 5);
+        h = mix_hash(h, sf);
+        h = mix_hash(h, (static_cast<uint64_t>(st.in_h) << 32) | st.in_w);
+        h = mix_hash(h, (static_cast<uint64_t>(st.in_c) << 32) | st.out_c);
+        h = mix_hash(h, (static_cast<uint64_t>(st.out_h) << 32) | st.out_w);
+        h = mix_hash(h, (static_cast<uint64_t>(st.kh) << 32) | st.kw);
+        h = mix_hash(h, (static_cast<uint64_t>(st.sh) << 32) | st.sw);
+        h = mix_hash(h, (static_cast<uint64_t>(st.dh) << 32) | st.dw);
+        h = mix_hash(h, (static_cast<uint64_t>(st.pad_top) << 32) | st.pad_bottom);
+        h = mix_hash(h, (static_cast<uint64_t>(st.pad_left) << 32) | st.pad_right);
+        h = mix_hash(h, st.off_sub_cache_in);
+        h = mix_hash(h, st.off_sub_cache_out);
+    }
+    h = mix_hash(h, d.layers.size());
+    for (const auto& ly : d.layers) {
+        h = mix_hash(h, (static_cast<uint64_t>(ly.ffn1_norm_eps_bits) << 32) | ly.ffn1_res_scale_bits);
+        h = mix_hash(h, (static_cast<uint64_t>(ly.ffn1_ffn_size) << 32) | ly.ffn2_ffn_size);
+        h = mix_hash(h, (static_cast<uint64_t>(ly.attn_norm_eps_bits) << 32) | ly.attn_scale_bits);
+        h = mix_hash(h, (static_cast<uint64_t>(ly.attn_max_bias_bits) << 32) | ly.conv_norm_eps_bits);
+        h = mix_hash(h, (static_cast<uint64_t>(ly.conv_post_ln_eps_bits) << 32) | ly.conv_kernel);
+        h = mix_hash(h, (static_cast<uint64_t>(ly.conv_pad_left) << 32) | ly.conv_pad_right);
+        h = mix_hash(h, (static_cast<uint64_t>(ly.conv_stride) << 32) | ly.conv_dilation);
+        h = mix_hash(h, (static_cast<uint64_t>(ly.ffn2_norm_eps_bits) << 32) | ly.ffn2_res_scale_bits);
+        h = mix_hash(h, ly.out_norm_eps_bits);
+        uint64_t lf = (static_cast<uint64_t>(ly.ffn1_has_norm_b) << 0) |
+                      (static_cast<uint64_t>(ly.ffn1_has_fc1_b) << 1) |
+                      (static_cast<uint64_t>(ly.ffn1_has_fc2_b) << 2) |
+                      (static_cast<uint64_t>(ly.attn_has_norm_b) << 3) |
+                      (static_cast<uint64_t>(ly.attn_has_q_b) << 4) |
+                      (static_cast<uint64_t>(ly.attn_has_k_b) << 5) |
+                      (static_cast<uint64_t>(ly.attn_has_v_b) << 6) |
+                      (static_cast<uint64_t>(ly.attn_has_o_b) << 7) |
+                      (static_cast<uint64_t>(ly.attn_has_pos_bias) << 8) |
+                      (static_cast<uint64_t>(ly.conv_has_norm_b) << 9) |
+                      (static_cast<uint64_t>(ly.conv_has_pw1_b) << 10) |
+                      (static_cast<uint64_t>(ly.conv_has_dw_b) << 11) |
+                      (static_cast<uint64_t>(ly.conv_has_post_ln_b) << 12) |
+                      (static_cast<uint64_t>(ly.conv_has_pw2_b) << 13) |
+                      (static_cast<uint64_t>(ly.ffn2_has_norm_b) << 14) |
+                      (static_cast<uint64_t>(ly.ffn2_has_fc1_b) << 15) |
+                      (static_cast<uint64_t>(ly.ffn2_has_fc2_b) << 16) |
+                      (static_cast<uint64_t>(ly.out_has_norm_b) << 17);
+        h = mix_hash(h, lf);
+        h = mix_hash(h, ly.off_projected_pos_emb);
+        h = mix_hash(h, ly.off_k_cache_in);
+        h = mix_hash(h, ly.off_v_cache_in);
+        h = mix_hash(h, ly.off_k_cache_out);
+        h = mix_hash(h, ly.off_v_cache_out);
+        h = mix_hash(h, ly.off_conv_cache_in);
+        h = mix_hash(h, ly.off_conv_cache_out);
+    }
+    return ca_hash_static_keys(h, d.static_tensors);
+}
+
+const ggml_tensor* ca_strip_reshape(const ggml_tensor* t) {
+    while (t && t->op == GGML_OP_RESHAPE && t->src[0]) t = t->src[0];
     return t;
 }
 
@@ -12059,6 +12537,7 @@ bool ca_match_layernorm(const ggml_tensor* t, const ggml_tensor*& out_in,
     }
     if (!t || t->op != GGML_OP_NORM || !t->src[0]) return false;
     out_eps = ca_op_f32(t, 0);
+    if (!std::isfinite(out_eps) || out_eps < 0.0f) return false;
     out_in = ca_strip_identity_reshape(t->src[0], /*keep_ne0=*/true);
     return out_in != nullptr && static_cast<bool>(out_w);
 }
@@ -12069,14 +12548,14 @@ bool ca_match_mask_mul(const ggml_tensor* t, const ggml_tensor*& out_in, const g
     auto extract_i32_mask = [](const ggml_tensor* m) -> const ggml_tensor* {
         if (!m) return nullptr;
         if (m->op == GGML_OP_REPEAT && m->src[0]) m = m->src[0];
-        m = ca_strip_views(m, true);
+        m = ca_strip_layout_ops_zero_off(m, true);
         if (m && m->op == GGML_OP_CPY && m->src[0]) m = m->src[0];
         if (m && m->op == GGML_OP_CONT && m->src[0]) m = m->src[0];
         // ggml_cast lowers to GGML_OP_CPY or GGML_OP_CAST depending on GGML version
         if (m && m->src[0] && m->type == GGML_TYPE_F32 && m->src[0]->type == GGML_TYPE_I32) {
             m = m->src[0];
         }
-        return (ca_is_leaf(m) && m->type == GGML_TYPE_I32) ? m : nullptr;
+        return (ca_is_leaf(m) && m->type == GGML_TYPE_I32 && ggml_is_contiguous(m)) ? m : nullptr;
     };
     if (const ggml_tensor* m1 = extract_i32_mask(t->src[1])) {
         out_in = t->src[0];
@@ -12096,7 +12575,9 @@ bool ca_match_silu_ffn(const ggml_tensor* br, const ggml_tensor* exp_in, CaFfnBl
     const ggml_tensor* cur = ca_strip_reshape(br);
     if (!cur) return false;
     if (cur->op == GGML_OP_SCALE && cur->src[0]) {
+        if (ca_op_f32(cur, 1) != 0.0f) return false;
         ffn.res_scale = ca_op_f32(cur, 0);
+        if (!std::isfinite(ffn.res_scale)) return false;
         cur = ca_strip_reshape(cur->src[0]);
     } else {
         ffn.res_scale = 1.0f;
@@ -12113,50 +12594,81 @@ bool ca_match_silu_ffn(const ggml_tensor* br, const ggml_tensor* exp_in, CaFfnBl
     return ca_strip_reshape(x_in) == ca_strip_reshape(exp_in);
 }
 
-bool ca_trace_bd_mm(const ggml_tensor* t, uint32_t S, uint32_t S_kv, const ggml_tensor*& out_bd_mm) {
-    if (!t) return false;
-    const int64_t exp_pos = static_cast<int64_t>(2u * S_kv - 1u);
-    const ggml_tensor* u = t;
-    for (int step = 0; u && step < 16; ++step) {
-        if (u->op == GGML_OP_MUL_MAT && u->ne[0] == exp_pos && u->ne[1] == static_cast<int64_t>(S)) {
-            out_bd_mm = u;
-            return true;
-        }
-        if (u->op == GGML_OP_CONCAT && u->src[0] && u->src[1]) {
-            const ggml_tensor* s1 = ca_strip_views(u->src[1], true);
-            if (s1 && s1->op == GGML_OP_MUL_MAT &&
-                s1->ne[0] == exp_pos && s1->ne[1] == static_cast<int64_t>(S)) {
-                out_bd_mm = s1;
-                return true;
-            }
-            const ggml_tensor* s0 = ca_strip_views(u->src[0], true);
-            if (s0 && s0->op == GGML_OP_MUL_MAT &&
-                s0->ne[0] == exp_pos && s0->ne[1] == static_cast<int64_t>(S)) {
-                out_bd_mm = s0;
-                return true;
-            }
-            return false;
-        }
-        if (u->op == GGML_OP_VIEW || u->op == GGML_OP_RESHAPE || u->op == GGML_OP_CONT) {
-            u = u->src[0] ? u->src[0] : u->view_src;
-        } else {
-            break;
-        }
-    }
-    return false;
-}
-
 bool ca_is_zero_prefix_node(const ggml_tensor* t) {
     if (!t) return false;
-    t = ca_strip_reshape(t);
-    return t->op == GGML_OP_SCALE && ca_op_f32(t, 0) == 0.0f;
+    t = ca_unwrap_cont_identity(t);
+    return t && t->op == GGML_OP_SCALE && ca_op_f32(t, 0) == 0.0f && ca_op_f32(t, 1) == 0.0f;
+}
+
+bool ca_trace_bd_mm(const ggml_tensor* t, uint32_t S, uint32_t S_kv, uint32_t n_heads,
+                    const ggml_tensor*& out_bd_mm) {
+    out_bd_mm = nullptr;
+    if (!t || S == 0 || S_kv < S || n_heads == 0) return false;
+    const int64_t exp_pos = static_cast<int64_t>(2u * S_kv - 1u);
+
+    // 1. Slice [0 .. S_kv) along dim 0 of relative-shifted [2*S_kv - 1, S, n_heads, 1]
+    const ggml_tensor* bv = ca_unwrap_cont_identity(t);
+    if (!bv || bv->op != GGML_OP_VIEW || !bv->src[0]) return false;
+    const ggml_tensor* bd_shifted = bv->src[0];
+    if (bd_shifted->ne[0] != exp_pos || bd_shifted->ne[1] != static_cast<int64_t>(S) ||
+        bd_shifted->ne[2] != static_cast<int64_t>(n_heads) || bd_shifted->ne[3] != 1) {
+        return false;
+    }
+    if (!ca_verify_axis_slice_view(bv, bd_shifted, /*slice_axis=*/0, /*slice_start=*/0,
+                                   static_cast<int64_t>(S_kv))) {
+        return false;
+    }
+
+    // 2. Reshape [2*S_kv - 1, S, n_heads, 1] <- CONT(trim)
+    const ggml_tensor* r2 = bd_shifted;
+    if (r2->op != GGML_OP_RESHAPE || !r2->src[0]) return false;
+    const ggml_tensor* trim = ca_unwrap_cont_identity(r2->src[0]);
+    if (!trim || trim->op != GGML_OP_VIEW || !trim->src[0]) return false;
+
+    // 3. Drop row 0 of swapped [S, 2*S_kv, n_heads, 1] -> [S, 2*S_kv - 1, n_heads, 1]
+    const ggml_tensor* swapped = trim->src[0];
+    if (swapped->ne[0] != static_cast<int64_t>(S) || swapped->ne[1] != exp_pos + 1 ||
+        swapped->ne[2] != static_cast<int64_t>(n_heads) || swapped->ne[3] != 1) {
+        return false;
+    }
+    if (!ca_verify_axis_slice_view(trim, swapped, /*slice_axis=*/1, /*slice_start=*/1, exp_pos)) {
+        return false;
+    }
+
+    // 4. Reshape [S, 2*S_kv, n_heads, 1] <- [CONT(]plus[)]
+    if (swapped->op != GGML_OP_RESHAPE || !swapped->src[0]) return false;
+    const ggml_tensor* plus = ca_unwrap_cont_identity(swapped->src[0]);
+    if (!plus || plus->op != GGML_OP_CONCAT || !plus->src[0] || !plus->src[1] ||
+        ca_op_i32(plus, 0) != 0) {
+        return false;
+    }
+    if (plus->ne[0] != exp_pos + 1 || plus->ne[1] != static_cast<int64_t>(S) ||
+        plus->ne[2] != static_cast<int64_t>(n_heads) || plus->ne[3] != 1) {
+        return false;
+    }
+
+    // 5. Left-pad zero column: src[0] must be zero-scaled [1, S, n_heads, 1], src[1] must be bd_mm
+    const ggml_tensor* zero_col = ca_unwrap_cont_identity(plus->src[0]);
+    if (!ca_is_zero_prefix_node(zero_col) ||
+        zero_col->ne[0] != 1 || zero_col->ne[1] != static_cast<int64_t>(S) ||
+        zero_col->ne[2] != static_cast<int64_t>(n_heads) || zero_col->ne[3] != 1) {
+        return false;
+    }
+    const ggml_tensor* bd_mm = ca_unwrap_cont_identity(plus->src[1]);
+    if (!bd_mm || bd_mm->op != GGML_OP_MUL_MAT || !bd_mm->src[0] || !bd_mm->src[1]) return false;
+    if (bd_mm->ne[0] != exp_pos || bd_mm->ne[1] != static_cast<int64_t>(S) ||
+        bd_mm->ne[2] != static_cast<int64_t>(n_heads) || bd_mm->ne[3] != 1) {
+        return false;
+    }
+    out_bd_mm = bd_mm;
+    return true;
 }
 
 bool ca_match_conv2d(const ggml_tensor* node,
                      const ggml_tensor*& out_w, const ggml_tensor*& out_x,
                      uint32_t& sw, uint32_t& sh, uint32_t& pw, uint32_t& ph,
                      uint32_t& dw, uint32_t& dh) {
-    const ggml_tensor* cur = ca_strip_views(node, true);
+    const ggml_tensor* cur = ca_strip_layout_ops_zero_off(node, true);
     if (!cur) return false;
     if (cur->op == GGML_OP_CONV_2D && cur->src[0] && cur->src[1]) {
         const ggml_tensor* w = ca_strip_identity_reshape(cur->src[0]);
@@ -12172,8 +12684,8 @@ bool ca_match_conv2d(const ggml_tensor* node,
         return true;
     }
     if (cur->op == GGML_OP_MUL_MAT && cur->src[0] && cur->src[1]) {
-        const ggml_tensor* s0_n = ca_strip_views(cur->src[0], true);
-        const ggml_tensor* s1_n = ca_strip_views(cur->src[1], true);
+        const ggml_tensor* s0_n = ca_strip_layout_ops_zero_off(cur->src[0], true);
+        const ggml_tensor* s1_n = ca_strip_layout_ops_zero_off(cur->src[1], true);
         const ggml_tensor* im2col = nullptr;
         const ggml_tensor* w_cand = nullptr;
         if (s0_n && s0_n->op == GGML_OP_IM2COL && s0_n->src[0] && s0_n->src[1]) {
@@ -12198,23 +12710,6 @@ bool ca_match_conv2d(const ggml_tensor* node,
     return false;
 }
 
-bool ca_node_reaches(const ggml_tensor* root, const ggml_tensor* target, int max_depth = 8) {
-    if (!root || !target) return false;
-    if (root == target) return true;
-    if (max_depth <= 0) return false;
-    if (root->op == GGML_OP_CONT || root->op == GGML_OP_VIEW ||
-        root->op == GGML_OP_RESHAPE || root->op == GGML_OP_PERMUTE ||
-        root->op == GGML_OP_TRANSPOSE) {
-        const ggml_tensor* s = root->src[0] ? root->src[0] : root->view_src;
-        return ca_node_reaches(s, target, max_depth - 1);
-    }
-    if (root->op == GGML_OP_CONCAT) {
-        return ca_node_reaches(root->src[0], target, max_depth - 1) ||
-               ca_node_reaches(root->src[1], target, max_depth - 1);
-    }
-    return false;
-}
-
 bool match_cache_aware_conformer_graph(const ggml_cgraph* cgraph, MatchedCacheAwareConfGraph& out) {
     out = MatchedCacheAwareConfGraph{};
     if (!cgraph) return false;
@@ -12223,11 +12718,12 @@ bool match_cache_aware_conformer_graph(const ggml_cgraph* cgraph, MatchedCacheAw
     if (n_nodes < 120) return false;
 
     // 1. Locate Prompt-Adapter + Linear-Projector tail:
-    //    out_proj <- prompt_l2 <- ReLU <- prompt_l1 <- CONCAT(x_enc, prompt_leaf)
+    //    out_proj <- prompt_l2 <- ReLU <- prompt_l1 <- CONCAT(axis=0, src[0]=x_enc, src[1]=prompt_leaf)
     const ggml_tensor* x_enc = nullptr;
     for (int ni = n_nodes - 1; ni >= 0; --ni) {
         const ggml_tensor* cand = ggml_graph_node(cg, ni);
-        if (!cand || cand->type != GGML_TYPE_F32 || cand->ne[2] != 1 || cand->ne[3] != 1) continue;
+        if (!cand || cand->type != GGML_TYPE_F32 || !ggml_is_contiguous(cand) ||
+            cand->ne[2] != 1 || cand->ne[3] != 1) continue;
         const ggml_tensor* p2_out = nullptr;
         const ggml_tensor* op_w = nullptr;
         CaBiasSpec op_b;
@@ -12242,23 +12738,19 @@ bool match_cache_aware_conformer_graph(const ggml_cgraph* cgraph, MatchedCacheAw
         const ggml_tensor* p1_w = nullptr;
         CaBiasSpec p1_b;
         if (!ca_match_linear(p1_out, cat_node, p1_w, p1_b)) continue;
-        cat_node = ca_strip_reshape(cat_node);
+        cat_node = ca_strip_identity_reshape(cat_node, /*keep_ne0=*/true);
         if (!cat_node || cat_node->op != GGML_OP_CONCAT || !cat_node->src[0] || !cat_node->src[1]) continue;
-        if (ca_op_i32(cat_node, 0) != 0) continue;
-        const ggml_tensor* s0 = ca_strip_reshape(cat_node->src[0]);
-        const ggml_tensor* s1 = ca_strip_reshape(cat_node->src[1]);
-        const ggml_tensor* enc_cand = nullptr;
-        const ggml_tensor* prompt_cand = nullptr;
-        if (ca_is_leaf(s1) && !ca_is_leaf(s0)) {
-            enc_cand = s0;
-            prompt_cand = s1;
-        } else if (ca_is_leaf(s0) && !ca_is_leaf(s1)) {
-            enc_cand = s1;
-            prompt_cand = s0;
-        } else {
-            continue;
-        }
-        if (prompt_cand->type != GGML_TYPE_F32 || enc_cand->ne[2] != 1 || enc_cand->ne[3] != 1) continue;
+        if (ca_op_i32(cat_node, 0) != 0 || cat_node->type != GGML_TYPE_F32 || !ggml_is_contiguous(cat_node)) continue;
+        // Strictly require src[0] = encoded features x, src[1] = leaf prompt (matching kernel layout [x | prompt])
+        const ggml_tensor* s0 = ca_strip_identity_reshape(cat_node->src[0], /*keep_ne0=*/true);
+        const ggml_tensor* s1 = ca_strip_identity_reshape(cat_node->src[1], /*keep_ne0=*/true);
+        if (!s0 || !s1 || ca_is_leaf(s0) || !ca_is_leaf(s1)) continue;
+        const ggml_tensor* enc_cand = s0;
+        const ggml_tensor* prompt_cand = s1;
+        if (prompt_cand->type != GGML_TYPE_F32 || !ggml_is_contiguous(prompt_cand) ||
+            enc_cand->type != GGML_TYPE_F32 || !ggml_is_contiguous(enc_cand) ||
+            enc_cand->ne[2] != 1 || enc_cand->ne[3] != 1 ||
+            prompt_cand->ne[2] != 1 || prompt_cand->ne[3] != 1) continue;
         const uint32_t H = static_cast<uint32_t>(enc_cand->ne[0]);
         const uint32_t S = static_cast<uint32_t>(enc_cand->ne[1]);
         const uint32_t Dp = static_cast<uint32_t>(prompt_cand->ne[0]);
@@ -12266,6 +12758,8 @@ bool match_cache_aware_conformer_graph(const ggml_cgraph* cgraph, MatchedCacheAw
         const uint32_t Dout = static_cast<uint32_t>(op_w->ne[1]);
         if (H < 128u || (H % 16u) != 0 || S == 0 || Dp == 0 ||
             ((H + Dp) % 16u) != 0 || (Dpm % 16u) != 0 || (Dout % 16u) != 0 ||
+            cat_node->ne[0] != static_cast<int64_t>(H + Dp) ||
+            cat_node->ne[1] != static_cast<int64_t>(S) ||
             static_cast<uint32_t>(p1_w->ne[0]) != H + Dp ||
             static_cast<uint32_t>(p2_w->ne[0]) != Dpm ||
             static_cast<uint32_t>(p2_w->ne[1]) != H ||
@@ -12330,30 +12824,59 @@ bool match_cache_aware_conformer_graph(const ggml_cgraph* cgraph, MatchedCacheAw
             if (!ca_match_layernorm(ln_out, post_dw, ly.conv_post_ln_w, ly.conv_post_ln_b, ly.conv_post_ln_eps)) {
                 return false;
             }
-            const ggml_tensor* dw_out = ca_strip_views(post_dw, true);
+            const ggml_tensor* dw_out = ca_strip_layout_ops_zero_off(post_dw, true);
             if (!dw_out || dw_out->op != GGML_OP_CONV_2D_DW || !dw_out->src[0] || !dw_out->src[1]) {
                 return false;
             }
+            // Verify DW1D op_params: stride=(1,1), pad=(0,0), dilation=(1,1)
+            const int32_t dw_s0 = ca_op_i32(dw_out, 0);
+            const int32_t dw_s1 = ca_op_i32(dw_out, 1);
+            const int32_t dw_p0 = ca_op_i32(dw_out, 2);
+            const int32_t dw_p1 = ca_op_i32(dw_out, 3);
+            const int32_t dw_d0 = ca_op_i32(dw_out, 4);
+            const int32_t dw_d1 = ca_op_i32(dw_out, 5);
+            if (dw_s0 != 1 || dw_s1 != 1 || dw_p0 != 0 || dw_p1 != 0 || dw_d0 != 1 || dw_d1 != 1) {
+                return false;
+            }
+            ly.conv_stride = 1u;
+            ly.conv_dilation = 1u;
             const ggml_tensor* dw_w = ca_strip_identity_reshape(dw_out->src[0]);
-            if (!ca_is_leaf(dw_w)) return false;
+            if (!ca_is_leaf(dw_w) || !ggml_is_contiguous(dw_w) ||
+                dw_w->ne[1] != 1 || dw_w->ne[2] != 1 || dw_w->ne[3] != static_cast<int64_t>(H)) {
+                return false;
+            }
             ly.conv_dw_w = dw_w;
             ly.conv_kernel = static_cast<uint32_t>(dw_out->src[0]->ne[0]);
             if (ly.conv_kernel < 2u) return false;
+            if (dw_out->ne[0] != static_cast<int64_t>(S) || dw_out->ne[1] != 1 ||
+                dw_out->ne[2] != static_cast<int64_t>(H) || dw_out->ne[3] != 1) {
+                return false;
+            }
 
-            const ggml_tensor* dw_in = ca_strip_views(dw_out->src[1], true);
+            const ggml_tensor* dw_in = ca_strip_layout_ops_zero_off(dw_out->src[1], true);
             if (!dw_in) return false;
             if (dw_in->op == GGML_OP_PAD && dw_in->src[0]) {
-                ly.conv_pad_left = static_cast<uint32_t>(ca_op_i32(dw_in, 0));
-                ly.conv_pad_right = static_cast<uint32_t>(ca_op_i32(dw_in, 1));
+                const int32_t lp0 = ca_op_i32(dw_in, 0);
+                const int32_t rp0 = ca_op_i32(dw_in, 1);
+                if (lp0 < 0 || rp0 < 0 ||
+                    ca_op_i32(dw_in, 2) != 0 || ca_op_i32(dw_in, 3) != 0 ||
+                    ca_op_i32(dw_in, 4) != 0 || ca_op_i32(dw_in, 5) != 0 ||
+                    ca_op_i32(dw_in, 6) != 0 || ca_op_i32(dw_in, 7) != 0) {
+                    return false;
+                }
+                ly.conv_pad_left = static_cast<uint32_t>(lp0);
+                ly.conv_pad_right = static_cast<uint32_t>(rp0);
                 dw_in = dw_in->src[0];
             } else if (dw_in->op == GGML_OP_CONCAT && dw_in->src[0] && dw_in->src[1] && ca_op_i32(dw_in, 0) == 0) {
-                const ggml_tensor* c_in = ca_strip_views(dw_in->src[0], true);
-                if (!ca_is_leaf(c_in) || c_in->type != GGML_TYPE_F32 ||
+                const ggml_tensor* c_in = ca_unwrap_cont_identity(dw_in->src[0]);
+                if (!ca_is_leaf(c_in) || c_in->type != GGML_TYPE_F32 || !ggml_is_contiguous(c_in) ||
                     static_cast<uint32_t>(c_in->ne[0]) != ly.conv_kernel - 1u ||
-                    static_cast<uint32_t>(c_in->ne[1]) != H || c_in->ne[2] != 1) {
+                    static_cast<uint32_t>(c_in->ne[1]) != H || c_in->ne[2] != 1 || c_in->ne[3] != 1) {
                     return false;
                 }
                 ly.conv_cache_in = c_in;
+                ly.conv_concat_node = dw_in;
+                ly.conv_cur_node = dw_in->src[1];
                 ly.conv_pad_left = ly.conv_kernel - 1u;
                 ly.conv_pad_right = 0u;
                 dw_in = dw_in->src[1];
@@ -12362,7 +12885,7 @@ bool match_cache_aware_conformer_graph(const ggml_cgraph* cgraph, MatchedCacheAw
             }
             if (ly.conv_pad_left + ly.conv_pad_right != ly.conv_kernel - 1u) return false;
 
-            const ggml_tensor* glu_out = ca_strip_views(dw_in, true);
+            const ggml_tensor* glu_out = ca_strip_layout_ops_zero_off(dw_in, true);
             const ggml_tensor* km_in = nullptr;
             const ggml_tensor* km_t = nullptr;
             if (ca_match_mask_mul(glu_out, km_in, km_t)) {
@@ -12378,8 +12901,13 @@ bool match_cache_aware_conformer_graph(const ggml_cgraph* cgraph, MatchedCacheAw
                 std::swap(val_v, gate_sig);
                 if (!ca_match_unary(gate_sig, GGML_UNARY_OP_SIGMOID, gate_v)) return false;
             }
-            const ggml_tensor* pw1_a = ca_strip_views(val_v, true);
-            const ggml_tensor* pw1_b = ca_strip_views(gate_v, true);
+            // Strictly prove Split-GLU layout: val = [0..H), gate = [H..2H) passed to sigmoid
+            const ggml_tensor* pw1_a = nullptr;
+            const ggml_tensor* pw1_b = nullptr;
+            if (!ca_validate_split_glu_half_view(val_v, H, S, /*expected_view_offs=*/0u, pw1_a) ||
+                !ca_validate_split_glu_half_view(gate_v, H, S, static_cast<size_t>(H) * sizeof(float), pw1_b)) {
+                return false;
+            }
             if (!pw1_a || pw1_a != pw1_b) return false;
             const ggml_tensor* pre_ln = nullptr;
             if (!ca_match_linear(pw1_a, pre_ln, ly.conv_pw1_w, ly.conv_pw1_b)) return false;
@@ -12413,19 +12941,23 @@ bool match_cache_aware_conformer_graph(const ggml_cgraph* cgraph, MatchedCacheAw
                     ctx_flat = km_in;
                 }
             }
-            const ggml_tensor* ctx_node = ca_strip_views(ctx_flat, true);
+            const ggml_tensor* ctx_node = ca_strip_layout_ops_zero_off(ctx_flat, true);
             if (!ctx_node || ctx_node->op != GGML_OP_MUL_MAT || !ctx_node->src[0] || !ctx_node->src[1]) return false;
-            const ggml_tensor* sm = ca_strip_views(ctx_node->src[1], true);
+            // GGML mul_mat(V^T, softmax): src[1] must be SOFT_MAX, src[0] must be transposed V
+            const ggml_tensor* sm = ca_unwrap_cont_identity(ctx_node->src[1]);
             const ggml_tensor* v_src = ctx_node->src[0];
-            if (!sm || sm->op != GGML_OP_SOFT_MAX) {
-                sm = ca_strip_views(ctx_node->src[0], true);
-                v_src = ctx_node->src[1];
-            }
             if (!sm || sm->op != GGML_OP_SOFT_MAX || !sm->src[0] || !sm->src[1]) return false;
-            ly.attn_scale = ca_op_f32(sm, 0);
-            const ggml_tensor* mask_leaf = ca_strip_views(sm->src[1], true);
-            if (!ca_is_leaf(mask_leaf) || mask_leaf->type != GGML_TYPE_F32 ||
-                mask_leaf->ne[1] != static_cast<int64_t>(S) || mask_leaf->ne[2] != 1) {
+            if (sm->src[2] != nullptr) return false;
+            const float sm_scale = ca_op_f32(sm, 0);
+            const float sm_max_bias = ca_op_f32(sm, 1);
+            if (!std::isfinite(sm_scale) || !std::isfinite(sm_max_bias) || sm_max_bias != 0.0f) {
+                return false;
+            }
+            ly.attn_scale = sm_scale;
+            ly.attn_max_bias = sm_max_bias;
+            const ggml_tensor* mask_leaf = ca_unwrap_cont_identity(sm->src[1]);
+            if (!ca_is_leaf(mask_leaf) || mask_leaf->type != GGML_TYPE_F32 || !ggml_is_contiguous(mask_leaf) ||
+                mask_leaf->ne[1] != static_cast<int64_t>(S) || mask_leaf->ne[2] != 1 || mask_leaf->ne[3] != 1) {
                 return false;
             }
             const uint32_t S_kv = static_cast<uint32_t>(mask_leaf->ne[0]);
@@ -12438,22 +12970,36 @@ bool match_cache_aware_conformer_graph(const ggml_cgraph* cgraph, MatchedCacheAw
                 return false;
             }
 
-            const ggml_tensor* scores = ca_strip_views(sm->src[0], true);
+            const ggml_tensor* scores = ca_unwrap_cont_identity(sm->src[0]);
             if (!scores || scores->op != GGML_OP_ADD || !scores->src[0] || !scores->src[1]) return false;
+            if (scores->ne[0] != static_cast<int64_t>(S_kv) || scores->ne[1] != static_cast<int64_t>(S) ||
+                scores->ne[2] <= 0 || scores->ne[3] != 1) {
+                return false;
+            }
+            const uint32_t n_heads = static_cast<uint32_t>(scores->ne[2]);
+            if (n_heads == 0 || (H % n_heads) != 0) return false;
+            const uint32_t head_dim = H / n_heads;
+            if ((head_dim % 8u) != 0) return false;
+            if (ctx_node->ne[0] != static_cast<int64_t>(head_dim) ||
+                ctx_node->ne[1] != static_cast<int64_t>(S) ||
+                ctx_node->ne[2] != static_cast<int64_t>(n_heads) || ctx_node->ne[3] != 1) {
+                return false;
+            }
+
             const ggml_tensor* ac_mm = nullptr;
             const ggml_tensor* bd_mm = nullptr;
-            if (ca_trace_bd_mm(scores->src[1], S, S_kv, bd_mm)) {
-                ac_mm = ca_strip_views(scores->src[0], true);
-            } else if (ca_trace_bd_mm(scores->src[0], S, S_kv, bd_mm)) {
-                ac_mm = ca_strip_views(scores->src[1], true);
+            if (ca_trace_bd_mm(scores->src[1], S, S_kv, n_heads, bd_mm)) {
+                ac_mm = ca_unwrap_cont_identity(scores->src[0]);
+            } else if (ca_trace_bd_mm(scores->src[0], S, S_kv, n_heads, bd_mm)) {
+                ac_mm = ca_unwrap_cont_identity(scores->src[1]);
             } else {
                 return false;
             }
             if (!ac_mm || ac_mm->op != GGML_OP_MUL_MAT || !ac_mm->src[0] || !ac_mm->src[1]) return false;
-            const uint32_t n_heads = static_cast<uint32_t>(ac_mm->ne[2]);
-            if (n_heads == 0 || (H % n_heads) != 0) return false;
-            const uint32_t head_dim = H / n_heads;
-            if ((head_dim % 8u) != 0) return false;
+            if (ac_mm->ne[0] != static_cast<int64_t>(S_kv) || ac_mm->ne[1] != static_cast<int64_t>(S) ||
+                ac_mm->ne[2] != static_cast<int64_t>(n_heads) || ac_mm->ne[3] != 1) {
+                return false;
+            }
             if (out.n_heads == 0) {
                 out.n_heads = n_heads;
                 out.head_dim = head_dim;
@@ -12463,7 +13009,7 @@ bool match_cache_aware_conformer_graph(const ggml_cgraph* cgraph, MatchedCacheAw
 
             auto extract_q_bias = [&](const ggml_tensor* t, const ggml_tensor*& out_qh,
                                       CaBiasSpec& out_pb) -> bool {
-                const ggml_tensor* u = ca_strip_views(t, true);
+                const ggml_tensor* u = ca_unwrap_cont_identity(t);
                 if (!u || u->op != GGML_OP_ADD || !u->src[0] || !u->src[1]) return false;
                 CaBiasSpec pb;
                 if (ca_extract_pos_bias(u->src[1], head_dim, S, n_heads, pb)) {
@@ -12497,42 +13043,50 @@ bool match_cache_aware_conformer_graph(const ggml_cgraph* cgraph, MatchedCacheAw
                 return false;
             }
 
-            const ggml_tensor* p_leaf = ca_strip_views(p_h, true);
-            if (!ca_is_leaf(p_leaf) || p_leaf->type != GGML_TYPE_F32 ||
+            const ggml_tensor* p_leaf = ca_strip_layout_ops_zero_off(p_h, true);
+            if (!ca_is_leaf(p_leaf) || p_leaf->type != GGML_TYPE_F32 || !ggml_is_contiguous(p_leaf) ||
                 p_leaf->ne[0] != static_cast<int64_t>(H) ||
-                p_leaf->ne[1] != static_cast<int64_t>(2u * S_kv - 1u)) {
+                p_leaf->ne[1] != static_cast<int64_t>(2u * S_kv - 1u) ||
+                p_leaf->ne[2] != 1 || p_leaf->ne[3] != 1) {
                 return false;
             }
             ly.projected_pos_emb = p_leaf;
 
             // Unwrap optional streaming KV cache concat: CONCAT(dim=1, cache_leaf, cur_heads)
-            const ggml_tensor* k_stripped = ca_strip_views(k_h, true);
-            const ggml_tensor* v_stripped = ca_strip_views(v_src, true);
+            const ggml_tensor* k_stripped = ca_strip_layout_ops_zero_off(k_h, true);
+            const ggml_tensor* v_stripped = ca_strip_layout_ops_zero_off(v_src, true);
             if (out.S_prefix > 0) {
                 if (!k_stripped || k_stripped->op != GGML_OP_CONCAT || ca_op_i32(k_stripped, 0) != 1 ||
-                    !v_stripped || v_stripped->op != GGML_OP_CONCAT || ca_op_i32(v_stripped, 0) != 1) {
+                    !k_stripped->src[0] || !k_stripped->src[1] ||
+                    !v_stripped || v_stripped->op != GGML_OP_CONCAT || ca_op_i32(v_stripped, 0) != 1 ||
+                    !v_stripped->src[0] || !v_stripped->src[1]) {
                     return false;
                 }
-                const ggml_tensor* kc = ca_strip_views(k_stripped->src[0], true);
-                const ggml_tensor* vc = ca_strip_views(v_stripped->src[0], true);
+                const ggml_tensor* kc = ca_unwrap_cont_identity(k_stripped->src[0]);
+                const ggml_tensor* vc = ca_unwrap_cont_identity(v_stripped->src[0]);
                 if (!ca_is_leaf(kc) || !ca_is_leaf(vc) ||
                     kc->type != GGML_TYPE_F32 || vc->type != GGML_TYPE_F32 ||
+                    !ggml_is_contiguous(kc) || !ggml_is_contiguous(vc) ||
                     kc->ne[0] != static_cast<int64_t>(head_dim) ||
                     kc->ne[1] != static_cast<int64_t>(out.S_prefix) ||
-                    kc->ne[2] != static_cast<int64_t>(n_heads) ||
+                    kc->ne[2] != static_cast<int64_t>(n_heads) || kc->ne[3] != 1 ||
                     vc->ne[0] != static_cast<int64_t>(head_dim) ||
                     vc->ne[1] != static_cast<int64_t>(out.S_prefix) ||
-                    vc->ne[2] != static_cast<int64_t>(n_heads)) {
+                    vc->ne[2] != static_cast<int64_t>(n_heads) || vc->ne[3] != 1) {
                     return false;
                 }
                 ly.k_cache_in = kc;
                 ly.v_cache_in = vc;
-                k_stripped = ca_strip_views(k_stripped->src[1], true);
-                v_stripped = ca_strip_views(v_stripped->src[1], true);
+                ly.k_concat_node = k_stripped;
+                ly.v_concat_node = v_stripped;
+                ly.k_cur_node = k_stripped->src[1];
+                ly.v_cur_node = v_stripped->src[1];
+                k_stripped = ca_strip_layout_ops_zero_off(k_stripped->src[1], true);
+                v_stripped = ca_strip_layout_ops_zero_off(v_stripped->src[1], true);
             }
 
-            const ggml_tensor* q_base = ca_strip_views(q_u, true);
-            const ggml_tensor* qv_base = ca_strip_views(q_v, true);
+            const ggml_tensor* q_base = ca_strip_layout_ops_zero_off(q_u, true);
+            const ggml_tensor* qv_base = ca_strip_layout_ops_zero_off(q_v, true);
             if (!q_base || q_base != qv_base) return false;
             const ggml_tensor* q_ln = nullptr;
             const ggml_tensor* k_ln = nullptr;
@@ -12589,7 +13143,7 @@ bool match_cache_aware_conformer_graph(const ggml_cgraph* cgraph, MatchedCacheAw
     // 3. Match Pre-Encoder Linear + 2D Causal Subsampling Stem
     const ggml_tensor* stem_flat = nullptr;
     if (!ca_match_linear(cursor, stem_flat, out.pre_enc_w, out.pre_enc_b)) return false;
-    const ggml_tensor* stem_cur = ca_strip_views(stem_flat, true);
+    const ggml_tensor* stem_cur = ca_strip_layout_ops_zero_off(stem_flat, true);
 
     std::vector<CaStemStage> rev_stem;
     while (stem_cur && !ca_is_leaf(stem_cur)) {
@@ -12625,12 +13179,16 @@ bool match_cache_aware_conformer_graph(const ggml_cgraph* cgraph, MatchedCacheAw
             st.is_dw = true;
             st.weight = ca_strip_identity_reshape(p->src[0]);
             conv_in = p->src[1];
-            st.sw = static_cast<uint32_t>(ca_op_i32(p, 0));
-            st.sh = static_cast<uint32_t>(ca_op_i32(p, 1));
-            const uint32_t pw = static_cast<uint32_t>(ca_op_i32(p, 2));
-            const uint32_t ph = static_cast<uint32_t>(ca_op_i32(p, 3));
-            st.dw = static_cast<uint32_t>(ca_op_i32(p, 4));
-            st.dh = static_cast<uint32_t>(ca_op_i32(p, 5));
+            const int32_t s0 = ca_op_i32(p, 0), s1 = ca_op_i32(p, 1);
+            const int32_t p0 = ca_op_i32(p, 2), p1 = ca_op_i32(p, 3);
+            const int32_t d0 = ca_op_i32(p, 4), d1 = ca_op_i32(p, 5);
+            if (s0 <= 0 || s1 <= 0 || p0 < 0 || p1 < 0 || d0 <= 0 || d1 <= 0) return false;
+            st.sw = static_cast<uint32_t>(s0);
+            st.sh = static_cast<uint32_t>(s1);
+            const uint32_t pw = static_cast<uint32_t>(p0);
+            const uint32_t ph = static_cast<uint32_t>(p1);
+            st.dw = static_cast<uint32_t>(d0);
+            st.dh = static_cast<uint32_t>(d1);
             st.pad_left = pw;
             st.pad_right = pw;
             st.pad_top = ph;
@@ -12657,6 +13215,7 @@ bool match_cache_aware_conformer_graph(const ggml_cgraph* cgraph, MatchedCacheAw
             st.out_w = static_cast<uint32_t>(p->ne[0]);
             st.out_h = static_cast<uint32_t>(p->ne[1]);
             if (st.kw == 1u && st.kh == 1u && st.sw == 1u && st.sh == 1u && pw == 0u && ph == 0u &&
+                st.dw == 1u && st.dh == 1u &&
                 (st.in_c % 16u) == 0 && (st.out_c % 16u) == 0) {
                 st.is_pw1x1 = true;
             }
@@ -12668,31 +13227,54 @@ bool match_cache_aware_conformer_graph(const ggml_cgraph* cgraph, MatchedCacheAw
         if (!st.is_pw1x1) {
             if (prev->op == GGML_OP_PAD && prev->src[0]) {
                 if (out.is_streaming) return false;
-                st.pad_left += static_cast<uint32_t>(ca_op_i32(prev, 0));
-                st.pad_right += static_cast<uint32_t>(ca_op_i32(prev, 1));
-                st.pad_top += static_cast<uint32_t>(ca_op_i32(prev, 2));
-                st.pad_bottom += static_cast<uint32_t>(ca_op_i32(prev, 3));
+                const int32_t lp0 = ca_op_i32(prev, 0), rp0 = ca_op_i32(prev, 1);
+                const int32_t lp1 = ca_op_i32(prev, 2), rp1 = ca_op_i32(prev, 3);
+                if (lp0 < 0 || rp0 < 0 || lp1 < 0 || rp1 < 0 ||
+                    ca_op_i32(prev, 4) != 0 || ca_op_i32(prev, 5) != 0 ||
+                    ca_op_i32(prev, 6) != 0 || ca_op_i32(prev, 7) != 0) {
+                    return false;
+                }
+                st.pad_left += static_cast<uint32_t>(lp0);
+                st.pad_right += static_cast<uint32_t>(rp0);
+                st.pad_top += static_cast<uint32_t>(lp1);
+                st.pad_bottom += static_cast<uint32_t>(rp1);
                 prev = ca_strip_reshape(prev->src[0]);
             } else if (prev->op == GGML_OP_CONCAT && prev->src[0] && prev->src[1] && ca_op_i32(prev, 0) == 1) {
                 if (!out.is_streaming) return false;
+                if (st.pad_left != 0 || st.pad_right != 0 || st.pad_top != 0 || st.pad_bottom != 0) {
+                    return false;
+                }
                 const ggml_tensor* inner = prev;
                 if (ca_is_zero_prefix_node(prev->src[0])) {
+                    if (prev->src[0]->ne[1] != 1) return false;
                     st.has_zero_time_prefix = true;
+                    st.sub_outer_concat_node = prev;
                     inner = ca_strip_reshape(prev->src[1]);
                 }
                 if (!inner || inner->op != GGML_OP_CONCAT || ca_op_i32(inner, 0) != 1 ||
                     !inner->src[0] || !inner->src[1]) {
                     return false;
                 }
-                const ggml_tensor* sc = ca_strip_views(inner->src[0], true);
+                const ggml_tensor* sc = ca_unwrap_cont_identity(inner->src[0]);
                 const ggml_tensor* pf = ca_strip_reshape(inner->src[1]);
-                if (!ca_is_leaf(sc) || sc->type != GGML_TYPE_F32 || sc->ne[1] != 1 ||
+                if (!ca_is_leaf(sc) || sc->type != GGML_TYPE_F32 || !ggml_is_contiguous(sc) || sc->ne[1] != 1 ||
                     !pf || pf->op != GGML_OP_PAD || !pf->src[0] ||
-                    ca_op_i32(pf, 2) != 0 || ca_op_i32(pf, 3) != 0) {
+                    ca_op_i32(pf, 0) < 0 || ca_op_i32(pf, 1) < 0 ||
+                    ca_op_i32(pf, 2) != 0 || ca_op_i32(pf, 3) != 0 ||
+                    ca_op_i32(pf, 4) != 0 || ca_op_i32(pf, 5) != 0 ||
+                    ca_op_i32(pf, 6) != 0 || ca_op_i32(pf, 7) != 0) {
+                    return false;
+                }
+                if (sc->ne[0] != pf->ne[0] || sc->ne[2] != pf->ne[2] || sc->ne[3] != 1 || pf->ne[3] != 1) {
+                    return false;
+                }
+                if (st.has_zero_time_prefix &&
+                    (prev->src[0]->ne[0] != pf->ne[0] || prev->src[0]->ne[2] != pf->ne[2] || prev->src[0]->ne[3] != 1)) {
                     return false;
                 }
                 st.sub_cache_in = sc;
                 st.pad_freq_node = pf;
+                st.sub_concat_node = inner;
                 st.pad_left = static_cast<uint32_t>(ca_op_i32(pf, 0));
                 st.pad_right = static_cast<uint32_t>(ca_op_i32(pf, 1));
                 prev = ca_strip_reshape(pf->src[0]);
@@ -12705,7 +13287,7 @@ bool match_cache_aware_conformer_graph(const ggml_cgraph* cgraph, MatchedCacheAw
         stem_cur = prev;
     }
     if (rev_stem.empty() || !ca_is_leaf(stem_cur) || stem_cur->type != GGML_TYPE_F32 ||
-        stem_cur->ne[2] != 1 || stem_cur->ne[3] != 1) {
+        !ggml_is_contiguous(stem_cur) || stem_cur->ne[2] != 1 || stem_cur->ne[3] != 1) {
         return false;
     }
     out.input = stem_cur;
@@ -12725,7 +13307,7 @@ bool match_cache_aware_conformer_graph(const ggml_cgraph* cgraph, MatchedCacheAw
         }
     }
 
-    // 4. In streaming mode, bind all next_*_cache output nodes in cgraph
+    // 4. In streaming mode, bind and strictly prove tail-slice equivalence for all next_*_cache outputs
     if (out.is_streaming) {
         size_t unmatched_outputs = 0;
         for (int ni = 0; ni < n_nodes; ++ni) {
@@ -12735,8 +13317,11 @@ bool match_cache_aware_conformer_graph(const ggml_cgraph* cgraph, MatchedCacheAw
             bool matched = false;
             for (auto& st : out.stem_stages) {
                 if (!st.is_pw1x1 && !st.sub_cache_out &&
-                    ggml_nelements(nd) == ggml_nelements(st.sub_cache_in) &&
-                    ca_node_reaches(nd, st.pad_freq_node, 6)) {
+                    ca_verify_tail_cache_output(nd, st.sub_cache_in, st.pad_freq_node,
+                                                st.sub_concat_node, st.sub_outer_concat_node,
+                                                /*slice_axis=*/1,
+                                                static_cast<int64_t>(st.in_h),
+                                                /*cache_len=*/1)) {
                     st.sub_cache_out = nd;
                     matched = true;
                     break;
@@ -12744,20 +13329,32 @@ bool match_cache_aware_conformer_graph(const ggml_cgraph* cgraph, MatchedCacheAw
             }
             if (!matched) {
                 for (auto& ly : out.layers) {
-                    if (!ly.k_cache_out && ggml_nelements(nd) == ggml_nelements(ly.k_cache_in) &&
-                        ca_node_reaches(nd, ly.k_cache_in, 6)) {
+                    if (!ly.k_cache_out &&
+                        ca_verify_tail_cache_output(nd, ly.k_cache_in, ly.k_cur_node,
+                                                    ly.k_concat_node, nullptr,
+                                                    /*slice_axis=*/1,
+                                                    static_cast<int64_t>(S),
+                                                    static_cast<int64_t>(out.S_prefix))) {
                         ly.k_cache_out = nd;
                         matched = true;
                         break;
                     }
-                    if (!ly.v_cache_out && ggml_nelements(nd) == ggml_nelements(ly.v_cache_in) &&
-                        ca_node_reaches(nd, ly.v_cache_in, 6)) {
+                    if (!ly.v_cache_out &&
+                        ca_verify_tail_cache_output(nd, ly.v_cache_in, ly.v_cur_node,
+                                                    ly.v_concat_node, nullptr,
+                                                    /*slice_axis=*/1,
+                                                    static_cast<int64_t>(S),
+                                                    static_cast<int64_t>(out.S_prefix))) {
                         ly.v_cache_out = nd;
                         matched = true;
                         break;
                     }
-                    if (!ly.conv_cache_out && ggml_nelements(nd) == ggml_nelements(ly.conv_cache_in) &&
-                        ca_node_reaches(nd, ly.conv_cache_in, 8)) {
+                    if (!ly.conv_cache_out &&
+                        ca_verify_tail_cache_output(nd, ly.conv_cache_in, ly.conv_cur_node,
+                                                    ly.conv_concat_node, nullptr,
+                                                    /*slice_axis=*/0,
+                                                    static_cast<int64_t>(S),
+                                                    static_cast<int64_t>(ly.conv_pad_left))) {
                         ly.conv_cache_out = nd;
                         matched = true;
                         break;
@@ -12955,36 +13552,119 @@ bool try_execute_audio_cache_aware_conformer(BackendContext& ctx, ggml_cgraph* c
     if (!keys_ok) return false;
 
     constexpr uint8_t kTagStreamState = 11u;
-    uint64_t pkey = g.structural_hash;
-    pkey = ca_hash_static_keys(pkey, static_keys);
-    pkey = mix_hash(pkey, wbuf->base_addr);
-    pkey = mix_hash(pkey, (static_cast<uint64_t>(rt->num_cores()) << 8) | rt->core_start());
-    pkey = mix_hash(pkey, sbuf->offset_of(g.input));
-    pkey = mix_hash(pkey, sbuf->offset_of(g.prompt));
-    pkey = mix_hash(pkey, sbuf->offset_of(g.output));
+    CacheAwareConfPlanDesc desc;
+    desc.num_cores = rt->num_cores();
+    desc.core_start = rt->core_start();
+    desc.wbuf_base_addr = wbuf->base_addr;
+    desc.is_streaming = g.is_streaming;
+    desc.first_chunk = g.first_chunk;
+    desc.has_keep_mask = (g.keep_mask != nullptr);
+    desc.has_pre_enc_b = static_cast<bool>(g.pre_enc_b);
+    desc.has_prompt_l1_b = static_cast<bool>(g.prompt_l1_b);
+    desc.has_prompt_l2_b = static_cast<bool>(g.prompt_l2_b);
+    desc.has_out_proj_b = static_cast<bool>(g.out_proj_b);
+    desc.in_frames = g.in_frames;
+    desc.in_feat = g.in_feat;
+    desc.S = g.S;
+    desc.S_kv = g.S_kv;
+    desc.S_prefix = g.S_prefix;
+    desc.H = g.H;
+    desc.n_heads = g.n_heads;
+    desc.head_dim = g.head_dim;
+    desc.prompt_dim = g.prompt_dim;
+    desc.prompt_mid = g.prompt_mid;
+    desc.out_dim = g.out_dim;
+    desc.off_input = sbuf->offset_of(g.input);
+    desc.off_prompt = sbuf->offset_of(g.prompt);
+    desc.off_output = sbuf->offset_of(g.output);
+    desc.stem_stages.reserve(g.stem_stages.size());
     for (const auto& st : g.stem_stages) {
+        CaStemStageDesc sd;
+        sd.is_dw = st.is_dw;
+        sd.is_pw1x1 = st.is_pw1x1;
+        sd.has_relu = st.has_relu;
+        sd.has_zero_time_prefix = st.has_zero_time_prefix;
+        sd.has_bias = static_cast<bool>(st.bias);
+        sd.has_time_mask = (st.time_mask != nullptr);
+        sd.in_h = st.in_h;
+        sd.in_w = st.in_w;
+        sd.in_c = st.in_c;
+        sd.out_h = st.out_h;
+        sd.out_w = st.out_w;
+        sd.out_c = st.out_c;
+        sd.kh = st.kh;
+        sd.kw = st.kw;
+        sd.sh = st.sh;
+        sd.sw = st.sw;
+        sd.dh = st.dh;
+        sd.dw = st.dw;
+        sd.pad_top = st.pad_top;
+        sd.pad_bottom = st.pad_bottom;
+        sd.pad_left = st.pad_left;
+        sd.pad_right = st.pad_right;
         if (g.is_streaming && !st.is_pw1x1) {
-            pkey = mix_hash(pkey, sbuf->offset_of(st.sub_cache_in));
-            pkey = mix_hash(pkey, sbuf->offset_of(st.sub_cache_out));
+            sd.off_sub_cache_in = sbuf->offset_of(st.sub_cache_in);
+            sd.off_sub_cache_out = sbuf->offset_of(st.sub_cache_out);
         }
+        desc.stem_stages.push_back(sd);
     }
+    desc.layers.reserve(g.layers.size());
     for (const auto& ly : g.layers) {
-        pkey = mix_hash(pkey, sbuf->offset_of(ly.projected_pos_emb));
+        CaConfLayerDesc ld;
+        ld.ffn1_norm_eps_bits = ca_f32_bits(ly.ffn1.norm_eps);
+        ld.ffn1_ffn_size = ly.ffn1.ffn_size;
+        ld.ffn1_res_scale_bits = ca_f32_bits(ly.ffn1.res_scale);
+        ld.ffn1_has_norm_b = static_cast<bool>(ly.ffn1.norm_b);
+        ld.ffn1_has_fc1_b = static_cast<bool>(ly.ffn1.fc1_b);
+        ld.ffn1_has_fc2_b = static_cast<bool>(ly.ffn1.fc2_b);
+        ld.attn_norm_eps_bits = ca_f32_bits(ly.attn_norm_eps);
+        ld.attn_scale_bits = ca_f32_bits(ly.attn_scale);
+        ld.attn_max_bias_bits = ca_f32_bits(ly.attn_max_bias);
+        ld.attn_has_norm_b = static_cast<bool>(ly.attn_norm_b);
+        ld.attn_has_q_b = static_cast<bool>(ly.q_b);
+        ld.attn_has_k_b = static_cast<bool>(ly.k_b);
+        ld.attn_has_v_b = static_cast<bool>(ly.v_b);
+        ld.attn_has_o_b = static_cast<bool>(ly.o_b);
+        ld.attn_has_pos_bias = (static_cast<bool>(ly.pos_bias_u) && static_cast<bool>(ly.pos_bias_v));
+        ld.off_projected_pos_emb = sbuf->offset_of(ly.projected_pos_emb);
         if (g.is_streaming) {
-            pkey = mix_hash(pkey, sbuf->offset_of(ly.k_cache_in));
-            pkey = mix_hash(pkey, sbuf->offset_of(ly.v_cache_in));
-            pkey = mix_hash(pkey, sbuf->offset_of(ly.conv_cache_in));
-            pkey = mix_hash(pkey, sbuf->offset_of(ly.k_cache_out));
-            pkey = mix_hash(pkey, sbuf->offset_of(ly.v_cache_out));
-            pkey = mix_hash(pkey, sbuf->offset_of(ly.conv_cache_out));
+            ld.off_k_cache_in = sbuf->offset_of(ly.k_cache_in);
+            ld.off_v_cache_in = sbuf->offset_of(ly.v_cache_in);
+            ld.off_k_cache_out = sbuf->offset_of(ly.k_cache_out);
+            ld.off_v_cache_out = sbuf->offset_of(ly.v_cache_out);
+            ld.off_conv_cache_in = sbuf->offset_of(ly.conv_cache_in);
+            ld.off_conv_cache_out = sbuf->offset_of(ly.conv_cache_out);
         }
+        ld.conv_norm_eps_bits = ca_f32_bits(ly.conv_norm_eps);
+        ld.conv_post_ln_eps_bits = ca_f32_bits(ly.conv_post_ln_eps);
+        ld.conv_kernel = ly.conv_kernel;
+        ld.conv_pad_left = ly.conv_pad_left;
+        ld.conv_pad_right = ly.conv_pad_right;
+        ld.conv_stride = ly.conv_stride;
+        ld.conv_dilation = ly.conv_dilation;
+        ld.conv_has_norm_b = static_cast<bool>(ly.conv_norm_b);
+        ld.conv_has_pw1_b = static_cast<bool>(ly.conv_pw1_b);
+        ld.conv_has_dw_b = static_cast<bool>(ly.conv_dw_b);
+        ld.conv_has_post_ln_b = static_cast<bool>(ly.conv_post_ln_b);
+        ld.conv_has_pw2_b = static_cast<bool>(ly.conv_pw2_b);
+        ld.ffn2_norm_eps_bits = ca_f32_bits(ly.ffn2.norm_eps);
+        ld.ffn2_ffn_size = ly.ffn2.ffn_size;
+        ld.ffn2_res_scale_bits = ca_f32_bits(ly.ffn2.res_scale);
+        ld.ffn2_has_norm_b = static_cast<bool>(ly.ffn2.norm_b);
+        ld.ffn2_has_fc1_b = static_cast<bool>(ly.ffn2.fc1_b);
+        ld.ffn2_has_fc2_b = static_cast<bool>(ly.ffn2.fc2_b);
+        ld.out_norm_eps_bits = ca_f32_bits(ly.out_norm_eps);
+        ld.out_has_norm_b = static_cast<bool>(ly.out_norm_b);
+        desc.layers.push_back(ld);
     }
+    desc.static_tensors = static_keys;
+    const uint64_t pkey = ca_hash_conf_plan_desc(desc);
 
     auto& extras = get_ca_extras_state(ctx);
     std::lock_guard<std::mutex> elk(extras.mu);
     ca_evict_stale_plans_locked(rt, extras.conf_plans, extras.conf_lru);
     auto it = extras.conf_plans.find(pkey);
-    if (it != extras.conf_plans.end() && it->second.static_tensors != static_keys) {
+    if (it != extras.conf_plans.end() && !(it->second.desc == desc)) {
         rt->sync_if_inflight();
         extras.conf_plans.erase(it);
         extras.conf_lru.erase(std::remove(extras.conf_lru.begin(), extras.conf_lru.end(), pkey),
@@ -13000,6 +13680,7 @@ bool try_execute_audio_cache_aware_conformer(BackendContext& ctx, ggml_cgraph* c
 
         CacheAwareConfPlan plan;
         plan.key = pkey;
+        plan.desc = std::move(desc);
         plan.num_cores = rt->num_cores();
         plan.core_start = rt->core_start();
         plan.S = g.S;
@@ -13771,6 +14452,7 @@ bool try_execute_audio_cache_aware_conformer(BackendContext& ctx, ggml_cgraph* c
                 ac.n_heads = g.n_heads;
                 ac.head_dim = g.head_dim;
                 ac.attn_scale = ly.attn_scale;
+                ac.has_explicit_attn_scale = true;
                 ac.q_row_stride = g.H;
                 ac.k_row_stride = g.H;
                 ac.v_row_stride = g.H;
@@ -14220,17 +14902,27 @@ bool try_execute_audio_rnnt_joint(BackendContext& ctx, ggml_cgraph* cgraph, ggml
     if (!wbuf || !wbuf->ion.valid()) return false;
 
     const uint32_t N_pad = align_up_u32(N, 16u);
+    RnntJointPlanDesc desc;
+    desc.num_cores = rt->num_cores();
+    desc.core_start = rt->core_start();
+    desc.wbuf_base_addr = wbuf->base_addr;
+    desc.K = K;
+    desc.N = N;
+    desc.N_pad = N_pad;
+    desc.has_bias = static_cast<bool>(b_spec);
+    desc.static_tensors = static_keys;
     uint64_t pkey = 0x9e3779b97f4a7c15ULL;
     pkey = ca_hash_static_keys(pkey, static_keys);
     pkey = mix_hash(pkey, wbuf->base_addr);
     pkey = mix_hash(pkey, (static_cast<uint64_t>(K) << 32) | N_pad);
+    pkey = mix_hash(pkey, (static_cast<uint64_t>(N) << 1) | static_cast<uint64_t>(desc.has_bias));
     pkey = mix_hash(pkey, (static_cast<uint64_t>(rt->num_cores()) << 8) | rt->core_start());
 
     auto& extras = get_ca_extras_state(ctx);
     std::lock_guard<std::mutex> elk(extras.mu);
     ca_evict_stale_plans_locked(rt, extras.joint_plans, extras.joint_lru);
     auto it = extras.joint_plans.find(pkey);
-    if (it != extras.joint_plans.end() && it->second.static_tensors != static_keys) {
+    if (it != extras.joint_plans.end() && !(it->second.desc == desc)) {
         rt->sync_if_inflight();
         extras.joint_plans.erase(it);
         extras.joint_lru.erase(std::remove(extras.joint_lru.begin(), extras.joint_lru.end(), pkey),
@@ -14245,6 +14937,7 @@ bool try_execute_audio_rnnt_joint(BackendContext& ctx, ggml_cgraph* cgraph, ggml
         }
         RnntJointPlan plan;
         plan.key = pkey;
+        plan.desc = std::move(desc);
         plan.K = K;
         plan.N = N;
         plan.N_pad = N_pad;
@@ -14703,10 +15396,23 @@ bool try_execute_audio_rnnt_predictor_joint(BackendContext& ctx, ggml_cgraph* cg
     if (!keys_ok) return false;
 
     const uint32_t V_pad = align_up_u32(V, 16u);
+    RnntPredJointPlanDesc desc;
+    desc.num_cores = rt->num_cores();
+    desc.core_start = rt->core_start();
+    desc.wbuf_base_addr = wbuf->base_addr;
+    desc.D = D;
+    desc.V = V;
+    desc.V_pad = V_pad;
+    desc.n_layers = static_cast<uint32_t>(layers.size());
+    desc.has_dec_proj_b = static_cast<bool>(dec_proj_b);
+    desc.has_joint_b = static_cast<bool>(joint_b);
+    desc.static_tensors = static_keys;
     uint64_t pkey = 0x243f6a8885a308d3ULL;
     pkey = ca_hash_static_keys(pkey, static_keys);
     pkey = mix_hash(pkey, wbuf->base_addr);
     pkey = mix_hash(pkey, (static_cast<uint64_t>(D) << 32) | V_pad);
+    pkey = mix_hash(pkey, (static_cast<uint64_t>(V) << 2) | (static_cast<uint64_t>(desc.has_dec_proj_b) << 1) |
+                              static_cast<uint64_t>(desc.has_joint_b));
     pkey = mix_hash(pkey, layers.size());
     pkey = mix_hash(pkey, (static_cast<uint64_t>(rt->num_cores()) << 8) | rt->core_start());
 
@@ -14714,7 +15420,7 @@ bool try_execute_audio_rnnt_predictor_joint(BackendContext& ctx, ggml_cgraph* cg
     std::lock_guard<std::mutex> elk(extras.mu);
     ca_evict_stale_plans_locked(rt, extras.pred_plans, extras.pred_lru);
     auto it = extras.pred_plans.find(pkey);
-    if (it != extras.pred_plans.end() && it->second.static_tensors != static_keys) {
+    if (it != extras.pred_plans.end() && !(it->second.desc == desc)) {
         rt->sync_if_inflight();
         extras.pred_plans.erase(it);
         extras.pred_lru.erase(std::remove(extras.pred_lru.begin(), extras.pred_lru.end(), pkey),
@@ -14729,6 +15435,7 @@ bool try_execute_audio_rnnt_predictor_joint(BackendContext& ctx, ggml_cgraph* cg
         }
         RnntPredJointPlan plan;
         plan.key = pkey;
+        plan.desc = std::move(desc);
         plan.D = D;
         plan.V = V;
         plan.V_pad = V_pad;

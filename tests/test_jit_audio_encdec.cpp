@@ -1943,6 +1943,108 @@ TEST_CASE(relpos_self_attn_g2_g3_multicore) {
     }
 }
 
+TEST_CASE(relpos_self_attn_explicit_zero_and_negative_scale) {
+    const uint32_t S = 8, n_heads = 2, head_dim = 64, H = n_heads * head_dim;
+    const auto sp = plan_relpos_self_attn_scratch(S, n_heads, head_dim, S);
+    const std::vector<float> q_f(S * H, 0.25f);
+    std::vector<float> k_f(S * H, 0.5f);
+    std::vector<float> v_f(S * H, 0.03125f);
+    for (uint32_t t = 0; t < 2u; ++t) {
+        std::fill_n(k_f.begin() + static_cast<size_t>(t) * H, H, -0.25f);
+        std::fill_n(v_f.begin() + static_cast<size_t>(t) * H, H, -0.25f);
+    }
+    const std::vector<float> p_f((2u * S - 1u) * H, 0.0f);
+    const std::vector<float> zero_bias(H, 0.0f);
+    auto q_bf = to_bf16(q_f), k_bf = to_bf16(k_f), v_bf = to_bf16(v_f), p_bf = to_bf16(p_f);
+
+    const uint64_t off_q = 0;
+    const uint64_t off_k = align_up(S * H * 2ULL, 4096ULL);
+    const uint64_t off_v = off_k + align_up(S * H * 2ULL, 4096ULL);
+    const uint64_t off_p = off_v + align_up(S * H * 2ULL, 4096ULL);
+    const uint64_t off_khm = off_p + align_up((2u * S - 1u) * H * 2ULL, 4096ULL);
+    const uint64_t off_vhm = off_khm + align_up(sp.kv_bytes, 4096ULL);
+    const uint64_t off_phm = off_vhm + align_up(sp.kv_bytes, 4096ULL);
+    const uint64_t off_out = off_phm + align_up(sp.p_bytes, 4096ULL);
+    const uint64_t act_tot = off_out + align_up(S * H * 2ULL, 4096ULL);
+    const uint64_t off_u = 0, off_vb = align_up(H * 4ULL, 256ULL);
+    const uint64_t w_tot = off_vb + align_up(H * 4ULL, 256ULL);
+    const uint64_t dyn_tot = align_up(static_cast<uint64_t>(S) * sp.s_pad * 4ULL, 4096ULL);
+
+    std::vector<float> mask2d(static_cast<size_t>(S) * sp.s_pad, -1e9f);
+    for (uint32_t i = 0; i < S; ++i) {
+        for (uint32_t j = 0; j < S; ++j) mask2d[static_cast<size_t>(i) * sp.s_pad + j] = 0.0f;
+    }
+
+    struct ScaleCase {
+        float cfg_scale;
+        bool explicit_scale;
+        float effective_scale;
+    };
+    const ScaleCase cases[] = {
+        {0.0f, true, 0.0f},
+        {-0.125f, true, -0.125f},
+        {0.125f, true, 0.125f},
+        {0.0f, false, 1.0f / std::sqrt(static_cast<float>(head_dim))},
+    };
+
+    for (const auto& tc : cases) {
+        MultiCoreCmdBuffer cmd(4u, 0u);
+        cmd.emit_all_cores_barrier(0x18u);
+        RelPosSelfAttnConfig cfg;
+        cfg.S = S; cfg.S_kv = S; cfg.n_heads = n_heads; cfg.head_dim = head_dim;
+        cfg.attn_scale = tc.cfg_scale;
+        cfg.has_explicit_attn_scale = tc.explicit_scale;
+        cfg.has_pos_bias = true; cfg.has_attn_mask_2d = true;
+        cfg.tag_act = 4; cfg.tag_p_rel = 4; cfg.tag_weights = 9; cfg.tag_dynamic = 10;
+        cfg.offset_q = off_q; cfg.offset_k = off_k; cfg.offset_v = off_v; cfg.offset_p_rel = off_p;
+        cfg.offset_k_hm = off_khm; cfg.offset_v_hm = off_vhm; cfg.offset_p_hm = off_phm;
+        cfg.offset_out = off_out; cfg.offset_pos_bias_u = off_u; cfg.offset_pos_bias_v = off_vb;
+        cfg.offset_key_mask = 0; cfg.emit_end_barrier = true; cfg.barrier_msg_id = 0x19u;
+        emit_relpos_self_attn_4core(cmd, cfg);
+        cmd.finalize();
+
+        ASSERT_TRUE(verify_cmd_buffer(cmd).ok);
+        IsaEmulator emu;
+        emu.alloc_region(4, act_tot, true, true);
+        emu.alloc_region(9, w_tot, false, true);
+        emu.alloc_region(10, dyn_tot, false, true);
+        emu.write_region(4, off_q, q_bf.data(), q_bf.size() * 2u);
+        emu.write_region(4, off_k, k_bf.data(), k_bf.size() * 2u);
+        emu.write_region(4, off_v, v_bf.data(), v_bf.size() * 2u);
+        emu.write_region(4, off_p, p_bf.data(), p_bf.size() * 2u);
+        emu.write_region(9, off_u, zero_bias.data(), zero_bias.size() * 4u);
+        emu.write_region(9, off_vb, zero_bias.data(), zero_bias.size() * 4u);
+        emu.write_region(10, 0, mask2d.data(), mask2d.size() * 4u);
+
+        ASSERT_TRUE(emu.execute(cmd, true).ok);
+        std::vector<uint16_t> got_bf(S * H);
+        emu.read_region(4, off_out, got_bf.data(), got_bf.size() * 2u);
+        const auto got_f = from_bf16(got_bf);
+
+        // Analytic reference: 2 keys have dot=-4, 6 keys have dot=+8
+        const double w_neg = 2.0 * std::exp(-4.0 * static_cast<double>(tc.effective_scale));
+        const double w_pos = 6.0 * std::exp(8.0 * static_cast<double>(tc.effective_scale));
+        const float expected = static_cast<float>((-0.25 * w_neg + 0.03125 * w_pos) / (w_neg + w_pos));
+        for (float v : got_f) {
+            ASSERT_TRUE(std::fabs(v - expected) < 0.01f);
+        }
+    }
+
+    // Non-finite explicit scale must be rejected
+    bool threw = false;
+    try {
+        MultiCoreCmdBuffer cmd(1u, 0u);
+        RelPosSelfAttnConfig bad;
+        bad.S = S; bad.S_kv = S; bad.n_heads = n_heads; bad.head_dim = head_dim;
+        bad.attn_scale = std::numeric_limits<float>::quiet_NaN();
+        bad.has_explicit_attn_scale = true;
+        emit_relpos_self_attn_4core(cmd, bad);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    ASSERT_TRUE(threw);
+}
+
 TEST_CASE(row_scale_mask_and_batched_transpose_g2_g3_multicore) {
     struct Topo { uint32_t nc; uint32_t cs; };
     const Topo topos[] = {{1, 0}, {2, 0}, {4, 0}};
