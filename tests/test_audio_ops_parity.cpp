@@ -1197,6 +1197,420 @@ int main(int argc, char** argv) {
         }
     });
 
+    // Regression: Cache-Aware RelPos Conformer whole-graph fusion semantics
+    // Covers prompt concat ordering, bitwise semantic plan keys (res_scale / norm_eps /
+    // attn_scale hot-switch in both directions), streaming 7-cache tail-slice equivalence
+    // and two-chunk carry-over, split-GLU view offset/gate validation, and explicit
+    // zero/negative softmax scale + non-zero max_bias handling.
+    s.test("Cache-Aware RelPos Conformer: prompt order, semantic plan keys, streaming caches, split-GLU, softmax scale/max_bias", [&]() {
+        constexpr int H = 128, S = 8, W = 8, Dp = 16, Nh = 2, D = H / Nh;
+
+        auto upload_t = [](Tensor t, const std::vector<float>& v) {
+            ASSERT_EQ(static_cast<size_t>(ggml_nelements(t)), v.size());
+            if (t->type == GGML_TYPE_F32) {
+                ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+            } else {
+                ASSERT_EQ(t->type, GGML_TYPE_F16);
+                std::vector<ggml_fp16_t> h(v.size());
+                ggml_fp32_to_fp16_row(v.data(), h.data(), v.size());
+                ggml_backend_tensor_set(t, h.data(), 0, ggml_nbytes(t));
+            }
+        };
+        auto verify_t = [](Tensor t, const std::vector<float>& want, float tol) {
+            ASSERT_EQ(t->type, GGML_TYPE_F32);
+            ASSERT_EQ(static_cast<size_t>(ggml_nelements(t)), want.size());
+            std::vector<float> got(want.size(), 0.0f);
+            ggml_backend_tensor_get(t, got.data(), 0, ggml_nbytes(t));
+            for (size_t i = 0; i < got.size(); ++i) {
+                ASSERT_TRUE(std::isfinite(got[i]));
+                ASSERT_TRUE(std::fabs(got[i] - want[i]) <= tol);
+            }
+        };
+
+        auto run_conformer_case = [&](const std::string& kind, bool stream, bool expect_fused) {
+            const bool long_cache = (kind == "cache_long" || kind == "cache_old");
+            const bool attn_case = (kind == "attn_hi" || kind == "attn_lo" || kind == "attn_lower" ||
+                                    kind == "attn_raise" || kind == "attn_zero" || kind == "attn_neg" ||
+                                    kind == "attn_max_bias");
+            const bool carry_case = (kind == "carry_plain" || kind == "carry_prefix");
+            const bool eps_case = (kind == "eps" || kind == "eps_high");
+            const bool gain_case = (kind == "gain" || kind == "reverse_gain" || kind == "positive" ||
+                                    kind == "negative" || eps_case);
+            const bool split_case = (kind == "glu_normal" || kind == "glu_reversed" || kind == "glu_overlap");
+            const bool traced = (kind.rfind("cache_", 0) == 0 || attn_case || carry_case);
+            const bool two_pass = (kind == "gain" || kind == "reverse_gain" || kind == "eps" ||
+                                   kind == "attn_lower" || kind == "attn_raise" || carry_case);
+            const int P = stream ? (long_cache ? 12 : 2) : 0;
+            const int KV = S + P;
+
+            ggml_backend_t be = init_cv_with_stats(s.dev);
+            ASSERT_TRUE(be != nullptr);
+
+            std::unique_ptr<ggml_context, decltype(&ggml_free)> wctx{
+                ggml_init({4u << 20, nullptr, true}), ggml_free};
+            ASSERT_TRUE(wctx);
+            std::vector<std::pair<Tensor, std::vector<float>>> stat;
+            std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> wbuf{
+                nullptr, ggml_backend_buffer_free};
+            std::vector<std::vector<float>> saved_caches(7);
+            bool skipped_unsupported = false;
+
+            for (int pass = 0; pass < 1 + static_cast<int>(two_pass); ++pass) {
+                std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx{
+                    ggml_init({8u << 20, nullptr, true}), ggml_free};
+                ASSERT_TRUE(ctx);
+                std::vector<std::pair<Tensor, std::vector<float>>> feeds;
+                size_t slot = 0;
+
+                auto tensor = [&](ggml_type ty, int a, int b = 1, int d = 1, int e = 1,
+                                  float val = 0.0f, bool ident = false, bool bimodal = false) -> Tensor {
+                    if (pass > 0) {
+                        Tensor t = stat.at(slot++).first;
+                        ASSERT_EQ(t->type, ty);
+                        return t;
+                    }
+                    Tensor t = ggml_new_tensor_4d(wctx.get(), ty, a, b, d, e);
+                    std::vector<float> data(static_cast<size_t>(a * b * d * e), val);
+                    if (ident) {
+                        for (int i = 0; i < b; ++i) data[static_cast<size_t>(i * a + i)] = 1.0f;
+                    }
+                    if (bimodal) {
+                        for (int i = 0; i < a; ++i) data[static_cast<size_t>(i)] = (i < a / 2) ? 1.0f : -1.0f;
+                    }
+                    stat.emplace_back(t, std::move(data));
+                    ++slot;
+                    return t;
+                };
+                auto feed = [&](int a, int b = 1, int d = 1, float val = 0.0f) -> Tensor {
+                    Tensor t = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, a, b, d);
+                    ggml_set_input(t);
+                    feeds.emplace_back(t, std::vector<float>(static_cast<size_t>(a * b * d), val));
+                    return t;
+                };
+                auto lin = [&](Tensor x, int n, bool ident = false, bool bimodal = false, float v = 0.0f) -> Tensor {
+                    Tensor weight = tensor(GGML_TYPE_F16, static_cast<int>(x->ne[0]), n, 1, 1, 0.0f, ident);
+                    Tensor bias = tensor(GGML_TYPE_F32, n, 1, 1, 1, v, false, bimodal);
+                    return ggml_add(ctx.get(), ggml_mul_mat(ctx.get(), weight, x), bias);
+                };
+                auto ln = [&](Tensor x, float bias = 0.0f, float eps = 1e-5f) -> Tensor {
+                    Tensor a = tensor(GGML_TYPE_F32, H, 1, 1, 1, 1.0f);
+                    Tensor b = tensor(GGML_TYPE_F32, H, 1, 1, 1, bias);
+                    return ggml_add(ctx.get(), ggml_mul(ctx.get(), ggml_norm(ctx.get(), x, eps), a), b);
+                };
+                auto ff = [&](Tensor x, bool special = false, float sc = 0.5f) -> Tensor {
+                    Tensor h = ggml_silu(ctx.get(), lin(ln(x), 2 * H));
+                    return ggml_add(ctx.get(), x, ggml_scale(ctx.get(), lin(h, H, false, special), sc));
+                };
+                auto heads = [&](Tensor x) -> Tensor {
+                    return ggml_permute(ctx.get(), ggml_reshape_3d(ctx.get(), x, D, Nh, x->ne[1]), 0, 2, 1, 3);
+                };
+
+                std::vector<Tensor> caches;
+                Tensor prompt = feed(Dp, S, 1, 0.75f);
+                Tensor input = feed(W, S + static_cast<int>(stream));
+                if (kind == "cache_stem" || kind == "cache_stem_tail") {
+                    std::fill(feeds.back().second.begin(), feeds.back().second.begin() + W, -0.25f);
+                    std::fill(feeds.back().second.end() - W, feeds.back().second.end(), 0.5f);
+                }
+
+                const bool low_tau = (kind == "attn_lo") || (kind == "attn_lower" && pass == 1) ||
+                                     (kind == "attn_raise" && pass == 0);
+                const float tau = (kind == "attn_zero") ? 0.0f
+                                  : (kind == "attn_neg") ? -0.125f
+                                  : (low_tau ? 0.03125f : 0.125f);
+                const float max_bias = (kind == "attn_max_bias") ? 4.0f : 0.0f;
+                const float mask_val = (kind == "attn_max_bias") ? 2.0f : 0.0f;
+                Tensor mask = feed(KV, S);
+                if (mask_val != 0.0f) {
+                    for (int i = 0; i < S; ++i) {
+                        for (int j = 0; j < P; ++j) {
+                            feeds.back().second[static_cast<size_t>(i * KV + j)] = mask_val;
+                        }
+                    }
+                }
+
+                if (stream) {
+                    Tensor padded = ggml_pad_ext(ctx.get(), input, 1, 1, 0, 0, 0, 0, 0, 0);
+                    Tensor cache = feed(W + 2);
+                    if (carry_case && pass == 1) feeds.back().second = saved_caches[0];
+                    const size_t stem_off = (kind == "cache_stem") ? 0u : static_cast<size_t>(S) * padded->nb[1];
+                    caches.push_back(ggml_cont(ctx.get(), ggml_view_2d(ctx.get(), padded, W + 2, 1, padded->nb[1], stem_off)));
+                    input = ggml_concat(ctx.get(), cache, padded, 1);
+                }
+                Tensor stem = ggml_conv_2d_direct(ctx.get(), tensor(GGML_TYPE_F16, 3, 3, 1, 16),
+                                                  input, 1, 1, !stream, !stream, 1, 1);
+                stem = ggml_relu(ctx.get(), ggml_add(ctx.get(), stem, tensor(GGML_TYPE_F32, 1, 1, 16)));
+                Tensor flat = ggml_reshape_2d(ctx.get(), ggml_cont(ctx.get(), ggml_permute(ctx.get(), stem, 0, 2, 1, 3)), H, S);
+                Tensor x = lin(flat, H);
+
+                const bool negative = (kind == "negative") || (kind == "gain" && pass == 1) ||
+                                      (kind == "reverse_gain" && pass == 0);
+                const float ffn_scale = eps_case ? 0.015625f : (negative ? -0.5f : 0.5f);
+                const float out_eps = (kind == "eps_high" || (kind == "eps" && pass == 1)) ? 1e-3f : 1e-5f;
+                const float v_cur_val = (attn_case || carry_case) ? 0.03125f : (traced ? 0.25f : 0.0f);
+
+                for (int li = 0; li < 2; ++li) {
+                    x = ff(x);
+                    Tensor n = ln(x);
+                    Tensor q = heads(lin(n, H, false, false, attn_case ? 0.25f : 0.0f));
+                    Tensor k = heads(lin(n, H, false, false, traced ? 0.5f : 0.0f));
+                    Tensor v = heads(lin(n, H, false, false, v_cur_val));
+                    if (stream) {
+                        for (Tensor* z : {&k, &v}) {
+                            Tensor cache = feed(D, P, Nh, traced ? -0.25f : 0.0f);
+                            if (carry_case && pass == 1) {
+                                feeds.back().second = saved_caches[static_cast<size_t>(1 + 3 * li + (z == &v ? 1 : 0))];
+                            }
+                            Tensor current = *z;
+                            if (long_cache) {
+                                for (int h = 0; h < Nh; ++h) {
+                                    auto ptr = feeds.back().second.begin() + static_cast<size_t>(h * P * D);
+                                    std::fill(ptr, ptr + static_cast<size_t>((P - S) * D), -0.5f);
+                                }
+                            }
+                            *z = ggml_concat(ctx.get(), cache, *z, 1);
+                            const bool first_k = (li == 0 && z == &k);
+                            const bool first_v = (li == 0 && z == &v);
+                            const bool use_prefix = (first_k && kind == "cache_prefix") ||
+                                                    (first_v && kind == "cache_value") ||
+                                                    (first_v && kind == "carry_prefix" && pass == 0);
+                            const size_t start = use_prefix ? 0u : static_cast<size_t>(S) * (*z)->nb[1];
+                            Tensor next = ggml_cont(ctx.get(), ggml_view_3d(ctx.get(), *z, D, P, Nh, (*z)->nb[1], (*z)->nb[2], start));
+                            if (long_cache) {
+                                const size_t off = (kind == "cache_old" && first_k) ? 0u : static_cast<size_t>(S) * cache->nb[1];
+                                Tensor prefix = ggml_view_3d(ctx.get(), cache, D, P - S, Nh, cache->nb[1], cache->nb[2], off);
+                                next = ggml_concat(ctx.get(), prefix, current, 1);
+                            }
+                            if (first_k && kind == "cache_scale") next = ggml_scale(ctx.get(), next, 2.0f);
+                            caches.push_back(next);
+                        }
+                    }
+                    Tensor qu = ggml_add(ctx.get(), q, tensor(GGML_TYPE_F32, D, 1, Nh));
+                    Tensor qv = ggml_add(ctx.get(), q, tensor(GGML_TYPE_F32, D, 1, Nh));
+                    Tensor pos = heads(feed(H, 2 * KV - 1));
+                    Tensor ac = ggml_mul_mat(ctx.get(), k, qu);
+                    Tensor bd = ggml_mul_mat(ctx.get(), pos, qv);
+                    Tensor col = ggml_cont(ctx.get(), ggml_view_3d(ctx.get(), bd, 1, S, Nh, bd->nb[1], bd->nb[2], 0));
+                    Tensor plus = ggml_concat(ctx.get(), ggml_scale(ctx.get(), col, 0.0f), bd, 0);
+                    Tensor swapped = ggml_reshape_3d(ctx.get(), plus, S, 2 * KV, Nh);
+                    Tensor trim = ggml_view_3d(ctx.get(), swapped, S, 2 * KV - 1, Nh, swapped->nb[1], swapped->nb[2], swapped->nb[1]);
+                    bd = ggml_reshape_3d(ctx.get(), ggml_cont(ctx.get(), trim), 2 * KV - 1, S, Nh);
+                    Tensor bv = ggml_view_3d(ctx.get(), bd, KV, S, Nh, bd->nb[1], bd->nb[2], 0);
+                    Tensor sm = ggml_soft_max_ext(ctx.get(), ggml_add(ctx.get(), ac, bv), mask,
+                                                  (li == 0 && attn_case) ? tau : 0.125f,
+                                                  (li == 0 && attn_case) ? max_bias : 0.0f);
+                    Tensor att = ggml_mul_mat(ctx.get(), ggml_cont(ctx.get(), ggml_transpose(ctx.get(), v)), sm);
+                    Tensor ctx_t = ggml_reshape_2d(ctx.get(), ggml_cont(ctx.get(), ggml_permute(ctx.get(), att, 0, 2, 1, 3)), H, S);
+                    x = ggml_add(ctx.get(), x, lin(ctx_t, H));
+                    if ((attn_case || carry_case) && li == 0 && pass == 0) {
+                        for (int k_i = 0; k_i < H; ++k_i) {
+                            stat.at(slot - 2).second[static_cast<size_t>(k_i * H + k_i)] = (k_i < H / 2) ? 1.0f : -1.0f;
+                        }
+                    }
+
+                    Tensor p = lin(ln(x), 2 * H);
+                    if (split_case && li == 1 && pass == 0) {
+                        for (int k_i = 0; k_i < H; ++k_i) {
+                            stat.back().second[static_cast<size_t>(k_i)] = (k_i < H / 2) ? 0.5f : -0.5f;
+                        }
+                    }
+                    Tensor a = ggml_view_2d(ctx.get(), p, H, S, p->nb[1], 0);
+                    Tensor g = ggml_view_2d(ctx.get(), p, H, S, p->nb[1],
+                                            (kind == "glu_overlap" && li == 1) ? 0u : static_cast<size_t>(H) * sizeof(float));
+                    if (kind == "glu_reversed" && li == 1) std::swap(a, g);
+                    Tensor glu = ggml_mul(ctx.get(), a, ggml_sigmoid(ctx.get(), g));
+                    Tensor ct = ggml_cont(ctx.get(), ggml_transpose(ctx.get(), glu));
+                    if (stream) {
+                        Tensor cache = feed(2, H, 1, traced ? -0.5f : 0.0f);
+                        if (carry_case && pass == 1) {
+                            feeds.back().second = saved_caches[static_cast<size_t>(3 + 3 * li)];
+                        }
+                        ct = ggml_concat(ctx.get(), cache, ct, 0);
+                        const size_t c_off = (li == 0 && kind == "cache_conv") ? 0u : static_cast<size_t>(S) * sizeof(float);
+                        caches.push_back(ggml_cont(ctx.get(), ggml_view_2d(ctx.get(), ct, 2, H, ct->nb[1], c_off)));
+                    } else {
+                        ct = ggml_pad_ext(ctx.get(), ct, 2, 0, 0, 0, 0, 0, 0, 0);
+                    }
+                    Tensor kernel = tensor(GGML_TYPE_F32, 3, 1, 1, H);
+                    if (split_case && li == 1 && pass == 0) {
+                        for (int k_i = 0; k_i < H; ++k_i) stat.back().second[static_cast<size_t>(3 * k_i + 2)] = 1.0f;
+                    }
+                    Tensor dw = ggml_conv_2d_dw_direct(ctx.get(), kernel, ggml_reshape_3d(ctx.get(), ct, S + 2, 1, H), 1, 1, 0, 0, 1, 1);
+                    Tensor z_t = ggml_cont(ctx.get(), ggml_transpose(ctx.get(), ggml_reshape_2d(ctx.get(), dw, S, H)));
+                    x = ggml_add(ctx.get(), x, lin(ggml_silu(ctx.get(), ln(z_t)), H, split_case && li == 1));
+                    x = ln(ff(x, gain_case && li == 1, li == 1 ? ffn_scale : 0.5f),
+                           li == 1 ? 0.25f : 0.0f, li == 1 ? out_eps : 1e-5f);
+                }
+
+                Tensor cat = (kind == "prompt_first") ? ggml_concat(ctx.get(), prompt, x, 0)
+                                                      : ggml_concat(ctx.get(), x, prompt, 0);
+                Tensor proj = lin(cat, H, true);
+                Tensor adapted = lin(ggml_relu(ctx.get(), proj), H, true);
+                Tensor last_w = tensor(GGML_TYPE_F16, H, H, 1, 1, 0.0f, true);
+                Tensor mm = ggml_mul_mat(ctx.get(), last_w, adapted);
+                Tensor out = ggml_add(ctx.get(), mm, tensor(GGML_TYPE_F32, H, 1, 1, 1, 0.0f));
+
+                auto* graph = ggml_new_graph_custom(ctx.get(), 2048, false);
+                for (Tensor ct_out : caches) {
+                    ggml_set_output(ct_out);
+                    ggml_build_forward_expand(graph, ct_out);
+                }
+                ggml_set_output(out);
+                ggml_build_forward_expand(graph, out);
+
+                // Skip non-zero max_bias case on builds that do not advertise max_bias support
+                if (kind == "attn_max_bias") {
+                    const int nn = ggml_graph_n_nodes(graph);
+                    for (int ni = 0; ni < nn; ++ni) {
+                        if (!ggml_backend_supports_op(be, ggml_graph_node(graph, ni))) {
+                            skipped_unsupported = true;
+                            break;
+                        }
+                    }
+                    if (skipped_unsupported) break;
+                }
+
+                if (pass == 0) {
+                    wbuf.reset(ggml_backend_alloc_ctx_tensors(wctx.get(), be));
+                    ASSERT_TRUE(wbuf);
+                    ggml_backend_buffer_set_usage(wbuf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                    for (const auto& kv : stat) upload_t(kv.first, kv.second);
+                }
+                std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> cbuf{
+                    ggml_backend_alloc_ctx_tensors(ctx.get(), be), ggml_backend_buffer_free};
+                ASSERT_TRUE(cbuf);
+                ggml_backend_buffer_set_usage(cbuf.get(), GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+                for (Tensor ct_out : caches) upload_t(ct_out, std::vector<float>(static_cast<size_t>(ggml_nelements(ct_out)), -7.0f));
+                upload_t(out, std::vector<float>(static_cast<size_t>(ggml_nelements(out)), -7.0f));
+                for (const auto& kv : feeds) upload_t(kv.first, kv.second);
+
+                ASSERT_EQ(ggml_backend_graph_compute(be, graph), GGML_STATUS_SUCCESS);
+                ggml_backend_synchronize(be);
+
+                std::vector<float> want(static_cast<size_t>(H * S), 0.25f);
+                if (kind == "prompt_first") {
+                    for (int i = 0; i < S; ++i) std::fill_n(want.begin() + static_cast<size_t>(i * H), Dp, 0.75f);
+                }
+                if (gain_case) {
+                    for (int i = 0; i < H * S; ++i) {
+                        const float sgn = (i % H < H / 2) ? ffn_scale : -ffn_scale;
+                        want[static_cast<size_t>(i)] = std::max(0.0f, 0.25f + sgn / std::sqrt(ffn_scale * ffn_scale + out_eps));
+                    }
+                }
+                if (kind == "glu_normal") {
+                    const float u = 0.25f / std::sqrt(0.0625f + 1e-5f);
+                    const float delta = (u / 2.0f) / std::sqrt(u * u / 4.0f + 1e-5f);
+                    for (int i = 0; i < H * S; ++i) {
+                        want[static_cast<size_t>(i)] = std::max(0.0f, 0.25f + ((i % H < H / 2) ? delta : -delta));
+                    }
+                }
+                if (kind == "glu_overlap") {
+                    // a == g == +/-0.5 => a * sigmoid(a): +0.5*sig(0.5) vs -0.5*sig(-0.5)
+                    const float vp = 0.5f / (1.0f + std::exp(-0.5f));
+                    const float vn = -0.5f / (1.0f + std::exp(0.5f));
+                    const float m = 0.5f * (vp + vn);
+                    const float dp_v = vp - m;
+                    const float u = dp_v / std::sqrt(dp_v * dp_v + 1e-5f);
+                    const float delta = (u / 2.0f) / std::sqrt(u * u / 4.0f + 1e-5f);
+                    for (int i = 0; i < H * S; ++i) {
+                        want[static_cast<size_t>(i)] = std::max(0.0f, 0.25f + ((i % H < H / 2) ? delta : -delta));
+                    }
+                }
+                if (attn_case) {
+                    auto center = [&](int head) {
+                        const double slope = (max_bias == 0.0f) ? 1.0 : std::pow(2.0, -static_cast<double>(max_bias) * (1 + head) / Nh);
+                        const double p_w = static_cast<double>(P) * std::exp(-12.0 * static_cast<double>(tau) + static_cast<double>(mask_val) * slope);
+                        return static_cast<float>((static_cast<double>(S) * 0.03125 - 0.25 * p_w) / (static_cast<double>(S) + p_w));
+                    };
+                    float u = 0.5f * (center(0) + center(1));
+                    for (int j = 0; j < 2; ++j) u /= std::sqrt(u * u + 1e-5f);
+                    for (int i = 0; i < H * S; ++i) {
+                        want[static_cast<size_t>(i)] = std::max(0.0f, 0.25f + ((i % H < H / 2) ? u : -u));
+                    }
+                }
+                if (carry_case) {
+                    const float prev_v = (pass == 1 && kind == "carry_plain") ? 0.03125f : -0.25f;
+                    float u = (static_cast<float>(P) * prev_v + static_cast<float>(S) * 0.03125f) / static_cast<float>(KV);
+                    for (int j = 0; j < 2; ++j) u /= std::sqrt(u * u + 1e-5f);
+                    for (int i = 0; i < H * S; ++i) {
+                        want[static_cast<size_t>(i)] = std::max(0.0f, 0.25f + ((i % H < H / 2) ? u : -u));
+                    }
+                }
+                verify_t(out, want, (gain_case || split_case || attn_case || carry_case) ? 0.015f : 0.002f);
+
+                for (size_t ci = 0; ci < caches.size(); ++ci) {
+                    Tensor ct_out = caches[ci];
+                    float val = 0.0f;
+                    if (traced && (ci == 1 || ci == 4)) val = 0.5f;
+                    if (traced && (ci == 2 || ci == 5)) val = v_cur_val;
+                    if (ci == 1 && kind == "cache_scale") val *= 2.0f;
+                    if (ci == 1 && kind == "cache_prefix") val = -0.25f;
+                    if (ci == 2 && (kind == "cache_value" || (kind == "carry_prefix" && pass == 0))) val = -0.25f;
+                    if (ci == 3 && kind == "cache_conv") val = -0.5f;
+                    std::vector<float> exp_c(static_cast<size_t>(ggml_nelements(ct_out)), val);
+                    if (long_cache && (ci == 1 || ci == 2 || ci == 4 || ci == 5)) {
+                        for (int h = 0; h < Nh; ++h) {
+                            auto ptr = exp_c.begin() + static_cast<size_t>(h * P * D);
+                            std::fill(ptr, ptr + static_cast<size_t>((P - S) * D),
+                                      (kind == "cache_old" && ci == 1) ? -0.5f : -0.25f);
+                        }
+                    }
+                    if (ci == 0 && (kind == "cache_stem" || kind == "cache_stem_tail")) {
+                        std::fill(exp_c.begin() + 1, exp_c.end() - 1, (kind == "cache_stem") ? -0.25f : 0.5f);
+                    }
+                    verify_t(ct_out, exp_c, 0.002f);
+                    if (carry_case && pass == 0) {
+                        saved_caches[ci].resize(static_cast<size_t>(ggml_nelements(ct_out)));
+                        ggml_backend_tensor_get(ct_out, saved_caches[ci].data(), 0, ggml_nbytes(ct_out));
+                    }
+                }
+            }
+
+            wbuf.reset();
+            const std::string stats = free_and_collect_stats(be);
+            if (!skipped_unsupported && stats.find("mode=npu") != std::string::npos && expect_fused) {
+                const std::string want_fused = two_pass ? "llm_fused=2 " : "llm_fused=1 ";
+                ASSERT_TRUE(stats.find(want_fused) != std::string::npos);
+                ASSERT_TRUE(stats.find("cpu_fallback_ops=0 ") != std::string::npos);
+            }
+        };
+
+        // 1. Prompt concatenation ordering
+        run_conformer_case("plain", false, true);
+        run_conformer_case("prompt_first", false, false);
+        // 2. Bitwise semantic plan keys (cold start and bidirectional hot-switch)
+        run_conformer_case("positive", false, true);
+        run_conformer_case("negative", false, true);
+        run_conformer_case("eps_high", false, true);
+        run_conformer_case("gain", false, true);
+        run_conformer_case("reverse_gain", false, true);
+        run_conformer_case("eps", false, true);
+        // 3. Streaming cache tail-slice equivalence and two-chunk state carry-over
+        run_conformer_case("cache_plain", true, true);
+        run_conformer_case("cache_long", true, true);
+        run_conformer_case("cache_stem_tail", true, true);
+        run_conformer_case("cache_prefix", true, false);
+        run_conformer_case("cache_value", true, false);
+        run_conformer_case("cache_conv", true, false);
+        run_conformer_case("cache_old", true, false);
+        run_conformer_case("cache_stem", true, false);
+        run_conformer_case("cache_scale", true, false);
+        run_conformer_case("carry_plain", true, true);
+        run_conformer_case("carry_prefix", true, false);
+        // 4. Split-GLU value/gate view offset and stride validation
+        run_conformer_case("glu_normal", false, true);
+        run_conformer_case("glu_reversed", false, false);
+        run_conformer_case("glu_overlap", false, false);
+        // 5. Softmax explicit zero/negative scale, positive hot-switch, and max_bias
+        run_conformer_case("attn_hi", true, true);
+        run_conformer_case("attn_lo", true, true);
+        run_conformer_case("attn_lower", true, true);
+        run_conformer_case("attn_raise", true, true);
+        run_conformer_case("attn_zero", true, true);
+        run_conformer_case("attn_neg", true, true);
+        run_conformer_case("attn_max_bias", true, false);
+    });
+
     std::printf("Audio ops parity: %d passed, %d failed\n", s.passed, s.failed);
     return s.failed == 0 ? 0 : 1;
 }

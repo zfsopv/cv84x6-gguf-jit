@@ -360,7 +360,8 @@ struct RelPosSelfAttnConfig {
     uint32_t S_kv = 0;           // Key/Value sequence length (0 -> S; > S for prefix KV cache)
     uint32_t n_heads = 8;        // Number of attention heads (>= 1)
     uint32_t head_dim = 128;     // Multiple of 8
-    float attn_scale = 0.0f;     // 0.0 -> 1/sqrt(head_dim)
+    float attn_scale = 0.0f;     // When has_explicit_attn_scale=false: <= 0.0 -> 1/sqrt(head_dim)
+    bool has_explicit_attn_scale = false; // When true, preserve finite attn_scale verbatim (including <= 0.0f)
 
     // Optional row stride in elements for Q, K, V (0 -> n_heads * head_dim; e.g. 3*H for packed QKV)
     uint32_t q_row_stride = 0;
