@@ -2651,6 +2651,9 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
         for (size_t sr = 0; sr < raw_segs.size(); ++sr) {
             if (!merged[sr] && raw_segs[sr].kind == SdGraphSegment::Kind::Elementwise2D &&
                 raw_segs[sr].elem_kind == SdGraphSegment::ElemKind::Add &&
+                !raw_segs[sr].elem_b_col_bcast && !raw_segs[sr].elem_b_scalar_bcast &&
+                raw_segs[sr].elem_a_stride == 0 && raw_segs[sr].elem_b_stride == 0 &&
+                ggml_are_same_shape(raw_segs[sr].input, raw_segs[sr].elem_b) &&
                 (raw_segs[sr].input == c2.output || raw_segs[sr].elem_b == c2.output)) {
                 s_res_add = sr;
                 res_add = raw_segs[sr].output;
@@ -2661,7 +2664,8 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
             res_add_idx = find_single_consumer(c2.output, c2.last_node_idx);
             if (res_add_idx < 0 || claimed[static_cast<size_t>(res_add_idx)]) continue;
             res_add = ggml_graph_node(cgraph, res_add_idx);
-            if (res_add->op != GGML_OP_ADD) continue;
+            if (res_add->op != GGML_OP_ADD || !res_add->src[0] || !res_add->src[1] ||
+                !ggml_are_same_shape(res_add->src[0], res_add->src[1])) continue;
         }
         const ggml_tensor* skip_in = (res_add->src[0] == c2.output) ? res_add->src[1] : res_add->src[0];
 
@@ -3052,6 +3056,7 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
                     const uint32_t res_st = cv_is_a ? pe.elem_b_stride : pe.elem_a_stride;
                     const uint64_t res_off = cv_is_a ? pe.elem_b_elem_off : pe.elem_a_elem_off;
                     if (res_t && res_t != cv.output &&
+                        (res_st > 0 || ggml_are_same_shape(pe.input, pe.elem_b)) &&
                         static_cast<uint64_t>(pe.elem_m) * pe.elem_n ==
                             static_cast<uint64_t>(ggml_nelements(cv.output))) {
                         std::vector<int> test_owned = cand_owned;

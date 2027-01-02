@@ -2067,7 +2067,8 @@ void SegmentPlanner::match_conv(int i, const ggml_tensor* n) {
             if (badd_idx >= 0) {
                 const ggml_tensor* badd = ggml_graph_node(cgraph, badd_idx);
                 if (badd->op == GGML_OP_ADD && badd->src[0] == cur &&
-                    is_1d_channel_broadcast(badd->src[1], static_cast<int64_t>(q_oc))) {
+                    cur->ne[2] == static_cast<int64_t>(q_oc) &&
+                    is_dim2_channel_broadcast(badd->src[1], static_cast<int64_t>(q_oc))) {
                     bias = peel_identity_reshape(badd->src[1]);
                     if (badd->src[1] != bias) {
                         auto bit = idx_of.find(badd->src[1]);
@@ -2194,7 +2195,8 @@ void SegmentPlanner::match_conv(int i, const ggml_tensor* n) {
     if (badd_idx >= 0) {
         const ggml_tensor* badd = ggml_graph_node(cgraph, badd_idx);
         if (badd->op == GGML_OP_ADD && badd->src[0] == cur &&
-            is_1d_channel_broadcast(badd->src[1], w->ne[3])) {
+            cur->ne[2] == w->ne[3] &&
+            is_dim2_channel_broadcast(badd->src[1], w->ne[3])) {
             bias = peel_identity_reshape(badd->src[1]);
             if (badd->src[1] != bias) {
                 auto bit = idx_of.find(badd->src[1]);
@@ -2263,6 +2265,10 @@ void SegmentPlanner::match_conv1x1_nhwc(int i, const ggml_tensor* n) {
     const int r4_idx = find_single_consumer(mm, mm_idx);
     if (r4_idx < 0 || ggml_graph_node(cgraph, r4_idx)->op != GGML_OP_RESHAPE) return;
     const ggml_tensor* r4 = ggml_graph_node(cgraph, r4_idx);
+    if (r4->ne[0] != mm->src[0]->ne[1] || r4->ne[1] != x->ne[0] ||
+        r4->ne[2] != x->ne[1] || r4->ne[3] != x->ne[3]) {
+        return;
+    }
     const int p2_idx = find_single_consumer(r4, r4_idx);
     if (p2_idx < 0) return;
     const ggml_tensor* p2 = ggml_graph_node(cgraph, p2_idx);
@@ -2285,8 +2291,11 @@ void SegmentPlanner::match_conv1x1_nhwc(int i, const ggml_tensor* n) {
     const int badd_idx = find_single_consumer(cur, cur_idx);
     if (badd_idx >= 0) {
         const ggml_tensor* badd = ggml_graph_node(cgraph, badd_idx);
+        // cur = c2 = CONT(PERMUTE(r4 [OC, W, H, N], 2, 0, 1, 3)) is already NCHW [W, H, OC, N],
+        // so channel bias broadcast is along dim 2 ([1, 1, OC, 1]).
         if (badd->op == GGML_OP_ADD && badd->src[0] == cur &&
-            is_1d_channel_broadcast(badd->src[1], static_cast<int64_t>(q_oc))) {
+            cur->ne[2] == static_cast<int64_t>(q_oc) &&
+            is_dim2_channel_broadcast(badd->src[1], static_cast<int64_t>(q_oc))) {
             bias = peel_identity_reshape(badd->src[1]);
             if (badd->src[1] != bias) {
                 auto bit = idx_of.find(badd->src[1]);
@@ -2515,7 +2524,7 @@ void SegmentPlanner::match_group_norm(int i, const ggml_tensor* n) {
         int m_idx = find_single_consumer(cur, cur_idx);
         if (m_idx >= 0) {
             const ggml_tensor* mn = ggml_graph_node(cgraph, m_idx);
-            if (mn->op == GGML_OP_MUL && mn->src[0] == cur && is_1d_channel_broadcast(mn->src[1], C)) {
+            if (mn->op == GGML_OP_MUL && mn->src[0] == cur && is_dim2_channel_broadcast(mn->src[1], C)) {
                 gn_w = peel_identity_reshape(mn->src[1]);
                 if (mn->src[1] != gn_w) {
                     auto wit = idx_of.find(mn->src[1]);
@@ -2532,7 +2541,7 @@ void SegmentPlanner::match_group_norm(int i, const ggml_tensor* n) {
         int a_idx = find_single_consumer(cur, cur_idx);
         if (a_idx >= 0) {
             const ggml_tensor* an = ggml_graph_node(cgraph, a_idx);
-            if (an->op == GGML_OP_ADD && an->src[0] == cur && is_1d_channel_broadcast(an->src[1], C)) {
+            if (an->op == GGML_OP_ADD && an->src[0] == cur && is_dim2_channel_broadcast(an->src[1], C)) {
                 gn_b = peel_identity_reshape(an->src[1]);
                 if (an->src[1] != gn_b) {
                     auto bit = idx_of.find(an->src[1]);
