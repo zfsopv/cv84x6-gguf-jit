@@ -3462,6 +3462,217 @@ TEST_CASE(c2c_appendable_layer_template_bit_exact) {
     }
 }
 
+// ============================================================================
+// Broadcast 512 KiB x 2 L2 Ping-Pong (2-Chip & 4-Chip Switch/Cascade)
+// ============================================================================
+TEST_CASE(c2c_bcast_pingpong_2chip_and_4chip_bit_exact) {
+    struct EnvGuard {
+        const char* k;
+        explicit EnvGuard(const char* name, bool enable) : k(name) {
+            if (enable) ::setenv(k, "1", 1);
+            else ::unsetenv(k);
+        }
+        ~EnvGuard() { ::unsetenv(k); }
+    };
+
+    // 1. 2-Chip Broadcast multi-chunk sizes crossing 512 KiB boundary
+    for (uint32_t n_bytes : {524292u, 1572864u, 2097280u}) {
+        const uint64_t off = 4096ULL;
+        const size_t region_sz = align_up_sz(static_cast<size_t>(off) + n_bytes + 4096u, 4096u);
+        std::vector<uint8_t> payload(n_bytes);
+        for (uint32_t i = 0; i < n_bytes; ++i) {
+            payload[i] = static_cast<uint8_t>((i * 41u + (n_bytes & 0xFFu) + 7u) & 0xFFu);
+        }
+
+        uint32_t pp_bdc_cmds_r1 = 0u;
+        uint32_t sb_bdc_cmds_r1 = 0u;
+        for (bool disable_pp : {false, true}) {
+            EnvGuard g("CV84X6_NO_C2C_PINGPONG", disable_pp);
+            MultiCoreCmdBuffer cmd0(4, 0), cmd1(4, 0);
+            uint16_t m0 = 0x18u, m1 = 0x18u;
+            uint32_t s0 = 0u, s1 = 0u;
+            emit_c2c_broadcast_2chip(cmd0, 0u, kTagActNeuron, off, n_bytes, m0, s0, true);
+            emit_c2c_broadcast_2chip(cmd1, 1u, kTagActNeuron, off, n_bytes, m1, s1, true);
+            ASSERT_TRUE(m0 >= 0x18u && m0 < kC2cGdmaBarrierBase);
+            ASSERT_TRUE(m1 >= 0x18u && m1 < kC2cGdmaBarrierBase);
+            cmd0.finalize();
+            cmd1.finalize();
+            std::vector<TensorBinding> binds = {{0x100000000ULL, make_tagged_addr(kTagActNeuron, 0), 0}};
+            VerifyOptions vopts;
+            vopts.strict_bindings = true;
+            ASSERT_TRUE(verify_cmd_buffer(cmd0, binds, vopts).ok);
+            ASSERT_TRUE(verify_cmd_buffer(cmd1, binds, vopts).ok);
+            if (!disable_pp) pp_bdc_cmds_r1 = cmd1.core(0).bdc_cmd_count();
+            else sb_bdc_cmds_r1 = cmd1.core(0).bdc_cmd_count();
+
+            IsaEmulator e0, e1;
+            auto* r0 = e0.alloc_region(kTagActNeuron, region_sz);
+            auto* r1 = e1.alloc_region(kTagActNeuron, region_sz);
+            std::memset(r0, 0xA5, region_sz);
+            std::memset(r1, 0x5A, region_sz);
+            std::memcpy(r0 + off, payload.data(), n_bytes);
+            ASSERT_TRUE(IsaEmulator::execute_dual_rank_c2c(e0, e1, cmd0, cmd1, true).ok);
+            ASSERT_EQ(std::memcmp(e1.region_data(kTagActNeuron) + off, payload.data(), n_bytes), 0);
+            for (size_t i = 0; i < off; ++i) ASSERT_EQ(e1.region_data(kTagActNeuron)[i], 0x5Au);
+            for (size_t i = off + n_bytes; i < region_sz; ++i) {
+                ASSERT_EQ(e1.region_data(kTagActNeuron)[i], 0x5Au);
+            }
+        }
+        // Ping-pong eliminates (n_chunks - 1) full 8-engine barriers on Rank 1
+        ASSERT_TRUE(pp_bdc_cmds_r1 < sb_bdc_cmds_r1);
+    }
+
+    // 2. 4-Chip Broadcast multi-chunk ping-pong ON vs OFF across Switch & Cascade
+    for (C2cTopologyKind topo : {C2cTopologyKind::QuadSwitch, C2cTopologyKind::QuadCascade}) {
+        const C2cAllReduceAlgo sim_algo = (topo == C2cTopologyKind::QuadCascade)
+                                              ? C2cAllReduceAlgo::Cascade
+                                              : C2cAllReduceAlgo::Ring;
+        for (uint32_t n_bytes : {524304u, 1572880u}) {
+            const uint64_t off = 4096ULL;
+            std::vector<uint8_t> payload(n_bytes);
+            for (uint32_t i = 0; i < n_bytes; ++i) {
+                payload[i] = static_cast<uint8_t>((i * 59u + 23u) & 0xFFu);
+            }
+            for (bool disable_pp : {false, true}) {
+                EnvGuard g("CV84X6_NO_C2C_PINGPONG", disable_pp);
+                std::array<MultiCoreCmdBuffer, 4> cmds = {
+                    MultiCoreCmdBuffer(4, 0), MultiCoreCmdBuffer(4, 0),
+                    MultiCoreCmdBuffer(4, 0), MultiCoreCmdBuffer(4, 0),
+                };
+                for (uint32_t r = 0; r < 4u; ++r) {
+                    uint16_t msg = 0x18u;
+                    uint32_t seq = 0u;
+                    emit_c2c_broadcast_nchip(cmds[r], 4u, r, topo, kTagActNeuron, off, n_bytes, msg, seq, true);
+                    ASSERT_TRUE(msg >= 0x18u && msg < kC2cGdmaBarrierBase);
+                    cmds[r].finalize();
+                    std::vector<TensorBinding> binds = {{0x100000000ULL, make_tagged_addr(kTagActNeuron, 0), 0}};
+                    VerifyOptions vopts;
+                    vopts.strict_bindings = true;
+                    ASSERT_TRUE(verify_cmd_buffer(cmds[r], binds, vopts).ok);
+                }
+                QuadRankC2cSim sim;
+                sim.init(off + n_bytes + 4096u, cmds, sim_algo);
+                std::memcpy(sim.chips[0].ddr.data() + off, payload.data(), n_bytes);
+                for (size_t r = 1u; r < 4u; ++r) {
+                    std::memset(sim.chips[r].ddr.data() + off, static_cast<int>(0xB0u + r), n_bytes);
+                }
+                sim.run();
+                for (size_t r = 0u; r < 4u; ++r) {
+                    ASSERT_EQ(std::memcmp(sim.chips[r].ddr.data() + off, payload.data(), n_bytes), 0);
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Arbitrary-Length AllGather (> 512 KiB Chunked + 4-Core Drain + L2 Ping-Pong)
+// ============================================================================
+TEST_CASE(c2c_allgather_arbitrary_length_and_pingpong_bit_exact) {
+    struct EnvGuard {
+        const char* k;
+        explicit EnvGuard(const char* name, bool enable) : k(name) {
+            if (enable) ::setenv(k, "1", 1);
+            else ::unsetenv(k);
+        }
+        ~EnvGuard() { ::unsetenv(k); }
+    };
+
+    // 1. 2-Chip Exchange Halves across small, 4-core single-chunk, 512 KiB exact, and > 512 KiB multi-chunk
+    for (uint32_t half_elems : {64u, 4096u, 16384u, 131072u, 131073u, 300000u}) {
+        const uint64_t off = 4096ULL;
+        const size_t half_bytes = static_cast<size_t>(half_elems) * sizeof(float);
+        const size_t region_sz = align_up_sz(static_cast<size_t>(off) + 2u * half_bytes + 4096u, 4096u);
+        std::vector<float> full(2u * half_elems);
+        for (size_t i = 0; i < full.size(); ++i) {
+            full[i] = static_cast<float>(static_cast<int>(i % 257u) - 128) * 0.125f;
+        }
+
+        const std::vector<bool> modes = (half_bytes > 512u * 1024u)
+                                            ? std::vector<bool>{false, true}
+                                            : std::vector<bool>{false};
+        for (bool disable_pp : modes) {
+            EnvGuard g("CV84X6_NO_C2C_PINGPONG", disable_pp);
+            MultiCoreCmdBuffer cmd0(4, 0), cmd1(4, 0);
+            uint16_t m0 = 0x18u, m1 = 0x18u;
+            uint32_t s0 = 0u, s1 = 0u;
+            emit_c2c_exchange_halves_f32_2chip(cmd0, 0u, kTagActNeuron, off, half_elems, m0, s0, true);
+            emit_c2c_exchange_halves_f32_2chip(cmd1, 1u, kTagActNeuron, off, half_elems, m1, s1, true);
+            ASSERT_TRUE(m0 >= 0x18u && m0 < kC2cGdmaBarrierBase);
+            ASSERT_TRUE(m1 >= 0x18u && m1 < kC2cGdmaBarrierBase);
+            cmd0.finalize();
+            cmd1.finalize();
+            std::vector<TensorBinding> binds = {{0x100000000ULL, make_tagged_addr(kTagActNeuron, 0), 0}};
+            VerifyOptions vopts;
+            vopts.strict_bindings = true;
+            ASSERT_TRUE(verify_cmd_buffer(cmd0, binds, vopts).ok);
+            ASSERT_TRUE(verify_cmd_buffer(cmd1, binds, vopts).ok);
+
+            IsaEmulator e0, e1;
+            auto* r0 = e0.alloc_region(kTagActNeuron, region_sz);
+            auto* r1 = e1.alloc_region(kTagActNeuron, region_sz);
+            std::memset(r0, 0xCC, region_sz);
+            std::memset(r1, 0xDD, region_sz);
+            std::memcpy(r0 + off, full.data(), half_bytes);
+            std::memcpy(r1 + off + half_bytes, full.data() + half_elems, half_bytes);
+            ASSERT_TRUE(IsaEmulator::execute_dual_rank_c2c(e0, e1, cmd0, cmd1, true).ok);
+            ASSERT_EQ(std::memcmp(e0.region_data(kTagActNeuron) + off, full.data(), 2u * half_bytes), 0);
+            ASSERT_EQ(std::memcmp(e1.region_data(kTagActNeuron) + off, full.data(), 2u * half_bytes), 0);
+        }
+    }
+
+    // 2. 4-Chip AllGather across Switch Ring & Cascade (small, 64 KiB 4-core, 512 KiB exact, > 512 KiB multi-tile)
+    for (C2cTopologyKind topo : {C2cTopologyKind::QuadSwitch, C2cTopologyKind::QuadCascade}) {
+        const C2cAllReduceAlgo sim_algo = (topo == C2cTopologyKind::QuadCascade)
+                                              ? C2cAllReduceAlgo::Cascade
+                                              : C2cAllReduceAlgo::Ring;
+        for (uint32_t shard_elems : {4096u, 16384u, 131072u, 131073u, 270000u}) {
+            const uint64_t off = 4096ULL;
+            const size_t shard_bytes = static_cast<size_t>(shard_elems) * sizeof(float);
+            std::vector<float> expected(4u * shard_elems);
+            for (uint32_t r = 0; r < 4u; ++r) {
+                for (uint32_t i = 0; i < shard_elems; ++i) {
+                    expected[static_cast<size_t>(r) * shard_elems + i] =
+                        static_cast<float>(r * 1000u + (i % 509u)) * 0.25f - 31.0f;
+                }
+            }
+
+            const std::vector<bool> modes = (shard_bytes > 512u * 1024u)
+                                                ? std::vector<bool>{false, true}
+                                                : std::vector<bool>{false};
+            for (bool disable_pp : modes) {
+                EnvGuard g("CV84X6_NO_C2C_PINGPONG", disable_pp);
+                std::array<MultiCoreCmdBuffer, 4> cmds = {
+                    MultiCoreCmdBuffer(4, 0), MultiCoreCmdBuffer(4, 0),
+                    MultiCoreCmdBuffer(4, 0), MultiCoreCmdBuffer(4, 0),
+                };
+                for (uint32_t r = 0; r < 4u; ++r) {
+                    uint16_t msg = 0x18u;
+                    uint32_t seq = 0u;
+                    emit_c2c_allgather_f32_nchip(cmds[r], 4u, r, topo, kTagActNeuron, off, shard_elems, msg, seq, true);
+                    ASSERT_TRUE(msg >= 0x18u && msg < kC2cGdmaBarrierBase);
+                    cmds[r].finalize();
+                    std::vector<TensorBinding> binds = {{0x100000000ULL, make_tagged_addr(kTagActNeuron, 0), 0}};
+                    VerifyOptions vopts;
+                    vopts.strict_bindings = true;
+                    ASSERT_TRUE(verify_cmd_buffer(cmds[r], binds, vopts).ok);
+                }
+                QuadRankC2cSim sim;
+                sim.init(off + 4u * shard_bytes + 4096u, cmds, sim_algo);
+                for (uint32_t r = 0; r < 4u; ++r) {
+                    std::memset(sim.chips[r].ddr.data() + off, static_cast<int>(0xE0u + r), 4u * shard_bytes);
+                    std::memcpy(sim.chips[r].ddr.data() + off + static_cast<size_t>(r) * shard_bytes,
+                                expected.data() + static_cast<size_t>(r) * shard_elems, shard_bytes);
+                }
+                sim.run();
+                for (size_t r = 0u; r < 4u; ++r) {
+                    ASSERT_EQ(std::memcmp(sim.chips[r].ddr.data() + off, expected.data(), 4u * shard_bytes), 0);
+                }
+            }
+        }
+    }
+}
+
 int main() {
     return test_fw::run_all("c2c allreduce");
 }

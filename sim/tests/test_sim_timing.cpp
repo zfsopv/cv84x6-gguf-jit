@@ -1524,6 +1524,87 @@ TEST_CASE(timing_pcie_switch_override_sensitivity_and_quad_small_nopp) {
     ASSERT_TRUE(ic.estimate_c2c_allreduce_us(32772u, false) > ic.estimate_c2c_allreduce_us(32772u, true));
 }
 
+TEST_CASE(timing_bcast_and_allgather_pingpong_gain) {
+    struct EnvGuard {
+        const char* k;
+        explicit EnvGuard(const char* name, bool enable) : k(name) {
+            if (enable) ::setenv(k, "1", 1);
+            else ::unsetenv(k);
+        }
+        ~EnvGuard() { ::unsetenv(k); }
+    };
+
+    auto sim_collective = [](SimTopoKind tk, size_t n_ranks, auto emit_rank_fn) -> LaunchTimingSample {
+        const auto prof = load_default_profile(tk, false);
+        const auto topo = build_topology_config(tk);
+        SimTimingEngine eng(prof, topo);
+        std::vector<std::array<std::vector<SimDecodedBdc>, kCoreNum>> bdc(n_ranks);
+        std::vector<std::array<std::vector<SimDecodedGdma>, kCoreNum>> gdma(n_ranks);
+        std::vector<std::vector<SimDecodedCdma>> cdma(n_ranks);
+        for (uint32_t r = 0; r < n_ranks; ++r) {
+            MultiCoreCmdBuffer cmd(4, 0);
+            uint16_t msg = 0x18u;
+            uint32_t seq = 0u;
+            emit_rank_fn(cmd, r, msg, seq);
+            cmd.finalize();
+            for (uint32_t c = 0; c < kCoreNum; ++c) {
+                ASSERT_TRUE(decode_sim_bdc_stream(cmd.core(c).bdc_data(), cmd.core(c).bdc_size(), bdc[r][c]));
+                ASSERT_TRUE(decode_sim_gdma_stream(cmd.core(c).gdma_data(), cmd.core(c).gdma_size(), gdma[r][c]));
+            }
+            ASSERT_TRUE(decode_sim_cdma_stream(cmd.cdma().data(), cmd.cdma().size(),
+                                               cmd.cdma().cmd_count(), cdma[r]));
+        }
+        return eng.simulate_multi_chip_launch(static_cast<uint32_t>(n_ranks), kCoreNum, bdc, gdma, cdma);
+    };
+
+    // 1. Broadcast 2 MiB: Ping-Pong strictly reduces wall-time vs single-buffer across all 4 topologies
+    const uint32_t bcast_bytes = 2u * 1024u * 1024u;
+    struct BcastCase { SimTopoKind tk; size_t n; C2cTopologyKind ck; };
+    const BcastCase bcast_cases[] = {
+        {SimTopoKind::DualC2c,         2u, C2cTopologyKind::DualDirect},
+        {SimTopoKind::DualPcieSw,      2u, C2cTopologyKind::DualDirect},
+        {SimTopoKind::QuadPcieSw,      4u, C2cTopologyKind::QuadSwitch},
+        {SimTopoKind::QuadPcieCascade, 4u, C2cTopologyKind::QuadCascade},
+    };
+    for (const auto& bc : bcast_cases) {
+        LaunchTimingSample pp{}, nopp{};
+        {
+            EnvGuard g("CV84X6_NO_C2C_PINGPONG", false);
+            pp = sim_collective(bc.tk, bc.n, [&](MultiCoreCmdBuffer& cmd, uint32_t r, uint16_t& m, uint32_t& s) {
+                emit_c2c_broadcast_nchip(cmd, bc.n, r, bc.ck, kTagUserStart, 4096ULL, bcast_bytes, m, s, true);
+            });
+        }
+        {
+            EnvGuard g("CV84X6_NO_C2C_PINGPONG", true);
+            nopp = sim_collective(bc.tk, bc.n, [&](MultiCoreCmdBuffer& cmd, uint32_t r, uint16_t& m, uint32_t& s) {
+                emit_c2c_broadcast_nchip(cmd, bc.n, r, bc.ck, kTagUserStart, 4096ULL, bcast_bytes, m, s, true);
+            });
+        }
+        ASSERT_TRUE(pp.valid && nopp.valid);
+        ASSERT_TRUE(pp.total_ms < nopp.total_ms);
+    }
+
+    // 2. AllGather 1.5 MiB/shard (393216 FP32 elems): > 512 KiB works cleanly & Ping-Pong <= Single-Buffer
+    const uint32_t ag_shard_elems = 393216u;
+    for (const auto& bc : bcast_cases) {
+        LaunchTimingSample pp{}, nopp{};
+        {
+            EnvGuard g("CV84X6_NO_C2C_PINGPONG", false);
+            pp = sim_collective(bc.tk, bc.n, [&](MultiCoreCmdBuffer& cmd, uint32_t r, uint16_t& m, uint32_t& s) {
+                emit_c2c_allgather_f32_nchip(cmd, bc.n, r, bc.ck, kTagUserStart, 4096ULL, ag_shard_elems, m, s, true);
+            });
+        }
+        {
+            EnvGuard g("CV84X6_NO_C2C_PINGPONG", true);
+            nopp = sim_collective(bc.tk, bc.n, [&](MultiCoreCmdBuffer& cmd, uint32_t r, uint16_t& m, uint32_t& s) {
+                emit_c2c_allgather_f32_nchip(cmd, bc.n, r, bc.ck, kTagUserStart, 4096ULL, ag_shard_elems, m, s, true);
+            });
+        }
+        ASSERT_TRUE(pp.valid && nopp.valid);
+        ASSERT_TRUE(pp.total_ms < nopp.total_ms);
+    }
+}
+
 } // namespace
 
 int main() {
