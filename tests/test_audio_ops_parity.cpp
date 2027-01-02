@@ -10,11 +10,13 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <string>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -831,6 +833,368 @@ int main(int argc, char** argv) {
         ASSERT_TRUE(max_diff(cpu_log, cv_log) < 5e-2f);
         ASSERT_TRUE(max_diff(cpu_dec, cv_dec) < 5e-2f);
         ASSERT_TRUE(max_diff(cpu_h1, cv_h1) < 5e-2f);
+    });
+
+    auto init_cv_with_stats = [](ggml_backend_dev_t dev) -> ggml_backend_t {
+        const char* old = std::getenv("CV84X6_GGML_STATS");
+        const std::string saved = old ? old : "";
+        setenv("CV84X6_GGML_STATS", "1", 1);
+        ggml_backend_t be = ggml_backend_dev_init(dev, nullptr);
+        if (old) setenv("CV84X6_GGML_STATS", saved.c_str(), 1);
+        else unsetenv("CV84X6_GGML_STATS");
+        ASSERT_TRUE(be);
+        return be;
+    };
+    auto free_and_collect_stats = [](ggml_backend_t be) -> std::string {
+        int fds[2];
+        ASSERT_EQ(pipe(fds), 0);
+        const int saved_err = dup(STDERR_FILENO);
+        ASSERT_TRUE(saved_err >= 0);
+        ASSERT_EQ(dup2(fds[1], STDERR_FILENO), STDERR_FILENO);
+        close(fds[1]);
+        ggml_backend_free(be);
+        std::fflush(stderr);
+        ASSERT_EQ(dup2(saved_err, STDERR_FILENO), STDERR_FILENO);
+        close(saved_err);
+        std::string out;
+        char buf[1024];
+        for (;;) {
+            const ssize_t n = read(fds[0], buf, sizeof(buf));
+            if (n <= 0) break;
+            out.append(buf, static_cast<size_t>(n));
+        }
+        close(fds[0]);
+        return out;
+    };
+
+    // 7. Standalone RNN-T Joint regression: bias view offsets/broadcast/repeat,
+    //    plan cache invalidation & dynamic buffers, and multi-output/side-branch coverage.
+    for (int qi = 0; qi < 2; ++qi) {
+        const bool q8 = (qi == 1);
+        const std::string wlabel = q8 ? "Q8_0" : "F16";
+        s.test("RNN-T Joint (" + wlabel + "): bias views/broadcast, cache invalidation, dynamic inputs & multi-output", [&]() {
+            constexpr int K = 128;
+            const int D = q8 ? 64 : 128;
+            const float tol = q8 ? 0.01f : 0.001f;
+            const std::vector<std::string> cases = {
+                "plain", "signal", "view0", "view", "view1", "scalar", "tile", "repeat",
+                "bias_separate", "bias_write", "kernel_write",
+                "bias_input", "kernel_input",
+                "sum", "relu", "side"
+            };
+            for (const auto& kind : cases) {
+                const bool view = (kind == "view" || kind == "view0" || kind == "view1");
+                const bool dynamic_b = (kind == "bias_input");
+                const bool dynamic_w = (kind == "kernel_input");
+                const bool separate_b = (kind == "bias_separate");
+                const int start = (kind == "view") ? K : (kind == "view1" ? 1 : 0);
+                const bool hot = separate_b || dynamic_b || dynamic_w ||
+                                 kind == "kernel_write" || kind == "bias_write" || kind == "signal";
+                const bool expect_fused = !dynamic_b && !dynamic_w &&
+                                          kind != "sum" && kind != "relu" && kind != "side";
+
+                ggml_backend_t be = init_cv_with_stats(s.dev);
+                auto w = std::unique_ptr<ggml_context, decltype(&ggml_free)>(
+                    ggml_init({2u << 20, nullptr, true}), ggml_free);
+                auto c = std::unique_ptr<ggml_context, decltype(&ggml_free)>(
+                    ggml_init({2u << 20, nullptr, true}), ggml_free);
+                auto p = std::unique_ptr<ggml_context, decltype(&ggml_free)>(
+                    ggml_init({2u << 20, nullptr, true}), ggml_free);
+                ASSERT_TRUE(w && c && p);
+
+                Tensor W = ggml_new_tensor_2d(w.get(), q8 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16, D, K);
+                const int count = view ? 2 * K : (kind == "scalar" ? 1 : ((kind == "tile" || kind == "repeat") ? 16 : K));
+                Tensor storage = ggml_new_tensor_1d(
+                    dynamic_b ? c.get() : (separate_b ? p.get() : w.get()), GGML_TYPE_F32, count);
+                if (dynamic_b) ggml_set_input(storage);
+                if (dynamic_w) ggml_set_input(W);
+
+                std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> weights{
+                    ggml_backend_alloc_ctx_tensors(w.get(), be), ggml_backend_buffer_free};
+                ASSERT_TRUE(weights);
+                ggml_backend_buffer_set_usage(
+                    weights.get(), dynamic_w ? GGML_BACKEND_BUFFER_USAGE_COMPUTE : GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+                std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> sep_buf{
+                    nullptr, ggml_backend_buffer_free};
+                if (separate_b) {
+                    sep_buf.reset(ggml_backend_alloc_ctx_tensors(p.get(), be));
+                    ASSERT_TRUE(sep_buf);
+                    ggml_backend_buffer_set_usage(sep_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                }
+
+                Tensor a = ggml_new_tensor_1d(c.get(), GGML_TYPE_F32, D);
+                Tensor b = ggml_new_tensor_1d(c.get(), GGML_TYPE_F32, D);
+                ggml_set_input(a);
+                ggml_set_input(b);
+                Tensor add = ggml_add(c.get(), a, b);
+                Tensor relu = ggml_relu(c.get(), add);
+                Tensor mm = ggml_mul_mat(c.get(), W, relu);
+                Tensor bias = view ? ggml_view_1d(c.get(), storage, K, static_cast<size_t>(start) * sizeof(float))
+                                   : (kind == "repeat" ? ggml_repeat(c.get(), storage, mm) : storage);
+                Tensor out = ggml_add(c.get(), mm, bias);
+                ggml_set_output(out);
+
+                Tensor other = nullptr;
+                if (kind == "sum") other = add;
+                else if (kind == "relu") other = relu;
+                else if (kind == "side") other = ggml_add(c.get(), a, a);
+
+                auto* graph = ggml_new_graph_custom(c.get(), 64, false);
+                if (other) {
+                    ggml_set_output(other);
+                    ggml_build_forward_expand(graph, other);
+                }
+                ggml_build_forward_expand(graph, out);
+
+                std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> tmp{
+                    ggml_backend_alloc_ctx_tensors(c.get(), be), ggml_backend_buffer_free};
+                ASSERT_TRUE(tmp);
+                ggml_backend_buffer_set_usage(tmp.get(), GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+
+                for (int pass = 0; pass < (hot ? 2 : 1); ++pass) {
+                    const bool change_b = (pass != 0) && (kind == "bias_write" || separate_b || dynamic_b);
+                    const bool change_w = (pass != 0) && (kind == "kernel_write" || dynamic_w);
+                    const float a0 = (pass != 0 && kind == "signal") ? 1.75f : 0.75f;
+                    const float shift = change_b ? 0.5f : -0.5f;
+                    const int sign = change_w ? -1 : 1;
+
+                    std::vector<float> bias_data(static_cast<size_t>(count), view ? 0.5f : shift);
+                    if (view) {
+                        std::fill(bias_data.begin() + start, bias_data.begin() + start + K, shift);
+                    }
+                    if (pass == 0 || change_w) {
+                        if (q8) {
+                            std::vector<float> wf(static_cast<size_t>(K * D), 0.0f);
+                            for (int i = 0; i < K; ++i) wf[static_cast<size_t>(i * D + (i % D))] = static_cast<float>(sign);
+                            Bytes raw(ggml_nbytes(W));
+                            ASSERT_EQ(ggml_quantize_chunk(W->type, wf.data(), raw.data(), 0, K, D, nullptr), raw.size());
+                            ggml_backend_tensor_set(W, raw.data(), 0, raw.size());
+                        } else {
+                            std::vector<ggml_fp16_t> wh(static_cast<size_t>(K * K), ggml_fp32_to_fp16(0.0f));
+                            for (int i = 0; i < K; ++i) wh[static_cast<size_t>(i * K + i)] = ggml_fp32_to_fp16(static_cast<float>(sign));
+                            ggml_backend_tensor_set(W, wh.data(), 0, ggml_nbytes(W));
+                        }
+                    }
+                    if (pass == 0 || change_b) {
+                        ggml_backend_tensor_set(storage, bias_data.data(), 0, ggml_nbytes(storage));
+                    }
+                    if (other) {
+                        std::vector<float> sentinel(static_cast<size_t>(D), -7.0f);
+                        ggml_backend_tensor_set(other, sentinel.data(), 0, ggml_nbytes(other));
+                    }
+                    std::vector<float> va(static_cast<size_t>(D), a0);
+                    std::vector<float> vb(static_cast<size_t>(D), 0.25f);
+                    ggml_backend_tensor_set(a, va.data(), 0, ggml_nbytes(a));
+                    ggml_backend_tensor_set(b, vb.data(), 0, ggml_nbytes(b));
+
+                    ASSERT_EQ(ggml_backend_graph_compute(be, graph), GGML_STATUS_SUCCESS);
+                    ggml_backend_synchronize(be);
+
+                    std::vector<float> got(static_cast<size_t>(K));
+                    ggml_backend_tensor_get(out, got.data(), 0, ggml_nbytes(out));
+                    const float want = static_cast<float>(sign) * (a0 + 0.25f) + shift;
+                    for (float v : got) {
+                        ASSERT_TRUE(std::isfinite(v) && std::fabs(v - want) <= tol);
+                    }
+                    if (other) {
+                        std::vector<float> ogot(static_cast<size_t>(D));
+                        ggml_backend_tensor_get(other, ogot.data(), 0, ggml_nbytes(other));
+                        const float owant = (kind == "side") ? (a0 * 2.0f) : (a0 + 0.25f);
+                        for (float v : ogot) {
+                            ASSERT_TRUE(std::isfinite(v) && std::fabs(v - owant) <= tol);
+                        }
+                    }
+                }
+
+                tmp.reset();
+                sep_buf.reset();
+                weights.reset();
+                const std::string stats = free_and_collect_stats(be);
+                if (stats.find("mode=npu") != std::string::npos && expect_fused) {
+                    const std::string want_fused = hot ? "llm_fused=2 " : "llm_fused=1 ";
+                    ASSERT_TRUE(stats.find(want_fused) != std::string::npos);
+                    ASSERT_TRUE(stats.find("cpu_fallback_ops=0 ") != std::string::npos);
+                }
+            }
+        });
+    }
+
+    // 8. Two-layer LSTM Predictor + Joint regression: bias views/broadcast/repeat,
+    //    cross-graph bias swap (jb -> alt), separate bias buffer write, side branch, and tail scale.
+    s.test("RNN-T 2L LSTM Predictor + Joint (Q8_0): bias views/swap, separate bias write, side branch & tail scale", [&]() {
+        constexpr int D = 64, V = 128;
+        const std::vector<std::string> cases = {
+            "plain", "alt", "same", "view", "scalar", "repeat", "swap", "bias_separate", "side", "scale"
+        };
+        auto put_identity_q8 = [](Tensor t) {
+            const int n = static_cast<int>(t->ne[1]);
+            std::vector<float> xf(static_cast<size_t>(D * n), 0.0f);
+            for (int i = 0; i < n; ++i) xf[static_cast<size_t>(i * D + (i % D))] = 1.0f;
+            Bytes q(ggml_nbytes(t));
+            ASSERT_EQ(ggml_quantize_chunk(GGML_TYPE_Q8_0, xf.data(), q.data(), 0, n, D, nullptr), q.size());
+            ggml_backend_tensor_set(t, q.data(), 0, q.size());
+        };
+        auto set_f32 = [](Tensor t, const std::vector<float>& vals) {
+            ASSERT_EQ(ggml_nbytes(t), vals.size() * sizeof(float));
+            ggml_backend_tensor_set(t, vals.data(), 0, ggml_nbytes(t));
+        };
+        auto check_f32 = [](Tensor t, float want) {
+            std::vector<float> got(static_cast<size_t>(ggml_nelements(t)));
+            ggml_backend_tensor_get(t, got.data(), 0, ggml_nbytes(t));
+            for (float v : got) {
+                ASSERT_TRUE(std::isfinite(v) && std::fabs(v - want) <= 0.01f);
+            }
+        };
+
+        for (const auto& kind : cases) {
+            const bool warm = (kind == "swap" || kind == "same" || kind == "bias_separate");
+            const bool separate_b = (kind == "bias_separate");
+            const bool expect_fused = (kind != "side" && kind != "scale");
+
+            ggml_backend_t be = init_cv_with_stats(s.dev);
+            auto w = std::unique_ptr<ggml_context, decltype(&ggml_free)>(
+                ggml_init({8u << 20, nullptr, true}), ggml_free);
+            auto p = std::unique_ptr<ggml_context, decltype(&ggml_free)>(
+                ggml_init({1u << 20, nullptr, true}), ggml_free);
+            ASSERT_TRUE(w && p);
+
+            Tensor emb = ggml_new_tensor_2d(w.get(), GGML_TYPE_F16, D, V);
+            Tensor wi[2], wh[2], bi[2], bh[2];
+            for (int l = 0; l < 2; ++l) {
+                wi[l] = ggml_new_tensor_2d(w.get(), GGML_TYPE_F32, D, 4 * D);
+                wh[l] = ggml_dup_tensor(w.get(), wi[l]);
+                bi[l] = ggml_new_tensor_1d(w.get(), GGML_TYPE_F32, 4 * D);
+                bh[l] = ggml_dup_tensor(w.get(), bi[l]);
+            }
+            Tensor proj = ggml_new_tensor_2d(w.get(), GGML_TYPE_Q8_0, D, D);
+            Tensor head = ggml_new_tensor_2d(w.get(), GGML_TYPE_Q8_0, D, V);
+            Tensor dp = ggml_new_tensor_1d(w.get(), GGML_TYPE_F32, D);
+            const int jb_len = (kind == "view") ? 2 * V : (kind == "scalar" ? 1 : (kind == "repeat" ? 16 : V));
+            Tensor jb = ggml_new_tensor_1d(separate_b ? p.get() : w.get(), GGML_TYPE_F32, jb_len);
+            Tensor alt = ggml_new_tensor_1d(w.get(), GGML_TYPE_F32, V);
+
+            std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> weights{
+                ggml_backend_alloc_ctx_tensors(w.get(), be), ggml_backend_buffer_free};
+            ASSERT_TRUE(weights);
+            ggml_backend_buffer_set_usage(weights.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+            std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> sep_buf{
+                nullptr, ggml_backend_buffer_free};
+            if (separate_b) {
+                sep_buf.reset(ggml_backend_alloc_ctx_tensors(p.get(), be));
+                ASSERT_TRUE(sep_buf);
+                ggml_backend_buffer_set_usage(sep_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            }
+
+            std::vector<ggml_fp16_t> zeros(static_cast<size_t>(D * V), ggml_fp32_to_fp16(0.0f));
+            ggml_backend_tensor_set(emb, zeros.data(), 0, ggml_nbytes(emb));
+            for (int l = 0; l < 2; ++l) {
+                for (Tensor m : {wi[l], wh[l], bi[l], bh[l]}) {
+                    set_f32(m, std::vector<float>(static_cast<size_t>(ggml_nelements(m)), 0.0f));
+                }
+            }
+            put_identity_q8(proj);
+            put_identity_q8(head);
+            set_f32(dp, std::vector<float>(D, 0.25f));
+            std::vector<float> jb_vals(static_cast<size_t>(jb_len), -0.5f);
+            if (kind == "view") std::fill(jb_vals.begin(), jb_vals.begin() + V, 0.5f);
+            set_f32(jb, jb_vals);
+            set_f32(alt, std::vector<float>(V, 0.5f));
+
+            for (int round = 0; round < (warm ? 2 : 1); ++round) {
+                const bool alternate = (kind == "alt") || (kind == "swap" && round == 1);
+                if (separate_b && round == 1) {
+                    set_f32(jb, std::vector<float>(V, 0.5f));
+                }
+                auto c = std::unique_ptr<ggml_context, decltype(&ggml_free)>(
+                    ggml_init({8u << 20, nullptr, true}), ggml_free);
+                ASSERT_TRUE(c);
+
+                Tensor tok = ggml_new_tensor_1d(c.get(), GGML_TYPE_I32, 1);
+                Tensor enc = ggml_new_tensor_1d(c.get(), GGML_TYPE_F32, D);
+                ggml_set_input(tok);
+                ggml_set_input(enc);
+                Tensor x = ggml_reshape_2d(c.get(), ggml_get_rows(c.get(), emb, tok), D, 1);
+                Tensor h[2], cell[2], s_node = nullptr;
+                for (int l = 0; l < 2; ++l) {
+                    h[l] = ggml_dup_tensor(c.get(), enc);
+                    cell[l] = ggml_dup_tensor(c.get(), enc);
+                    ggml_set_input(h[l]);
+                    ggml_set_input(cell[l]);
+                    Tensor pi = ggml_add(c.get(), ggml_mul_mat(c.get(), wi[l], x), bi[l]);
+                    Tensor ph = ggml_add(c.get(), ggml_mul_mat(c.get(), wh[l], h[l]), bh[l]);
+                    Tensor g = ggml_add(c.get(), pi, ph);
+                    auto gate = [&](int offset) {
+                        Tensor plane = ggml_view_2d(
+                            c.get(), g, D, 1, g->nb[1], static_cast<size_t>(D * offset) * sizeof(float));
+                        Tensor row = ggml_cont(c.get(), plane);
+                        return offset == 2 ? ggml_tanh(c.get(), row) : ggml_sigmoid(c.get(), row);
+                    };
+                    s_node = ggml_add(c.get(), ggml_mul(c.get(), gate(1), cell[l]), ggml_mul(c.get(), gate(0), gate(2)));
+                    x = ggml_mul(c.get(), gate(3), ggml_tanh(c.get(), s_node));
+                }
+                Tensor dec = ggml_add(c.get(), ggml_mul_mat(c.get(), proj, x), dp);
+                Tensor pre = ggml_relu(c.get(), ggml_add(c.get(), enc, ggml_reshape_2d(c.get(), dec, D, 1)));
+                Tensor mm = ggml_mul_mat(c.get(), head, pre);
+                Tensor shift = (kind == "view")
+                                   ? ggml_view_1d(c.get(), jb, V, static_cast<size_t>(V) * sizeof(float))
+                                   : (kind == "repeat" ? ggml_repeat(c.get(), jb, mm) : (alternate ? alt : jb));
+                Tensor raw = ggml_add(c.get(), mm, shift);
+                Tensor out = (kind == "scale") ? ggml_scale(c.get(), raw, 2.0f) : raw;
+                Tensor side = (kind == "side") ? ggml_add(c.get(), enc, enc) : nullptr;
+
+                auto* graph = ggml_new_graph_custom(c.get(), 256, false);
+                auto add_out = [&](Tensor t) {
+                    ggml_set_output(t);
+                    ggml_build_forward_expand(graph, t);
+                };
+                if (side) add_out(side);
+                add_out(out);
+                if (kind != "scale") {
+                    add_out(dec);
+                    add_out(x);
+                    add_out(s_node);
+                }
+
+                std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> tmp{
+                    ggml_backend_alloc_ctx_tensors(c.get(), be), ggml_backend_buffer_free};
+                ASSERT_TRUE(tmp);
+                ggml_backend_buffer_set_usage(tmp.get(), GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+
+                int32_t token = 7;
+                if (side) set_f32(side, std::vector<float>(D, -7.0f));
+                set_f32(out, std::vector<float>(V, -7.0f));
+                ggml_backend_tensor_set(tok, &token, 0, sizeof(token));
+                set_f32(enc, std::vector<float>(D, 0.75f));
+                for (int l = 0; l < 2; ++l) {
+                    set_f32(h[l], std::vector<float>(D, 0.0f));
+                    set_f32(cell[l], std::vector<float>(D, 0.0f));
+                }
+
+                ASSERT_EQ(ggml_backend_graph_compute(be, graph), GGML_STATUS_SUCCESS);
+                ggml_backend_synchronize(be);
+
+                const float want_out = (kind == "scale") ? 1.0f
+                                       : ((alternate || (separate_b && round == 1)) ? 1.5f : 0.5f);
+                check_f32(out, want_out);
+                if (side) check_f32(side, 1.5f);
+                if (kind != "scale") {
+                    check_f32(dec, 0.25f);
+                    check_f32(x, 0.0f);
+                    check_f32(s_node, 0.0f);
+                }
+            }
+
+            sep_buf.reset();
+            weights.reset();
+            const std::string stats = free_and_collect_stats(be);
+            if (stats.find("mode=npu") != std::string::npos && expect_fused) {
+                const std::string want_fused = warm ? "llm_fused=2 " : "llm_fused=1 ";
+                ASSERT_TRUE(stats.find(want_fused) != std::string::npos);
+                ASSERT_TRUE(stats.find("cpu_fallback_ops=0 ") != std::string::npos);
+            }
+        }
     });
 
     std::printf("Audio ops parity: %d passed, %d failed\n", s.passed, s.failed);
