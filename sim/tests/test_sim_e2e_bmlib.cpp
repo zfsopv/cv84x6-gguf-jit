@@ -1,5 +1,6 @@
 #include "cv84x6/isa.hpp"
 #include "cv84x6/jit_c2c.hpp"
+#include "cv84x6/jit_matmul.hpp"
 #include "cv84x6/runtime.hpp"
 #include "cv84x6/types.hpp"
 #include "sim_timing.hpp"
@@ -553,6 +554,188 @@ TEST_CASE(sim_pcie_slab_logical_slice_oob_detected) {
     std::vector<uint8_t> b_after(4096, 0);
     b.download(b_after.data(), b_after.size(), 0);
     ASSERT_EQ(std::memcmp(b_after.data(), guard_pat.data(), guard_pat.size()), 0);
+}
+
+TEST_CASE(e2e_quad_projection_exchange_bit_exact_with_poison) {
+    // Full-CPU 4-chip bit-exact verification (with LMEM/ION NaN poison enabled) for
+    // ProjectionExchange on BOTH quad_pcie_sw (Overlapped 6-step Ring) and
+    // quad_pcie_cascade (Overlapped Full-Duplex 2S+1 Cascade), including non-uniform
+    // stripe sizes (N=2560 and prime-grouped N=4*37*16=2368).
+    struct QuadExCase {
+        const char* topo;
+        C2cTopologyKind expected_kind;
+        bool is_cascade;
+        uint32_t M;
+        uint32_t N;
+    };
+    const QuadExCase cases[] = {
+        {"quad_pcie_sw",      C2cTopologyKind::QuadSwitch,  false, 128u, 2560u},
+        {"quad_pcie_cascade", C2cTopologyKind::QuadCascade, true,  128u, 2560u},
+        {"quad_pcie_sw",      C2cTopologyKind::QuadSwitch,  false, 128u, 2368u},
+        {"quad_pcie_cascade", C2cTopologyKind::QuadCascade, true,  128u, 2368u},
+    };
+
+    for (const auto& tc : cases) {
+        ::setenv("CV84X6_SIM_CUDA", "0", 1);
+        reset_sim(tc.topo, "full_cpu", "1");
+
+        BareRuntime rt0(0), rt1(1), rt2(2), rt3(3);
+        BareRuntime* rts[4] = {&rt0, &rt1, &rt2, &rt3};
+        MultiDeviceGroup grp({&rt0, &rt1, &rt2, &rt3}, /*force_host_xfer=*/false);
+        ASSERT_TRUE(grp.c2c_allreduce_ready());
+        ASSERT_TRUE(grp.c2c_status().topology_kind == tc.expected_kind);
+
+        Dq2MatMulConfig mm;
+        mm.M = tc.M;
+        mm.N = tc.N;
+        mm.K = 64u;
+        mm.group_size = 32u;
+        mm.weight_bits = 4u;
+        mm.tag_input = 4u;
+        mm.tag_output = 4u;
+        mm.tag_weight = 9u;
+        mm.tag_scale_zp = 6u;
+        const size_t x_bytes = static_cast<size_t>(mm.M) * mm.K * 2u;
+        const size_t y_bytes = static_cast<size_t>(mm.M) * mm.N * 2u;
+        mm.offset_input = 0ULL;
+        mm.offset_output = align_up_sz(x_bytes, 4096u);
+        const uint64_t scratch_off = align_up_sz(mm.offset_output + y_bytes, 4096u);
+        const size_t act_bytes = static_cast<size_t>(scratch_off) + y_bytes + 4096u;
+        const size_t w_bytes = static_cast<size_t>(mm.N) * (mm.K / 2u);
+        const size_t q_bytes = static_cast<size_t>(mm.N) * (mm.K / mm.group_size) * 4u;
+
+        std::vector<uint16_t> x_in(static_cast<size_t>(mm.M) * mm.K);
+        for (size_t i = 0; i < x_in.size(); ++i) {
+            x_in[i] = f32_to_bf16(0.0625f * static_cast<float>(static_cast<int>(i % 29u) - 14));
+        }
+        std::array<std::vector<uint8_t>, 4> ws;
+        std::array<std::vector<uint32_t>, 4> qs;
+        for (uint32_t r = 0; r < 4u; ++r) {
+            ws[r].resize(w_bytes);
+            qs[r].resize(q_bytes / 4u);
+            for (size_t i = 0; i < w_bytes; ++i) {
+                ws[r][i] = static_cast<uint8_t>(((i * (r + 3u) + 5u) & 0xFu) |
+                                                ((((i * (r + 7u) + 1u) & 0xFu) << 4)));
+            }
+            for (size_t i = 0; i < qs[r].size(); ++i) {
+                qs[r][i] = pack_dq2_scale_zp(f32_to_bf16(0.03125f), f32_to_bf16(7.5f));
+            }
+        }
+
+        auto run_mode = [&](bool use_overlap) {
+            std::vector<IonBuffer> act_b, w_b, q_b, cdma_b;
+            std::vector<UploadedCmdBuffer> ups;
+            std::array<MultiFullnetRequest, 4> reqs;
+            for (uint32_t r = 0; r < 4u; ++r) {
+                act_b.push_back(rts[r]->alloc_ion(act_bytes));
+                w_b.push_back(rts[r]->alloc_ion(w_bytes + 4096u));
+                q_b.push_back(rts[r]->alloc_ion(q_bytes + 4096u));
+                act_b[r].upload(x_in.data(), x_bytes, mm.offset_input);
+                w_b[r].upload(ws[r].data(), w_bytes, 0);
+                q_b[r].upload(qs[r].data(), q_bytes, 0);
+
+                MultiCoreCmdBuffer cmd(kCoreNum, 0u);
+                if (use_overlap) {
+                    C2cProjection ex{scratch_off, 0u, false, 4u, r, tc.is_cascade};
+                    emit_dq2_matmul_4core(cmd, mm, &ex);
+                    ASSERT_TRUE(ex.emitted);
+                } else {
+                    emit_dq2_matmul_4core(cmd, mm, nullptr);
+                    uint16_t msg = 0x18u;
+                    uint32_t seq = 0u;
+                    emit_c2c_allreduce_bf16_nchip(cmd, 4u, r, tc.expected_kind, mm.tag_output,
+                                                  mm.offset_output, mm.offset_output,
+                                                  mm.M * mm.N, msg, seq, true);
+                }
+                cmd.finalize();
+                ups.push_back(rts[r]->upload_cmd_buffer(cmd));
+                cdma_b.push_back(rts[r]->alloc_ion(std::max<size_t>(cmd.cdma().size(), 128u)));
+                cdma_b[r].upload(cmd.cdma().data(), cmd.cdma().size());
+
+                ups[r].fill_request(reqs[r]);
+                reqs[r].inputs.push_back({act_b[r].device_addr(), make_tagged_addr(4u, 0ULL),
+                                          static_cast<uint32_t>(act_bytes)});
+                reqs[r].inputs.push_back({w_b[r].device_addr(), make_tagged_addr(9u, 0ULL),
+                                          static_cast<uint32_t>(w_bytes + 4096u)});
+                reqs[r].inputs.push_back({q_b[r].device_addr(), make_tagged_addr(6u, 0ULL),
+                                          static_cast<uint32_t>(q_bytes + 4096u)});
+                reqs[r].sccl = grp.sccl_info(r);
+                reqs[r].cdma_cmd_addrs[0] = cdma_b[r].device_addr();
+                reqs[r].cdma_cmd_nums[0] = cmd.cdma().cmd_count();
+            }
+            for (uint32_t r = 0; r < 4u; ++r) rts[r]->launch_async(reqs[r]);
+            grp.sync_all();
+
+            std::array<std::vector<uint16_t>, 4> outs;
+            for (uint32_t r = 0; r < 4u; ++r) {
+                outs[r].resize(static_cast<size_t>(mm.M) * mm.N);
+                act_b[r].download(outs[r].data(), y_bytes, mm.offset_output);
+                if (r > 0u) {
+                    ASSERT_EQ(std::memcmp(outs[0].data(), outs[r].data(), y_bytes), 0);
+                }
+            }
+            for (uint16_t v : outs[0]) {
+                ASSERT_TRUE(std::isfinite(bf16_to_f32(v)));
+            }
+            return outs[0];
+        };
+
+        // Capture exact per-rank partial outputs (matmul only, no C2C) to verify 0-ULP exact
+        // hardware BF16 reduction order on both QuadSwitch Ring and QuadCascade Tree!
+        std::array<std::vector<uint16_t>, 4> partials;
+        for (uint32_t r = 0; r < 4u; ++r) {
+            IonBuffer ab = rts[r]->alloc_ion(act_bytes);
+            IonBuffer wb = rts[r]->alloc_ion(w_bytes + 4096u);
+            IonBuffer qb = rts[r]->alloc_ion(q_bytes + 4096u);
+            ab.upload(x_in.data(), x_bytes, mm.offset_input);
+            wb.upload(ws[r].data(), w_bytes, 0);
+            qb.upload(qs[r].data(), q_bytes, 0);
+            MultiCoreCmdBuffer cmd(kCoreNum, 0u);
+            emit_dq2_matmul_4core(cmd, mm, nullptr);
+            cmd.finalize();
+            auto up = rts[r]->upload_cmd_buffer(cmd);
+            MultiFullnetRequest req;
+            up.fill_request(req);
+            req.inputs.push_back({ab.device_addr(), make_tagged_addr(4u, 0ULL),
+                                  static_cast<uint32_t>(act_bytes)});
+            req.inputs.push_back({wb.device_addr(), make_tagged_addr(9u, 0ULL),
+                                  static_cast<uint32_t>(w_bytes + 4096u)});
+            req.inputs.push_back({qb.device_addr(), make_tagged_addr(6u, 0ULL),
+                                  static_cast<uint32_t>(q_bytes + 4096u)});
+            rts[r]->launch_sync(req);
+            partials[r].resize(static_cast<size_t>(mm.M) * mm.N);
+            ab.download(partials[r].data(), y_bytes, mm.offset_output);
+        }
+
+        const auto y_ov = run_mode(true);
+        const auto y_ref = run_mode(false);
+        if (tc.is_cascade) {
+            // Cascade tree sum ((p0+p1)+(p2+p3)) is 0-ULP bit-exact vs serial Cascade AND partials!
+            ASSERT_EQ(std::memcmp(y_ov.data(), y_ref.data(), y_bytes), 0);
+            for (size_t idx = 0; idx < y_ov.size(); ++idx) {
+                const uint16_t s01 = f32_to_bf16(bf16_to_f32(partials[0][idx]) + bf16_to_f32(partials[1][idx]));
+                const uint16_t s23 = f32_to_bf16(bf16_to_f32(partials[2][idx]) + bf16_to_f32(partials[3][idx]));
+                const uint16_t exp = f32_to_bf16(bf16_to_f32(s01) + bf16_to_f32(s23));
+                ASSERT_EQ(y_ov[idx], exp);
+            }
+        } else {
+            // Switch 6-step Ring reduces quarter q (core = col / (N/4)) starting at rank (q+1)&3:
+            //   (((p[(q+1)&3] + p[(q+2)&3]) + p[(q+3)&3]) + p[q]).
+            // Verify 0-ULP bit-exact match for every single element!
+            const uint32_t core_n = mm.N / kCoreNum;
+            for (uint32_t m = 0; m < mm.M; ++m) {
+                for (uint32_t n = 0; n < mm.N; ++n) {
+                    const size_t idx = static_cast<size_t>(m) * mm.N + n;
+                    const uint32_t q = n / core_n;
+                    uint16_t acc = partials[(q + 1u) & 3u][idx];
+                    acc = f32_to_bf16(bf16_to_f32(acc) + bf16_to_f32(partials[(q + 2u) & 3u][idx]));
+                    acc = f32_to_bf16(bf16_to_f32(acc) + bf16_to_f32(partials[(q + 3u) & 3u][idx]));
+                    acc = f32_to_bf16(bf16_to_f32(acc) + bf16_to_f32(partials[q][idx]));
+                    ASSERT_EQ(y_ov[idx], acc);
+                }
+            }
+        }
+    }
 }
 
 } // namespace

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "cv84x6/jit_c2c.hpp"
 #include "layer_bindings.hpp"
 
 namespace cv84x6::backend {
@@ -30,8 +31,11 @@ inline detail::LayerBindings unbind_tp_prefill_layer(TransformerLayerConfig& cfg
 }
 
 inline void append_tp_pair_layer(MultiCoreCmdBuffer& cmd, TransformerLayerConfig cfg,
-                                 uint16_t& msg, uint32_t& seq, bool overlap = false) {
-    C2cProjection exchange{cfg.neuron.norm, seq};
+                                 uint16_t& msg, uint32_t& seq, bool overlap = false,
+                                 uint32_t n_ranks = 2u, uint32_t rank = 0u,
+                                 C2cTopologyKind c2c_topo = C2cTopologyKind::DualDirect) {
+    C2cProjection exchange{cfg.neuron.norm, seq, false, n_ranks, rank,
+                           c2c_topo == C2cTopologyKind::QuadCascade};
     auto reduce = [&] {
         if (exchange.emitted) {
             seq = exchange.sequence;
@@ -39,9 +43,9 @@ inline void append_tp_pair_layer(MultiCoreCmdBuffer& cmd, TransformerLayerConfig
             return;
         }
         // Both projection emitters finish with a four-core barrier.
-        emit_c2c_allreduce_bf16_2chip(cmd, kTagActNeuron, cfg.neuron.proj_tmp,
-                                     cfg.neuron.proj_tmp, cfg.M * cfg.hidden_size, msg, seq,
-                                     /*skip_start_barrier=*/true);
+        emit_c2c_allreduce_bf16_nchip(cmd, n_ranks, rank, c2c_topo, kTagActNeuron, cfg.neuron.proj_tmp,
+                                      cfg.neuron.proj_tmp, cfg.M * cfg.hidden_size, msg, seq,
+                                      /*skip_start_barrier=*/true);
         exchange.sequence = seq;
     };
     cfg.skip_post_attn_res_norm = true;

@@ -3862,6 +3862,141 @@ TEST_CASE(c2c_l2_direct_fuse_resnorm_and_resadd_bit_exact) {
     }
 }
 
+// ============================================================================
+// Medium Prefill Threshold (OPT-1a) & 4-Chip Switch/Cascade ProjectionExchange (OPT-1c)
+// ============================================================================
+TEST_CASE(c2c_projection_medium_prefill_and_4chip_verify) {
+    // 1. 2-Chip medium prefill (M=128, N=2560 -> 640 KiB) bit-exact vs serial matmul + AllReduce
+    {
+        Dq2MatMulConfig mm;
+        mm.M = 128u;
+        mm.N = 2560u;
+        mm.K = 64u;
+        mm.group_size = 32u;
+        mm.weight_bits = 4u;
+        mm.tag_input = kTagActNeuron;
+        mm.tag_output = kTagActNeuron;
+        mm.tag_weight = kTagLayerWeights;
+        mm.tag_scale_zp = 6u;
+        const uint64_t x_bytes = static_cast<uint64_t>(mm.M) * mm.K * 2ULL;
+        const uint64_t y_bytes = static_cast<uint64_t>(mm.M) * mm.N * 2ULL;
+        mm.offset_input = 0ULL;
+        mm.offset_output = align_up_sz(x_bytes, 4096ULL);
+        const uint64_t scratch_off = align_up_sz(mm.offset_output + y_bytes, 4096ULL);
+
+        MultiCoreCmdBuffer cmd_ov(4, 0);
+        C2cProjection ex{scratch_off, 0u, false, 2u, 0u, false};
+        emit_dq2_matmul_4core(cmd_ov, mm, &ex);
+        ASSERT_TRUE(ex.emitted);
+        cmd_ov.finalize();
+        ASSERT_TRUE(verify_cmd_buffer(cmd_ov).ok);
+
+        MultiCoreCmdBuffer cmd_ref(4, 0);
+        emit_dq2_matmul_4core(cmd_ref, mm, nullptr);
+        uint16_t rmsg = 0x18u;
+        uint32_t rseq = 0u;
+        emit_c2c_allreduce_bf16_2chip(cmd_ref, mm.tag_output, mm.offset_output, mm.offset_output,
+                                      mm.M * mm.N, rmsg, rseq, true);
+        cmd_ref.finalize();
+        ASSERT_TRUE(verify_cmd_buffer(cmd_ref).ok);
+
+        const size_t act_sz = static_cast<size_t>(scratch_off + y_bytes + 4096ULL);
+        const size_t w_sz = static_cast<size_t>(mm.N) * (mm.K / 2u);
+        const size_t q_sz = static_cast<size_t>(mm.N) * (mm.K / mm.group_size) * 4u;
+        std::vector<uint16_t> x_in(static_cast<size_t>(mm.M) * mm.K);
+        for (size_t i = 0; i < x_in.size(); ++i) {
+            x_in[i] = f32_to_bf16(0.0625f * static_cast<float>(static_cast<int>(i % 29u) - 14));
+        }
+        std::array<std::vector<uint8_t>, 2> ws;
+        std::array<std::vector<uint32_t>, 2> qs;
+        for (size_t r = 0; r < 2u; ++r) {
+            ws[r].resize(w_sz);
+            qs[r].resize(q_sz / 4u);
+            for (size_t i = 0; i < w_sz; ++i) {
+                ws[r][i] = static_cast<uint8_t>(((i * (r + 3u) + 5u) & 0xFu) |
+                                                ((((i * (r + 7u) + 1u) & 0xFu) << 4)));
+            }
+            for (size_t i = 0; i < qs[r].size(); ++i) {
+                qs[r][i] = pack_dq2_scale_zp(f32_to_bf16(0.03125f), f32_to_bf16(7.5f));
+            }
+        }
+
+        auto run_pair = [&](const MultiCoreCmdBuffer& cmd) {
+            IsaEmulator e0, e1;
+            for (size_t r = 0; r < 2u; ++r) {
+                auto& e = (r == 0u) ? e0 : e1;
+                e.alloc_region(mm.tag_input, act_sz, true, true);
+                e.alloc_region(mm.tag_weight, w_sz + 4096u, false, false);
+                e.alloc_region(mm.tag_scale_zp, q_sz + 4096u, false, false);
+                e.write_region(mm.tag_input, mm.offset_input, x_in.data(), x_bytes);
+                e.write_region(mm.tag_weight, 0ULL, ws[r].data(), w_sz);
+                e.write_region(mm.tag_scale_zp, 0ULL, qs[r].data(), q_sz);
+            }
+            ASSERT_TRUE(IsaEmulator::execute_dual_rank_c2c(e0, e1, cmd, cmd, true).ok);
+            std::vector<uint16_t> out0(static_cast<size_t>(mm.M) * mm.N), out1(static_cast<size_t>(mm.M) * mm.N);
+            e0.read_region(mm.tag_output, mm.offset_output, out0.data(), y_bytes);
+            e1.read_region(mm.tag_output, mm.offset_output, out1.data(), y_bytes);
+            ASSERT_EQ(std::memcmp(out0.data(), out1.data(), y_bytes), 0);
+            return out0;
+        };
+
+        const auto y_ov = run_pair(cmd_ov);
+        const auto y_ref = run_pair(cmd_ref);
+        ASSERT_EQ(std::memcmp(y_ov.data(), y_ref.data(), y_bytes), 0);
+    }
+
+    // 2. 4-Chip QuadSwitch & QuadCascade ProjectionExchange ISA verification (single-K & multi-K)
+    for (bool is_cascade : {false, true}) {
+        for (uint32_t K : {64u, 2048u}) {
+            Dq2MatMulConfig mm;
+            mm.M = (K == 64u) ? 256u : 512u;
+            mm.N = 2560u;
+            mm.K = K;
+            mm.group_size = 32u;
+            mm.weight_bits = 4u;
+            mm.tag_input = kTagActNeuron;
+            mm.tag_output = kTagActNeuron;
+            mm.tag_weight = kTagLayerWeights;
+            mm.tag_scale_zp = 6u;
+            mm.offset_input = 0ULL;
+            mm.offset_output = align_up_sz(static_cast<uint64_t>(mm.M) * mm.K * 2ULL, 4096ULL);
+            const uint64_t scratch_off =
+                align_up_sz(mm.offset_output + static_cast<uint64_t>(mm.M) * mm.N * 2ULL, 4096ULL);
+
+            std::array<uint32_t, 4> seq_deltas{};
+            for (uint32_t r = 0; r < 4u; ++r) {
+                MultiCoreCmdBuffer cmd(4, 0);
+                C2cProjection ex{scratch_off, 0u, false, 4u, r, is_cascade};
+                emit_dq2_matmul_4core(cmd, mm, &ex);
+                ASSERT_TRUE(ex.emitted);
+                seq_deltas[r] = ex.sequence;
+                cmd.finalize();
+                std::vector<TensorBinding> binds = {
+                    {0x100000000ULL, make_tagged_addr(kTagActNeuron, 0), 0},
+                    {0x200000000ULL, make_tagged_addr(kTagLayerWeights, 0), 0},
+                    {0x300000000ULL, make_tagged_addr(6u, 0), 0},
+                };
+                VerifyOptions vopts;
+                vopts.strict_bindings = true;
+                ASSERT_TRUE(verify_cmd_buffer(cmd, binds, vopts).ok);
+                ASSERT_EQ(cmd.cdma().cmd_count(), seq_deltas[r] * 10u + 1u);
+            }
+            if (!is_cascade) {
+                // Switch 6-step Ring: all 4 ranks emit identical 6*S CDMA ops
+                ASSERT_EQ(seq_deltas[0], seq_deltas[1]);
+                ASSERT_EQ(seq_deltas[1], seq_deltas[2]);
+                ASSERT_EQ(seq_deltas[2], seq_deltas[3]);
+                ASSERT_TRUE(seq_deltas[0] >= 12u && (seq_deltas[0] % 6u) == 0u);
+            } else {
+                // Cascade Full-Duplex 2S+1: outer ranks (0,3) emit S+1, inner ranks (1,2) emit 2S+1
+                ASSERT_EQ(seq_deltas[0], seq_deltas[3]);
+                ASSERT_EQ(seq_deltas[1], seq_deltas[2]);
+                ASSERT_EQ(seq_deltas[1], 2u * (seq_deltas[0] - 1u) + 1u);
+            }
+        }
+    }
+}
+
 int main() {
     return test_fw::run_all("c2c allreduce");
 }

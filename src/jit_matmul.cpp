@@ -1367,6 +1367,32 @@ struct ProjectionExchange {
     uint32_t n_per_core;
     const std::vector<StripeSpec>& stripes;
     bool direct_l2 = true;
+    uint32_t n_ranks = 2u;
+    uint32_t rank = 0u;
+    bool is_cascade = false;
+
+    mutable uint32_t cdma_seq = 0u;
+    mutable uint32_t gdma_bar_seq = 0u;
+    mutable bool has_active_stripe = false;
+    mutable bool has_inflight = false;
+    mutable uint32_t inflight_s = 0u;
+    mutable uint32_t inflight_stage = 0u;
+    mutable uint8_t inflight_post_id = 0u;
+    mutable bool has_outer_bcast = false;
+    mutable uint32_t outer_bcast_s = 0u;
+
+    uint32_t n_stages() const {
+        if (n_ranks == 4u) return is_cascade ? 2u : 6u;
+        return 1u;
+    }
+
+    bool is_cascade_inner() const {
+        return n_ranks == 4u && is_cascade && (rank == 1u || rank == 2u);
+    }
+
+    bool is_cascade_outer() const {
+        return n_ranks == 4u && is_cascade && (rank == 0u || rank == 3u);
+    }
 
     uint64_t packed_addr(uint32_t s) const {
         return make_tagged_addr(cfg.tag_output, scratch + stripes[s].packed_off);
@@ -1376,9 +1402,92 @@ struct ProjectionExchange {
         return kL2SramBaseAddr + (s & 1u) * (kL2SramSizeBytes / 2u);
     }
 
+    void emit_gdma_bar() const {
+        cmd.core(core).emit_gdma_msg_sync(
+            static_cast<uint16_t>(kC2cGdmaBarrierBase + (gdma_bar_seq++ & 1u)), kCoreNum);
+    }
+
+    void emit_cdma_op(uint64_t send_addr, uint32_t send_elems, uint8_t psum_op,
+                      uint64_t recv_addr, uint32_t recv_elems, CdmaReduceOp reduce_op) const {
+        const uint8_t ccl_pre = static_cast<uint8_t>(kC2cCdmaSyncBase + 2u * ((sequence + cdma_seq) & 1u));
+        const uint8_t ccl_post = static_cast<uint8_t>(ccl_pre + 1u);
+        ++cdma_seq;
+        if (core == kCoreNum - 1u) {
+            auto& cdma = cmd.cdma();
+            const auto sync = [&](uint8_t id) {
+                cdma.emit_nop();
+                cdma.emit_tx_send_msg(id, 2u);
+                cdma.emit_tx_wait_msg(id, 2u);
+                cdma.emit_nop();
+            };
+            cmd.core(core).emit_gdma_msg_sync(ccl_pre, 2u);
+            sync(ccl_pre);
+            CdmaSendDesc send;
+            send.intr_en = 1;
+            send.stride_enable = 1;
+            send.nchw_copy = 1;
+            send.src_data_format = DmaFormat::Bf16;
+            send.psum_op = psum_op;
+            send.n_elems = send_elems;
+            send.src_addr = send_addr;
+            cdma.emit_send(send);
+            CdmaRecvDesc recv;
+            recv.intr_en = 0;
+            recv.stride_enable = 1;
+            recv.nchw_copy = 0;
+            recv.dst_data_format = DmaFormat::Bf16;
+            recv.reduce_op = reduce_op;
+            recv.n_elems = recv_elems;
+            recv.dst_addr = recv_addr;
+            cdma.emit_recv(recv);
+            sync(ccl_post);
+        }
+        has_inflight = true;
+        inflight_post_id = ccl_post;
+    }
+
+    void wait_inflight() const {
+        if (!has_inflight) return;
+        if (core == kCoreNum - 1u) {
+            cmd.core(core).emit_gdma_msg_sync(inflight_post_id, 2u);
+        }
+        has_inflight = false;
+    }
+
+    void copy_l2_to_packed(uint32_t s) const {
+        auto& st = cmd.core(core);
+        const auto& sp = stripes[s];
+        const uint64_t core_base = static_cast<uint64_t>(core) * sp.elems * 2u;
+        DmaGeneralDesc copy;
+        copy.src_data_format = DmaFormat::Bf16;
+        copy.src_addr = l2_addr(s) + core_base;
+        copy.dst_addr = packed_addr(s) + core_base;
+        copy.src_wsize = sp.elems;
+        st.emit_dma_general(copy);
+    }
+
+    // 4-core parallel copy of a single Ring quarter q in [0..3] (1/4 of stripe s) from L2 -> packed DDR.
+    void copy_quarter_l2_to_packed(uint32_t s, uint32_t q) const {
+        auto& st = cmd.core(core);
+        const auto& sp = stripes[s];
+        const uint64_t q_base = static_cast<uint64_t>(q) * sp.elems * 2u;
+        const uint32_t per_core = sp.elems / kCoreNum;
+        const uint32_t rem = sp.elems % kCoreNum;
+        const uint32_t cnt = per_core + (core < rem ? 1u : 0u);
+        if (cnt == 0u) return;
+        const uint64_t local_off = static_cast<uint64_t>(core * per_core + std::min(core, rem)) * 2u;
+        DmaGeneralDesc copy;
+        copy.src_data_format = DmaFormat::Bf16;
+        copy.src_addr = l2_addr(s) + q_base + local_off;
+        copy.dst_addr = packed_addr(s) + q_base + local_off;
+        copy.src_wsize = cnt;
+        st.emit_dma_general(copy);
+    }
+
     // Stage one sub-tile (t_idx in [first_tile, first_tile + tile_count)) of stripe s
     // into core's contiguous slice of p.packed (for CDMA_send) and p.l2 (for CDMA_recv NMC Add).
     // With direct_l2, LMEM writes directly to L2 via DMA_tensor, eliminating the DDR(packed)->L2 read.
+    // On 4-chip Cascade outer ranks (0, 3), Stage 0 only sends from packed DDR and never adds into L2.
     void stage_subtile(uint32_t s, uint32_t t_idx, uint32_t local) const {
         auto& st = cmd.core(core);
         const auto& sp = stripes[s];
@@ -1391,6 +1500,7 @@ struct ProjectionExchange {
         auto store = make_l2s_y(sp.tm, cols, cols, local, cfg.tag_output, 0, 0, 0);
         store.dst_addr = packed_addr(s) + core_base + sub_off;
         st.emit_dma_tensor(store);
+        if (is_cascade_outer()) return;
         if (direct_l2) {
             auto store_l2 = store;
             store_l2.dst_addr = l2_addr(s) + core_base + sub_off;
@@ -1404,12 +1514,14 @@ struct ProjectionExchange {
         }
     }
 
-    void drain(uint32_t s) const {
+    void drain_now(uint32_t s) const {
         auto& st = cmd.core(core);
         const auto& sp = stripes[s];
         const uint64_t core_base = static_cast<uint64_t>(core) * sp.elems * 2u;
         const uint64_t p_addr = packed_addr(s) + core_base;
-        if (!direct_l2) {
+        // On 4-chip Cascade inner ranks (1, 2), packed DDR already holds exact S01+S23.
+        const bool from_packed = is_cascade_inner();
+        if (!from_packed && !direct_l2) {
             DmaGeneralDesc copy;
             copy.src_addr = l2_addr(s) + core_base;
             copy.dst_addr = p_addr;
@@ -1418,7 +1530,7 @@ struct ProjectionExchange {
         }
         // With direct_l2, DMA_tensor unpacks straight from L2 SRAM to strided DDR output,
         // eliminating both the L2->DDR(packed) write and DDR(packed)->DDR(output) read.
-        const uint64_t src_base = direct_l2 ? (l2_addr(s) + core_base) : p_addr;
+        const uint64_t src_base = (!from_packed && direct_l2) ? (l2_addr(s) + core_base) : p_addr;
         for (uint32_t i = 0; i < sp.tile_count; ++i) {
             const uint32_t t_idx = sp.first_tile + i;
             const uint32_t local_n_off = t_idx * tn;
@@ -1433,40 +1545,137 @@ struct ProjectionExchange {
         }
     }
 
-    uint8_t handshake(uint32_t s) const {
-        return static_cast<uint8_t>(kC2cCdmaSyncBase + 2u * ((sequence + s) & 1u));
+    // Drain stripe s on loop-deferred paths. On 4-chip Cascade outer ranks (0, 3),
+    // stripe s is drained right after Full-Duplex Outer Round (s+1) delivers it to L2.
+    void drain(uint32_t s) const {
+        if (is_cascade_outer()) return;
+        drain_now(s);
+    }
+
+    // Advance the in-flight 4-chip stripe by one CDMA stage (overlapped across sub-tiles).
+    void advance_stage() const {
+        if (!has_active_stripe || inflight_stage + 1u >= n_stages()) return;
+        const uint32_t s = inflight_s;
+        if (n_ranks == 4u && !is_cascade) {
+            // QuadSwitch 6-step Ring (exact 1.5x bisection BW):
+            //   Hops 0..2: Reduce-Scatter (Add), Hops 3..5: AllGather (Nop)
+            //   Quarter q = sp.elems (1/4 of stripe); send_q=(r+7-k)&3, recv_q=(r+6-k)&3.
+            const uint32_t prev_k = inflight_stage;
+            const uint32_t k = prev_k + 1u;
+            const uint32_t prev_recv_q = (rank + 6u - prev_k) & 3u;
+            const uint32_t send_q = (rank + 7u - k) & 3u;
+            const uint32_t recv_q = (rank + 6u - k) & 3u;
+            const uint32_t q_elems = stripes[s].elems;
+            const uint64_t q_bytes = static_cast<uint64_t>(q_elems) * 2u;
+            const bool is_rs = (k < 3u);
+            wait_inflight();
+            emit_gdma_bar();
+            copy_quarter_l2_to_packed(s, prev_recv_q);
+            emit_gdma_bar();
+            emit_cdma_op(packed_addr(s) + static_cast<uint64_t>(send_q) * q_bytes, q_elems,
+                         is_rs ? 1u : 0u,
+                         l2_addr(s) + static_cast<uint64_t>(recv_q) * q_bytes, q_elems,
+                         is_rs ? CdmaReduceOp::Add : CdmaReduceOp::Nop);
+            inflight_stage = k;
+        } else if (n_ranks == 4u && is_cascade) {
+            // QuadCascade Full-Duplex 2S+1 Block-Pipelined Cascade (exact 2.0x bisection BW):
+            //   Stage 0 (Outer s): Gather s inward + Broadcast (s-1) outward simultaneously.
+            //   Stage 1 (Inner s): Inner ranks 1<->2 Add; Outer ranks drain delivered (s-1).
+            const uint32_t total_elems = stripes[s].elems * kCoreNum;
+            wait_inflight();
+            if (is_cascade_outer()) {
+                if (has_outer_bcast) {
+                    emit_gdma_bar();
+                    drain_now(outer_bcast_s);
+                    has_outer_bcast = false;
+                }
+            } else {
+                emit_gdma_bar();
+                copy_l2_to_packed(s);
+                emit_gdma_bar();
+                emit_cdma_op(packed_addr(s), total_elems, 1u, l2_addr(s), total_elems, CdmaReduceOp::Add);
+            }
+            inflight_stage = 1u;
+        }
+    }
+
+    // Called at mid-stripe sub-tile boundaries to overlap 4-chip Ring hops / Cascade Inner with TIU.
+    void step_mid_tile() const {
+        if (has_active_stripe && inflight_stage + 1u < n_stages()) {
+            advance_stage();
+        }
     }
 
     void rendezvous(uint32_t s) const {
-        auto& st = cmd.core(core);
-        if (s && core == kCoreNum - 1u) st.emit_gdma_msg_sync(handshake(s - 1u) + 1u, 2u);
-        st.emit_gdma_msg_sync(kC2cGdmaBarrierBase + (s & 1u), kCoreNum);
+        if (has_active_stripe) {
+            while (inflight_stage + 1u < n_stages()) {
+                advance_stage();
+            }
+            if (n_ranks == 4u && is_cascade) {
+                const uint32_t prev_s = inflight_s;
+                const uint32_t prev_elems = stripes[prev_s].elems * kCoreNum;
+                if (is_cascade_inner()) {
+                    wait_inflight();
+                    emit_gdma_bar();
+                    copy_l2_to_packed(prev_s);
+                }
+                has_active_stripe = false;
+                if (s >= stripes.size()) {
+                    // Final epilogue Outer round: broadcast final stripe (S-1) from Inner -> Outer!
+                    emit_gdma_bar();
+                    if (is_cascade_inner()) {
+                        emit_cdma_op(packed_addr(prev_s), prev_elems, 0u, l2_addr(prev_s), 2u, CdmaReduceOp::Nop);
+                    } else {
+                        emit_cdma_op(packed_addr(prev_s), 2u, 0u, l2_addr(prev_s), prev_elems, CdmaReduceOp::Nop);
+                    }
+                    wait_inflight();
+                    emit_gdma_bar();
+                    if (is_cascade_outer()) {
+                        drain_now(prev_s);
+                    }
+                    return;
+                }
+            } else {
+                wait_inflight();
+                has_active_stripe = false;
+            }
+        }
+        emit_gdma_bar();
     }
 
-    // Confirm stripe s is staged (and s-1 arrived), then launch CDMA for stripe s.
+    // Confirm stripe s is staged (and s-1 ready), then launch CDMA Stage 0 for stripe s.
     void kick_cdma(uint32_t s) const {
         rendezvous(s);
-        if (core == kCoreNum - 1u) {
-            const auto& sp = stripes[s];
-            auto& cdma = cmd.cdma();
-            const auto sync = [&](uint8_t id) {
-                cdma.emit_nop();
-                cdma.emit_tx_send_msg(id, 2u);
-                cdma.emit_tx_wait_msg(id, 2u);
-                cdma.emit_nop();
-            };
-            cmd.core(core).emit_gdma_msg_sync(handshake(s), 2u);
-            sync(handshake(s));
-            CdmaSendDesc send;
-            send.n_elems = sp.elems * kCoreNum;
-            send.src_addr = packed_addr(s);
-            cdma.emit_send(send);
-            CdmaRecvDesc recv;
-            recv.n_elems = send.n_elems;
-            recv.dst_addr = l2_addr(s);
-            cdma.emit_recv(recv);
-            sync(handshake(s) + 1u);
+        const uint32_t total_elems = stripes[s].elems * kCoreNum;
+        if (n_ranks == 2u) {
+            emit_cdma_op(packed_addr(s), total_elems, 1u, l2_addr(s), total_elems, CdmaReduceOp::Add);
+        } else if (!is_cascade) {
+            // QuadSwitch Ring Hop 0 (Reduce-Scatter): send_q = (r+3)&3, recv_q = (r+2)&3
+            const uint32_t q_elems = stripes[s].elems;
+            const uint64_t q_bytes = static_cast<uint64_t>(q_elems) * 2u;
+            const uint32_t send_q = (rank + 3u) & 3u;
+            const uint32_t recv_q = (rank + 2u) & 3u;
+            emit_cdma_op(packed_addr(s) + static_cast<uint64_t>(send_q) * q_bytes, q_elems, 1u,
+                         l2_addr(s) + static_cast<uint64_t>(recv_q) * q_bytes, q_elems, CdmaReduceOp::Add);
+        } else {
+            // QuadCascade Full-Duplex Outer Round s:
+            //   Gather stripe s inward (0->1, 3->2) + Broadcast completed stripe (s-1) outward (1->0, 2->3)!
+            const uint32_t prev_elems = (s > 0u) ? (stripes[s - 1u].elems * kCoreNum) : 2u;
+            if (is_cascade_inner()) {
+                const uint64_t send_a = (s > 0u) ? packed_addr(s - 1u) : packed_addr(s);
+                emit_cdma_op(send_a, prev_elems, 1u, l2_addr(s), total_elems, CdmaReduceOp::Add);
+            } else {
+                const uint64_t recv_a = (s > 0u) ? l2_addr(s - 1u) : l2_addr(s);
+                emit_cdma_op(packed_addr(s), total_elems, 1u, recv_a, prev_elems, CdmaReduceOp::Nop);
+                if (s > 0u) {
+                    has_outer_bcast = true;
+                    outer_bcast_s = s - 1u;
+                }
+            }
         }
+        has_active_stripe = true;
+        inflight_s = s;
+        inflight_stage = 0u;
     }
 
     // Guard L2 slice boundary change when stripe (next_s) reuses the L2 half
@@ -1526,17 +1735,70 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
     // (<=25% of compute) to hide the entire C2C AllReduce. Splitting M in half (tm=M/2)
     // halves Y_all & X LMEM so tk doubles (4 K-tiles -> 2 K-tiles, 50% compute on last K!),
     // keeps X read at 1x, and overlaps M-pass 0's C2C tail completely with M-pass 1!
-    if (exchange && num_cores == kCoreNum && cmd_buf.core_start() == 0 &&
+    uint64_t min_output = kL2SramSizeBytes / 2u; // 512 KiB default
+    if (const char* min_kb_env = std::getenv("CV84X6_C2C_OVERLAP_MIN_KB")) {
+        const long kb = std::strtol(min_kb_env, nullptr, 10);
+        if (kb > 0) min_output = static_cast<uint64_t>(kb) * 1024ULL;
+    }
+    const char* no_4chip_ov = std::getenv("CV84X6_NO_C2C_4CHIP_OVERLAP");
+    const bool allow_4chip_ov = (!no_4chip_ov || no_4chip_ov[0] == '\0' || no_4chip_ov[0] == '0');
+    const uint32_t ex_n_ranks = exchange ? exchange->n_ranks : 2u;
+    const uint32_t ex_rank = exchange ? exchange->rank : 0u;
+    const bool ex_is_cascade = exchange ? exchange->is_cascade : false;
+    const bool rank_ok = (ex_n_ranks == 2u) ||
+                         (ex_n_ranks == 4u && ex_rank < 4u && allow_4chip_ov);
+    if (exchange && rank_ok && num_cores == kCoreNum && cmd_buf.core_start() == 0 &&
         !cfg.force_tm && !cfg.force_tk && !cfg.force_tn && !cfg.rows_per_sequence &&
         tiling.use_k_outer_resident_y && tiling.tm == cfg.M && cfg.M >= 512u &&
         div_up(cfg.K, tiling.tk) >= 3u &&
-        uint64_t(cfg.M) * cfg.N * 2u >= 4ull * kL2SramSizeBytes) {
+        uint64_t(cfg.M) * cfg.N * 2u >= 2ull * kL2SramSizeBytes) {
         Dq2MatMulConfig half_cfg = cfg;
         half_cfg.force_tm = cfg.M / 2u;
         const auto half_t = plan_dq2_matmul_tiling(half_cfg, num_cores);
         if (half_t.use_k_outer_resident_y && div_up(cfg.K, half_t.tk) <= 2u &&
             uint64_t(half_t.tn) * half_t.tm * kCoreNum * 2u <= kL2SramSizeBytes / 2u) {
             tiling = half_t;
+        }
+    }
+    // When C2C overlap is requested on small/medium K (e.g. o_proj/ssm_out or TP=4),
+    // the unconstrained planner may choose a wide tn (>= 160) whose stripe exceeds the
+    // 512 KiB L2 ping-pong slot or leaves < 4..8 N-tiles. Cap tn cleanly so stripes fit
+    // L2 SRAM with enough sub-tiles to hide 2-chip and 4-chip multi-stage C2C latency.
+    if (exchange && rank_ok && num_cores == kCoreNum && cmd_buf.core_start() == 0 &&
+        !cfg.force_tn && !tiling.use_decode_transpose_path &&
+        !cfg.out_n_offset && !cfg.out_n_stride &&
+        uint64_t(cfg.M) * cfg.N * 2u >= min_output) {
+        const uint32_t max_cn = *std::max_element(tiling.core_n_len, tiling.core_n_len + num_cores);
+        if (max_cn * kCoreNum == cfg.N && tiling.tm > 0u) {
+            const uint32_t m_tiles_cur = div_up(cfg.M, tiling.tm);
+            const uint64_t max_tn_l2 = (kL2SramSizeBytes / 2u) / (uint64_t(tiling.tm) * kCoreNum * 2u);
+            const uint32_t want_tiles = (ex_n_ranks == 4u) ? (ex_is_cascade ? 9u : 8u) : 6u;
+            const uint32_t need_n_tiles = div_up(want_tiles, m_tiles_cur);
+            const uint64_t tile_b_cur = uint64_t(tiling.tn) * tiling.tm * kCoreNum * 2u;
+            const bool need_cap =
+                (tile_b_cur > kL2SramSizeBytes / 2u) ||
+                (m_tiles_cur * (max_cn / tiling.tn) < ((ex_n_ranks == 4u) ? 6u : 4u)) ||
+                (ex_n_ranks == 4u && tile_b_cur > kL2SramSizeBytes / 4u && max_tn_l2 >= 64u);
+            if (need_cap && max_tn_l2 >= 32u) {
+                uint32_t target_tn = static_cast<uint32_t>(std::min<uint64_t>(
+                    max_tn_l2, std::max<uint32_t>(32u, max_cn / std::max<uint32_t>(1u, need_n_tiles))));
+                if (ex_n_ranks == 4u && max_tn_l2 >= 64u) {
+                    target_tn = std::min(target_tn, static_cast<uint32_t>(max_tn_l2 / 2u));
+                }
+                target_tn = std::max<uint32_t>(32u, (target_tn / 16u) * 16u);
+                if (target_tn < tiling.tn) {
+                    Dq2MatMulConfig cap_cfg = cfg;
+                    cap_cfg.force_tn = target_tn;
+                    if (tiling.tm < cfg.M) cap_cfg.force_tm = tiling.tm;
+                    const auto cap_t = plan_dq2_matmul_tiling(cap_cfg, num_cores);
+                    const uint64_t cap_tile_b = uint64_t(cap_t.tn) * cap_t.tm * kCoreNum * 2u;
+                    if (!cap_t.use_decode_transpose_path && cap_tile_b > 0 &&
+                        cap_tile_b <= kL2SramSizeBytes / 2u &&
+                        div_up(cfg.M, cap_t.tm) * (max_cn / cap_t.tn) >= 4u) {
+                        tiling = cap_t;
+                    }
+                }
+            }
         }
     }
     uint32_t max_core_n = *std::max_element(tiling.core_n_len, tiling.core_n_len + num_cores);
@@ -1559,35 +1821,48 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
 
     // All four cores must stage the same stripes. Single-K and multi-K both
     // support multi-M (tm <= M) with disjoint packed scratch per M-tile and
-    // coalesced half-L2 stripes.
-    const uint64_t min_output = (cfg.rows_per_sequence ? 2ull : 4ull) * kL2SramSizeBytes;
+    // coalesced half-L2 stripes. With direct L2 DMA_tensor eliminating packed
+    // DDR round-trips, overlap is net-positive down to 512 KiB outputs (medium
+    // prefill: M=128/256/512 and narrow hidden sizes) on both 2-chip and 4-chip.
     const uint32_t m_tiles_total = div_up(cfg.M, tiling.tm);
     const uint32_t n_tiles_total = div_up(max_core_n, tiling.tn);
     const uint64_t tile_bytes_all = uint64_t(tiling.tn) * tiling.tm * kCoreNum * 2u;
     const bool path_ok = !tiling.use_decode_transpose_path;
-    const bool reduce = exchange && num_cores == kCoreNum && cmd_buf.core_start() == 0 &&
+    const uint32_t min_tiles = (ex_n_ranks == 4u) ? 4u : 4u;
+    const bool reduce = exchange && rank_ok && num_cores == kCoreNum && cmd_buf.core_start() == 0 &&
                         path_ok &&
                         uint64_t(cfg.M) * cfg.N * 2u >= min_output &&
-                        m_tiles_total * (max_core_n / tiling.tn) >= 8u &&
+                        m_tiles_total * (max_core_n / tiling.tn) >= min_tiles &&
                         tile_bytes_all > 0 && tile_bytes_all <= kL2SramSizeBytes / 2u &&
                         max_core_n * kCoreNum == cfg.N && !cfg.out_n_offset && !cfg.out_n_stride;
 
     // Coalesce narrow tiles into larger L2 stripes to slash CDMA/barrier counts
-    // while keeping >= 8 stripes to hide tail latency.
+    // while keeping enough stripes to hide tail latency (and >= 2 sub-tiles per
+    // stripe on 4-chip so Butterfly Step 1 / Cascade Stage 1..2 overlap with TIU).
     uint32_t exchange_coalesce = 1u;
     std::vector<ProjectionExchange::StripeSpec> exchange_stripes;
     if (reduce) {
         const uint32_t max_fit = static_cast<uint32_t>((kL2SramSizeBytes / 2u) / tile_bytes_all);
-        if (single_k && m_tiles_total == 1u) {
-            // C2C-bound single-K (e.g. o_proj/ssm_out): coalesce only very narrow
-            // stripes (<= 128 KiB -> 256 KiB) so first-stripe latency stays minimal.
-            if (tile_bytes_all <= kL2SramSizeBytes / 8u && max_fit >= 2u && n_tiles_total >= 16u) {
+        if (ex_n_ranks == 4u) {
+            // 4-chip Ring (6 hops, exact 1.5x BW) / Cascade Full-Duplex (2S+1, exact 2.0x BW):
+            // coalesce sub-tiles into 512 KiB stripes so multi-hop CDMA overlaps with TIU
+            // while preserving the optimal bisection bandwidth of large-packet collectives.
+            const uint32_t want = ex_is_cascade ? 2u : std::min(max_fit, 4u);
+            uint32_t c = std::min(max_fit, std::max(want, (m_tiles_total * n_tiles_total) / 6u));
+            if (m_tiles_total * n_tiles_total < c * 2u) c = std::min(max_fit, want);
+            while (c > 1u && (n_tiles_total % c) != 0 && (m_tiles_total * div_up(n_tiles_total, c) < 2u)) --c;
+            exchange_coalesce = std::max(1u, std::min(max_fit, c));
+        } else if (single_k && m_tiles_total == 1u) {
+            // C2C-bound single-K (e.g. o_proj/ssm_out): coalesce very narrow
+            // stripes (<= 128 KiB -> 256 KiB) while keeping >= 4 stripes.
+            if (tile_bytes_all <= kL2SramSizeBytes / 8u && max_fit >= 2u && n_tiles_total >= 8u) {
                 exchange_coalesce = 2u;
             }
         } else {
             // Multi-K or multi-M (e.g. M=512/M=256 ffn_down): coalesce up to
-            // half-L2 (512 KiB) while keeping >= 10 stripes across all M-passes!
-            uint32_t c = std::min(max_fit, std::max(1u, (m_tiles_total * n_tiles_total) / 10u));
+            // half-L2 (512 KiB) while keeping >= 8 stripes across all M-passes (or >= 4 for medium M).
+            const uint32_t target_stripes = (m_tiles_total * n_tiles_total >= 16u) ? 10u : 4u;
+            uint32_t c = std::min(max_fit, std::max(1u, (m_tiles_total * n_tiles_total) / target_stripes));
             while (c > 1u && (n_tiles_total % c) != 0) --c;
             exchange_coalesce = std::max(1u, c);
         }
@@ -1600,6 +1875,7 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
         cmd_buf.emit_all_cores_barrier(cfg.start_msg_id);
     }
 
+    uint32_t total_cdma_ops_emitted = 0u;
     for (uint32_t c = 0; c < num_cores; ++c) {
         CoreCmdStream& st = cmd_buf.core(c);
         const uint32_t n_base = tiling.core_n_start[c];
@@ -1607,7 +1883,7 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
         if (n_len == 0) continue;
         const ProjectionExchange stripe{cmd_buf, cfg, reduce ? exchange->scratch : 0,
                                         reduce ? exchange->sequence : 0, c, tiling.tn, n_len,
-                                        exchange_stripes, direct_l2};
+                                        exchange_stripes, direct_l2, ex_n_ranks, ex_rank, ex_is_cascade};
         const uint64_t core_w_off = cfg.offset_weight + (cfg.weight_per_core_sliced ? c * cfg.weight_core_stride : 0ULL);
         const uint64_t core_whi_off = plane1_base_off + (cfg.weight_per_core_sliced ? c * cfg.weight_hi_core_stride : 0ULL);
         const uint64_t core_q_off = cfg.offset_scale_zp + (cfg.weight_per_core_sliced ? c * cfg.scale_core_stride : 0ULL);
@@ -1758,6 +2034,8 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                                 pending_drain_s = s - 1u;
                             }
                         }
+                    } else if (reduce && ex_n_ranks == 4u) {
+                        stripe.step_mid_tile();
                     }
                 }
 
@@ -1908,6 +2186,8 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                                     pending_drain_s = s - 1u;
                                 }
                             }
+                        } else if (reduce && ex_n_ranks == 4u && (is_last_k || m_idx > 0u)) {
+                            stripe.step_mid_tile();
                         }
                     }
                     if (is_last_k) {
@@ -2046,6 +2326,9 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                             stripe.kick_cdma(prev_s);
                         } else if (k_idx == 1u && prev_ends_stripe && prev_s > 0u) {
                             stripe.guard_l2_resize(prev_s - 1u, prev_s + 1u);
+                            if (ex_n_ranks == 4u) stripe.step_mid_tile();
+                        } else if (ex_n_ranks == 4u && k_idx >= 1u) {
+                            stripe.step_mid_tile();
                         }
                     }
                 }
@@ -2174,13 +2457,16 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                 }
             }
         }
+        if (reduce && c == num_cores - 1u) {
+            total_cdma_ops_emitted = stripe.cdma_seq;
+        }
     }
 
     if (cfg.emit_barriers) {
         cmd_buf.emit_all_cores_barrier(cfg.end_msg_id);
     }
 
-    if (reduce) exchange->sequence += static_cast<uint32_t>(exchange_stripes.size());
+    if (reduce) exchange->sequence += total_cdma_ops_emitted;
     return tiling;
 }
 

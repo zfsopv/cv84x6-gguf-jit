@@ -354,18 +354,24 @@ TpDenseRankPlan build_tp_dense_rank_plan(BackendContext& sc,
         C2cPrefillChunkPolicy chunk_policy =
             resolve_c2c_prefill_chunk_policy(pcfg.M, n_layers, env_chunk_layers);
         const uint32_t ar_elems = pcfg.M * sg.hidden_size;
-        if (c2c_topo == C2cTopologyKind::QuadCascade && (rank == 0u || rank == 3u) &&
-            chunk_policy.max_cdma_cmds > 0u) {
-            // Compute exact Cascade edge flush threshold so edge (0,3) and inner (1,2) ranks
-            // always flush on identical layers regardless of block-pipelining chunk count.
-            const uint32_t ars_per_layer = ffn_only ? 1u : 2u;
-            const uint32_t inner_per_layer =
-                ars_per_layer * c2c_allreduce_4chip_cdma_cmds(C2cAllReduceAlgo::Cascade, 1u, ar_elems);
-            const uint32_t edge_per_layer =
-                ars_per_layer * c2c_allreduce_4chip_cdma_cmds(C2cAllReduceAlgo::Cascade, 0u, ar_elems);
-            if (inner_per_layer > 0u && edge_per_layer > 0u) {
-                const uint32_t flush_layers = div_up(chunk_policy.max_cdma_cmds, inner_per_layer);
-                chunk_policy.max_cdma_cmds = flush_layers * edge_per_layer;
+        if (c2c_topo == C2cTopologyKind::QuadCascade && chunk_policy.max_cdma_cmds > 0u) {
+            if (overlap && !ffn_only) {
+                // Overlapped Full-Duplex 2S+1 Cascade emits (S+1) rounds on edge ranks (0,3)
+                // and (2S+1) rounds on inner ranks (1,2). Flush strictly on identical
+                // layer count & Core-0 BDC/GDMA watermarks across all 4 ranks.
+                chunk_policy.max_cdma_cmds = 0u;
+            } else if (rank == 0u || rank == 3u) {
+                // Compute exact Cascade edge flush threshold so edge (0,3) and inner (1,2) ranks
+                // always flush on identical layers regardless of block-pipelining chunk count.
+                const uint32_t ars_per_layer = ffn_only ? 1u : 2u;
+                const uint32_t inner_per_layer =
+                    ars_per_layer * c2c_allreduce_4chip_cdma_cmds(C2cAllReduceAlgo::Cascade, 1u, ar_elems);
+                const uint32_t edge_per_layer =
+                    ars_per_layer * c2c_allreduce_4chip_cdma_cmds(C2cAllReduceAlgo::Cascade, 0u, ar_elems);
+                if (inner_per_layer > 0u && edge_per_layer > 0u) {
+                    const uint32_t flush_layers = div_up(chunk_policy.max_cdma_cmds, inner_per_layer);
+                    chunk_policy.max_cdma_cmds = flush_layers * edge_per_layer;
+                }
             }
         }
 
@@ -604,8 +610,9 @@ TpDenseRankPlan build_tp_dense_rank_plan(BackendContext& sc,
                                                   /*keep_in_l2_sync_all_gdma=*/(pcfg.M > 1u));
                 }
                 emit_post_ar_ffn_norm(dst, fcfg, cur_msg);
-            } else if (overlap && !ffn_rep) {
-                append_tp_pair_layer(dst, tcfg, cur_msg, cur_seq, overlap);
+            } else if (overlap && !ffn_rep && !tcfg.has_attn_post_norm && !tcfg.has_ffn_post_norm) {
+                append_tp_pair_layer(dst, tcfg, cur_msg, cur_seq, overlap,
+                                     static_cast<uint32_t>(n_ranks), rank, c2c_topo);
             } else {
                 bool attn_kept_l2 = false;
                 TransformerLayerConfig acfg = tcfg;
@@ -1423,10 +1430,19 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
 
     const bool use_c2c_pp = group.c2c_allreduce_ready();
     if (use_c2c_pp) cache.c2c_recurrent.resize(n_ranks);
-    const bool overlap = use_c2c_pp && n_ranks == 2 && !ffn_only && !env_flag("CV84X6_NO_C2C_PINGPONG") &&
-                         rs[0].rt->num_cores() == kCoreNum && rs[1].rt->num_cores() == kCoreNum &&
-                         ctx.multi_sub_ctxs[0]->opt_k_outer == ctx.multi_sub_ctxs[1]->opt_k_outer &&
-                         tp_same_projection_tiles(rank_g[0], rank_g[1]);
+    bool all_ranks_overlap_ready = (n_ranks == 2u || n_ranks == 4u);
+    if (all_ranks_overlap_ready) {
+        for (size_t r = 0; r < n_ranks; ++r) {
+            if (rs[r].rt->num_cores() != kCoreNum ||
+                ctx.multi_sub_ctxs[r]->opt_k_outer != ctx.multi_sub_ctxs[0]->opt_k_outer ||
+                (r > 0u && !tp_same_projection_tiles(rank_g[0], rank_g[r]))) {
+                all_ranks_overlap_ready = false;
+                break;
+            }
+        }
+    }
+    const bool overlap = use_c2c_pp && all_ranks_overlap_ready && !ffn_only &&
+                         !env_flag("CV84X6_NO_C2C_PINGPONG");
     const bool disable_ab = env_flag("CV84X6_TP_NO_OVERLAP") || use_c2c_pp || st0.gdn_is_replay;
     const int env_ab = env_int("CV84X6_TP_PREFILL_AB", 0);
     const bool is_equal_ms_pp = b0.equal_streams(sc0) &&

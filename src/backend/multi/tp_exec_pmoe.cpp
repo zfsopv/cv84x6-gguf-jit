@@ -1572,7 +1572,8 @@ ggml_status execute_tp_pmoe(BackendContext& ctx,
                 rp.dense_cmds.resize(n_layers);
                 TpProgramSlabBuilder slab_builder(*md.rt, sc.opt_mmap_ion, rp.cmd_slabs);
 
-                auto emit_layer_attn = [&](MultiCoreCmdBuffer& cmd, size_t li, uint16_t& msg, bool skip_start0) {
+                auto emit_layer_attn = [&](MultiCoreCmdBuffer& cmd, size_t li, uint16_t& msg, bool skip_start0,
+                                           C2cProjection* attn_ex = nullptr) {
                     const uint32_t d = md.layer_domain[li];
                     if (static_cast<int>(d) == swa_sub_domain && !sub_ropes.empty()) {
                         const auto& dom = md.domains[d];
@@ -1608,7 +1609,7 @@ ggml_status execute_tp_pmoe(BackendContext& ctx,
                                               dom_runs, dom_sub256,
                                               /*skip_start_barrier=*/skip_start0,
                                               /*skip_post_attn_res_norm=*/true, tcfg);
-                        emit_transformer_attn_and_resnorm_4core(cmd, tcfg, msg);
+                        emit_transformer_attn_and_resnorm_4core(cmd, tcfg, msg, attn_ex);
                     }
                 };
 
@@ -1638,11 +1639,22 @@ ggml_status execute_tp_pmoe(BackendContext& ctx,
                             en.emit_end_barrier = true; en.barrier_msg_id = adv_tp_pmoe_msg(msg);
                             emit_rmsnorm_4core(cmd, en);
                         }
-                        emit_layer_attn(cmd, i, msg, /*skip_start0=*/(prev_any_moe || (i == 0u && include_embd_norm)));
+                        const bool overlap_attn_c2c =
+                            !ffn_only && !env_flag("CV84X6_NO_C2C_PINGPONG") &&
+                            (n_ranks == 2u || n_ranks == 4u) && (md.rt->num_cores() == kCoreNum);
+                        C2cProjection attn_ex{pl.neuron.norm, c2c_seq, false,
+                                              static_cast<uint32_t>(n_ranks), static_cast<uint32_t>(r),
+                                              c2c_topo == C2cTopologyKind::QuadCascade};
+                        emit_layer_attn(cmd, i, msg, /*skip_start0=*/(prev_any_moe || (i == 0u && include_embd_norm)),
+                                        overlap_attn_c2c ? &attn_ex : nullptr);
                         if (!ffn_only) {
-                            emit_c2c_allreduce_bf16_nchip(cmd, n_ranks, static_cast<uint32_t>(r), c2c_topo,
-                                                          kTagActNeuron, pl.neuron.proj_tmp, pl.neuron.proj_tmp,
-                                                          ar_elems_u32, msg, c2c_seq, /*skip_start_barrier=*/true);
+                            if (attn_ex.emitted) {
+                                c2c_seq = attn_ex.sequence;
+                            } else {
+                                emit_c2c_allreduce_bf16_nchip(cmd, n_ranks, static_cast<uint32_t>(r), c2c_topo,
+                                                              kTagActNeuron, pl.neuron.proj_tmp, pl.neuron.proj_tmp,
+                                                              ar_elems_u32, msg, c2c_seq, /*skip_start_barrier=*/true);
+                            }
                             msg = 0x18;
                         }
                         uint64_t moe_in_off = 0, router_in_off = 0;

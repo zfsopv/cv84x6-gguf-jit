@@ -1730,6 +1730,64 @@ TEST_CASE(timing_projection_exchange_direct_l2_cuts_ddr_traffic) {
     ASSERT_TRUE(direct.total_ms < packed.total_ms);
 }
 
+TEST_CASE(timing_4chip_projection_exchange_overlap_gain) {
+    struct QuadCase { SimTopoKind tk; C2cTopologyKind ck; bool is_cascade; };
+    const QuadCase cases[] = {
+        {SimTopoKind::QuadPcieSw,      C2cTopologyKind::QuadSwitch,  false},
+        {SimTopoKind::QuadPcieCascade, C2cTopologyKind::QuadCascade, true},
+    };
+    for (const auto& qc : cases) {
+        auto run_quad = [&](bool overlap) -> LaunchTimingSample {
+            const auto prof = load_default_profile(qc.tk, false);
+            const auto topo = build_topology_config(qc.tk);
+            SimTimingEngine eng(prof, topo);
+            std::vector<std::array<std::vector<SimDecodedBdc>, kCoreNum>> bdc(4);
+            std::vector<std::array<std::vector<SimDecodedGdma>, kCoreNum>> gdma(4);
+            std::vector<std::vector<SimDecodedCdma>> cdma(4);
+            for (uint32_t r = 0; r < 4u; ++r) {
+                MultiCoreCmdBuffer cmd(4, 0);
+                Dq2MatMulConfig mc;
+                mc.M = 512u;
+                mc.K = 1024u;
+                mc.N = 2560u;
+                mc.group_size = 32u;
+                mc.weight_bits = 4u;
+                mc.tag_input = kTagUserStart;
+                mc.tag_output = kTagUserStart;
+                mc.tag_weight = 9u;
+                mc.tag_scale_zp = 9u;
+                mc.offset_input = 0ULL;
+                mc.offset_output = 4ULL * 1024ULL * 1024ULL;
+                mc.offset_weight = 0ULL;
+                mc.offset_scale_zp = 8ULL * 1024ULL * 1024ULL;
+                C2cProjection ex{12ULL * 1024ULL * 1024ULL, 0u, false, 4u, r, qc.is_cascade};
+                emit_dq2_matmul_4core(cmd, mc, overlap ? &ex : nullptr);
+                if (overlap) {
+                    ASSERT_TRUE(ex.emitted);
+                } else {
+                    uint16_t msg = 0x18u;
+                    uint32_t seq = 0u;
+                    emit_c2c_allreduce_bf16_nchip(cmd, 4u, r, qc.ck, kTagUserStart,
+                                                  mc.offset_output, mc.offset_output,
+                                                  mc.M * mc.N, msg, seq, true);
+                }
+                cmd.finalize();
+                for (uint32_t c = 0; c < kCoreNum; ++c) {
+                    ASSERT_TRUE(decode_sim_bdc_stream(cmd.core(c).bdc_data(), cmd.core(c).bdc_size(), bdc[r][c]));
+                    ASSERT_TRUE(decode_sim_gdma_stream(cmd.core(c).gdma_data(), cmd.core(c).gdma_size(), gdma[r][c]));
+                }
+                ASSERT_TRUE(decode_sim_cdma_stream(cmd.cdma().data(), cmd.cdma().size(),
+                                                   cmd.cdma().cmd_count(), cdma[r]));
+            }
+            return eng.simulate_multi_chip_launch(4u, kCoreNum, bdc, gdma, cdma);
+        };
+        const auto ov = run_quad(true);
+        const auto ser = run_quad(false);
+        ASSERT_TRUE(ov.valid && ser.valid);
+        ASSERT_TRUE(ov.total_ms < ser.total_ms);
+    }
+}
+
 } // namespace
 
 int main() {
