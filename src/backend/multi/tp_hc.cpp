@@ -243,7 +243,7 @@ ggml_status execute_tp_hc(BackendContext& ctx,
     exec.ple_emb_dim = g.has_ple ? g.ple_n_heads * g.ple_head_dim : 0u;
     if (g.has_ple && g.ple_table_w != nullptr && g.ple_rows_ids != nullptr) {
         GgmlType ple_gt{};
-        if (!map_ggml_embd_type(g.ple_table_w->type, ple_gt) || g.ple_table_w->data == nullptr) {
+        if (!validate_ple_table(g) || !map_ggml_embd_type(g.ple_table_w->type, ple_gt)) {
             return GGML_STATUS_FAILED;
         }
         std::vector<int32_t> ple_rows(static_cast<size_t>(M) * g.ple_n_heads);
@@ -251,7 +251,7 @@ ggml_status execute_tp_hc(BackendContext& ctx,
             return GGML_STATUS_FAILED;
         }
         exec.host_ple_bf16.resize(static_cast<size_t>(M) * exec.ple_emb_dim);
-        if (g.ple_table_w->ne[0] != g.ple_head_dim) return GGML_STATUS_FAILED;
+        if (ple_rows.size() > UINT32_MAX) return GGML_STATUS_FAILED;
         if (tp_hc_cache.ple_ion.ensure_loaded(ctx, g.ple_table_w)) {
             tp_hc_cache.ple_ion.gather_rows(ple_gt, ple_rows.data(), static_cast<uint32_t>(ple_rows.size()),
                                             g.ple_head_dim, g.ple_table_scale, exec.host_ple_bf16.data());

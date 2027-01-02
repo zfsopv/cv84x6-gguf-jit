@@ -37,8 +37,8 @@ bool PleIonCache::ensure_loaded(BackendContext& ctx, const ggml_tensor* table) {
     // Opt-in: streaming a 10+ GiB PLE table synchronously adds heavy cold-start I/O on low-RAM boards.
     if (!env_flag("CV84X6_PLE_ION_CACHE") || env_flag("CV84X6_NO_PLE_ION_CACHE")) return false;
     const size_t total_b = ggml_nbytes(table);
-    if (ready && table_data == table->data && table_bytes == total_b) return true;
-    if (attempted && table_data == table->data && table_bytes == total_b) return false;
+    if (ready && table_data == table->data && table_bytes == total_b && row_stride == table->nb[1]) return true;
+    if (attempted && table_data == table->data && table_bytes == total_b && row_stride == table->nb[1]) return false;
 
     reset();
     attempted = true;
@@ -56,15 +56,17 @@ bool PleIonCache::ensure_loaded(BackendContext& ctx, const ggml_tensor* table) {
     const size_t reserve_b = reserve_mib << 20;
     std::vector<size_t> usable(n_ranks, 0);
     size_t total_usable = 0;
+    uint64_t total_cap_rows = 0;
     for (size_t r = 0; r < n_ranks; ++r) {
         size_t free_b = 0, tot_b = 0;
         if (ctx.multi_sub_ctxs[r]->dev_ctx->query_memory(free_b, tot_b) && free_b > reserve_b) {
             usable[r] = (free_b - reserve_b) & ~static_cast<size_t>(4095u);
             total_usable += usable[r];
+            total_cap_rows += usable[r] / row_stride;
         }
     }
     const size_t aligned_need = align_up_sz(total_b, 4096u);
-    if (total_usable < aligned_need) {
+    if (total_usable < aligned_need || total_cap_rows < total_rows) {
         return false;
     }
 
@@ -88,40 +90,40 @@ bool PleIonCache::ensure_loaded(BackendContext& ctx, const ggml_tensor* table) {
         sh.row_end = cur_row + take;
         try {
             sh.ion = rt->alloc_ion(shard_bytes);
+            const bool mapped = sc.opt_mmap_ion && sh.ion.map() != nullptr;
+            uint8_t* dst_mapped = mapped ? static_cast<uint8_t*>(sh.ion.map()) : nullptr;
+
+            // Stream in bounded 8 MiB chunks and drop Linux page cache immediately (zero OOM on 2.6 GiB RAM!).
+            constexpr size_t kChunkBytes = 8u << 20;
+            const auto* src_base = static_cast<const uint8_t*>(table->data);
+            const size_t copy_total = static_cast<size_t>(take) * row_stride;
+            const size_t base_off = static_cast<size_t>(cur_row) * row_stride;
+            for (size_t off = 0; off < copy_total; off += kChunkBytes) {
+                const size_t n = std::min(kChunkBytes, copy_total - off);
+                const uint8_t* src_p = src_base + base_off + off;
+                if (dst_mapped) {
+                    // Host-only read cache on mapped SoC ION: no NPU flush needed.
+                    std::memcpy(dst_mapped + off, src_p, n);
+                } else {
+                    sh.ion.upload(src_p, n, off);
+                }
+#ifdef __linux__
+                const size_t pg = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+                if (pg > 0) {
+                    const uintptr_t p0 = reinterpret_cast<uintptr_t>(src_p) & ~(pg - 1u);
+                    const uintptr_t p1 = (reinterpret_cast<uintptr_t>(src_p) + n) & ~(pg - 1u);
+                    if (p1 > p0) {
+                        (void)madvise(reinterpret_cast<void*>(p0), p1 - p0, MADV_DONTNEED);
+                    }
+                }
+#endif
+            }
+            sh.mapped = dst_mapped;
+            built.push_back(std::move(sh));
         } catch (...) {
             built.clear();
             return false;
         }
-        const bool mapped = sc.opt_mmap_ion && sh.ion.map() != nullptr;
-        uint8_t* dst_mapped = mapped ? static_cast<uint8_t*>(sh.ion.map()) : nullptr;
-
-        // Stream in bounded 8 MiB chunks and drop Linux page cache immediately (zero OOM on 2.6 GiB RAM!).
-        constexpr size_t kChunkBytes = 8u << 20;
-        const auto* src_base = static_cast<const uint8_t*>(table->data);
-        const size_t copy_total = static_cast<size_t>(take) * row_stride;
-        const size_t base_off = static_cast<size_t>(cur_row) * row_stride;
-        for (size_t off = 0; off < copy_total; off += kChunkBytes) {
-            const size_t n = std::min(kChunkBytes, copy_total - off);
-            const uint8_t* src_p = src_base + base_off + off;
-            if (dst_mapped) {
-                // Host-only read cache on mapped SoC ION: no NPU flush needed.
-                std::memcpy(dst_mapped + off, src_p, n);
-            } else {
-                sh.ion.upload(src_p, n, off);
-            }
-#ifdef __linux__
-            const size_t pg = static_cast<size_t>(sysconf(_SC_PAGESIZE));
-            if (pg > 0) {
-                const uintptr_t p0 = reinterpret_cast<uintptr_t>(src_p) & ~(pg - 1u);
-                const uintptr_t p1 = (reinterpret_cast<uintptr_t>(src_p) + n) & ~(pg - 1u);
-                if (p1 > p0) {
-                    (void)madvise(reinterpret_cast<void*>(p0), p1 - p0, MADV_DONTNEED);
-                }
-            }
-#endif
-        }
-        sh.mapped = dst_mapped;
-        built.push_back(std::move(sh));
         cur_row += take;
     }
     if (cur_row < total_rows) {
@@ -259,32 +261,13 @@ void emit_qsa_prep_tp(MultiCoreCmdBuffer& cmd, const MatchedLlmLayer& l, uint32_
     qc.rotary_dim = rotary_dim;
     qc.rope_interleaved = (l.qsa.rope.mode == GGML_ROPE_TYPE_NORMAL);
     qc.rms_eps = l.qsa.qk_norm_eps;
-    qc.weights_are_bf16 = (l.qsa.index_q_proj->type == GGML_TYPE_BF16 &&
-                           l.qsa.index_k_proj->type == GGML_TYPE_BF16);
     qc.tag_act = kTagActNeuron;
     qc.offset_input = norm_off;
     qc.offset_q_idx = qidx_off;
     qc.offset_k_raw = kraw_off;
     qc.tag_weights = kTagLayerWeights;
-    if (qc.weights_are_bf16) {
-        qc.offset_q_proj_w = wbuf->offset_of(l.qsa.index_q_proj);
-        qc.offset_k_proj_w = wbuf->offset_of(l.qsa.index_k_proj);
-    } else {
-        BufferContext* tb = nullptr;
-        RepackedTensorInfo mq, mk;
-        if (!resolve_weight_meta(l.qsa.index_q_proj, tb, mq) ||
-            !resolve_weight_meta(l.qsa.index_k_proj, tb, mk)) {
-            throw std::runtime_error("cv84x6-tp-hc: missing indexer q/k proj meta");
-        }
-        qc.q_bits = mq.weight_bits;
-        qc.q_sym_zp = mq.sym_zp_bf16;
-        qc.k_bits = mk.weight_bits;
-        qc.k_sym_zp = mk.sym_zp_bf16;
-        qc.group_size = mq.group_size;
-        qc.offset_q_proj_w = mq.w_offset;
-        qc.offset_q_proj_q = mq.q_offset;
-        qc.offset_k_proj_w = mk.w_offset;
-        qc.offset_k_proj_q = mk.q_offset;
+    if (!fill_qsa_indexer_weights(l.qsa, wbuf, qc)) {
+        throw std::runtime_error("cv84x6-tp-hc: missing indexer q/k proj meta");
     }
     qc.offset_q_norm_w = wbuf->offset_of(l.qsa.index_q_norm);
     qc.tag_rope = kTagRopeMask;
@@ -532,7 +515,6 @@ void emit_ple_layer_tp(MultiCoreCmdBuffer& cmd, const MatchedLlmGraph& rg, size_
     pc.rms_eps = ple.rms_eps;
     pc.n_seqs = history.gdn_n_seqs;
     pc.conv_state_slot_stride = history.ple_conv_slot_bytes;
-    pc.kv_weights_are_bf16 = (ple.ple_key->type == GGML_TYPE_BF16);
     pc.tag_act = kTagActNeuron;
     pc.offset_ple_emb = q4_base + hc.ple_emb;
     pc.offset_res_hc = q4_base + hc.hc_res;
@@ -540,25 +522,8 @@ void emit_ple_layer_tp(MultiCoreCmdBuffer& cmd, const MatchedLlmGraph& rg, size_
     pc.offset_value = nlayout.norm;
     pc.offset_conv_buf = q4_base + hc.ple_cbuf;
     pc.tag_weights = kTagLayerWeights;
-    if (pc.kv_weights_are_bf16) {
-        pc.offset_w_key = wbuf->offset_of(ple.ple_key);
-        pc.offset_w_value = wbuf->offset_of(ple.ple_value);
-    } else {
-        BufferContext* tb = nullptr;
-        RepackedTensorInfo mk, mv;
-        if (!resolve_weight_meta(ple.ple_key, tb, mk) ||
-            !resolve_weight_meta(ple.ple_value, tb, mv)) {
-            throw std::runtime_error("cv84x6-tp-hc: missing ple_key/ple_value meta");
-        }
-        pc.key_bits = mk.weight_bits;
-        pc.key_sym_zp = mk.sym_zp_bf16;
-        pc.val_bits = mv.weight_bits;
-        pc.val_sym_zp = mv.sym_zp_bf16;
-        pc.group_size = mk.group_size;
-        pc.offset_w_key = mk.w_offset;
-        pc.offset_q_key = mk.q_offset;
-        pc.offset_w_value = mv.w_offset;
-        pc.offset_q_value = mv.q_offset;
+    if (!fill_ple_kv_weights(ple, wbuf, pc)) {
+        throw std::runtime_error("cv84x6-tp-hc: missing ple_key/ple_value meta");
     }
     pc.offset_norm_key = wbuf->offset_of(ple.ple_norm_key);
     pc.offset_norm_query = wbuf->offset_of(ple.ple_norm_query);

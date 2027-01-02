@@ -400,7 +400,8 @@ TEST_CASE(qsa_indexer_emit_and_topk_selection) {
             pc.rotary_dim = 64;
             pc.rope_interleaved = false;
             if (M == 1) {
-                pc.weights_are_bf16 = false;
+                pc.q_is_bf16 = false;
+                pc.k_is_bf16 = false;
                 pc.q_sym_zp = pc.k_sym_zp = kSymZpQ8_0;
             }
             uint32_t peak = emit_qsa_indexer_prep_4core(cmd, pc);
@@ -545,8 +546,9 @@ TEST_CASE(ple_lookup_and_layer_emit_and_state_continuity) {
             pc.conv_kernel = 4;
             pc.conv_dilation = 3;
             pc.n_seqs = 1;
-            pc.kv_weights_are_bf16 = M != 1;
-            if (!pc.kv_weights_are_bf16) pc.key_sym_zp = pc.val_sym_zp = kSymZpQ8_0;
+            pc.key_is_bf16 = (M != 1);
+            pc.val_is_bf16 = (M != 1);
+            if (!pc.key_is_bf16) pc.key_sym_zp = pc.val_sym_zp = kSymZpQ8_0;
             uint32_t peak = emit_ple_layer_4core(cmd, pc);
             verify_cmd_valid(cmd, peak);
         }
@@ -588,6 +590,167 @@ TEST_CASE(ple_lookup_and_layer_emit_and_state_continuity) {
     }
     for (size_t i = 0; i < state_prefill.size(); ++i) {
         ASSERT_NEAR(state_dec[i], state_prefill[i], 1e-5f);
+    }
+}
+
+TEST_CASE(ple_mixed_quant_lookup_and_emit) {
+    // 1. Host lazy PLE table lookup across BF16, Q8_0, IQ4_NL, Q4_K (scale != 1 & repeated IDs)
+    constexpr uint32_t head_dim = 256;
+    constexpr uint32_t n_heads = 4;
+    constexpr uint32_t n_rows = 6;
+    constexpr uint32_t M_tok = 3;
+    constexpr float table_scale = 1.625f;
+    const std::vector<int32_t> row_ids = {
+        -1, 2, 2, 5,
+         1, 2, 4, 99,
+         0, 5, 1, 2,
+    };
+
+    for (GgmlType gt : {GgmlType::BF16, GgmlType::Q8_0, GgmlType::IQ4_NL, GgmlType::Q4_K}) {
+        size_t blk_elems = 0, blk_bytes = 0;
+        ggml_type_block_info(gt, blk_elems, blk_bytes);
+        const size_t row_bytes = (head_dim / blk_elems) * blk_bytes;
+        std::vector<uint8_t> table(n_rows * row_bytes, 0);
+        for (uint32_t r = 0; r < n_rows; ++r) {
+            uint8_t* rp = table.data() + r * row_bytes;
+            if (gt == GgmlType::BF16) {
+                for (uint32_t d = 0; d < head_dim; ++d) {
+                    const uint16_t b = f32_to_bf16(0.05f * static_cast<float>((r + 1u) * ((d % 7u) + 1u)) - 0.1f);
+                    std::memcpy(rp + d * sizeof(uint16_t), &b, sizeof(b));
+                }
+            } else {
+                const uint32_t n_blks = head_dim / static_cast<uint32_t>(blk_elems);
+                for (uint32_t b = 0; b < n_blks; ++b) {
+                    uint8_t* bp = rp + b * blk_bytes;
+                    const uint16_t d = f32_to_f16_bits(0.02f * static_cast<float>(r + 1u));
+                    std::memcpy(bp, &d, sizeof(d));
+                    if (gt == GgmlType::Q4_K) {
+                        const uint16_t dmin = f32_to_f16_bits(0.005f * static_cast<float>(r + 1u));
+                        std::memcpy(bp + 2u, &dmin, sizeof(dmin));
+                        for (size_t j = 4u; j < blk_bytes; ++j) {
+                            bp[j] = static_cast<uint8_t>((r * 31u + b * 17u + j * 13u) & 0xFFu);
+                        }
+                    } else {
+                        for (size_t j = 2u; j < blk_bytes; ++j) {
+                            bp[j] = static_cast<uint8_t>((r * 29u + b * 19u + j * 7u) & 0xFFu);
+                        }
+                    }
+                }
+            }
+        }
+
+        std::vector<uint16_t> out(M_tok * n_heads * head_dim, 0xBEEFu);
+        ple_lookup_rows_to_bf16(table.data(), gt, n_rows, head_dim, n_heads,
+                                row_ids.data(), M_tok, table_scale, out.data());
+
+        // Out-of-range indices (-1 and 99) must be zeroed.
+        for (uint32_t d = 0; d < head_dim; ++d) {
+            ASSERT_EQ(out[0u * head_dim + d], 0u);
+            ASSERT_EQ(out[7u * head_dim + d], 0u);
+        }
+        // Repeated IDs must match bit-for-bit and match dequantize_raw_to_bf16.
+        std::vector<uint16_t> ref_row2(head_dim, 0);
+        dequantize_raw_to_bf16(table.data() + 2u * row_bytes, head_dim, gt, ref_row2.data(), table_scale);
+        for (uint32_t slot : {1u, 2u, 5u, 11u}) {
+            for (uint32_t d = 0; d < head_dim; ++d) {
+                ASSERT_EQ(out[slot * head_dim + d], ref_row2[d]);
+            }
+        }
+    }
+
+    // Negative check: Q8_0 with non-32-aligned head_dim must reject cleanly via std::invalid_argument.
+    {
+        std::vector<uint8_t> dummy(128, 0);
+        std::vector<int32_t> ids = {0};
+        std::vector<uint16_t> out(24, 0);
+        bool threw = false;
+        try {
+            ple_lookup_rows_to_bf16(dummy.data(), GgmlType::Q8_0, 1u, 24u, 1u, ids.data(), 1u, 1.0f, out.data());
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        ASSERT_TRUE(threw);
+    }
+
+    // 2. PLE Layer emitter across all mixed K/V precision & group_size combos and 1/2/4-core topologies
+    struct KvCombo {
+        bool k_bf16, v_bf16;
+        uint32_t k_bits, v_bits;
+        uint32_t k_gs, v_gs;
+        uint16_t k_zp, v_zp;
+        bool use_k_hi, use_v_hi;
+    };
+    const std::vector<KvCombo> combos = {
+        {true,  true,  8, 8, 32, 32, 0,          0,          false, false}, // BF16 + BF16
+        {false, false, 8, 8, 32, 32, kSymZpQ8_0, kSymZpQ8_0, false, false}, // Q8_0 + Q8_0
+        {true,  false, 8, 8, 32, 32, 0,          kSymZpQ8_0, false, false}, // BF16 + Q8_0
+        {false, true,  8, 8, 32, 32, kSymZpQ8_0, 0,          false, false}, // Q8_0 + BF16
+        {false, false, 4, 8, 32, 32, 0,          kSymZpQ8_0, false, false}, // Q4_K + Q8_0
+        {false, false, 8, 4, 32, 32, kSymZpQ8_0, 0,          false, false}, // Q8_0 + Q4_K
+        {false, false, 6, 8, 32, 32, 0,          kSymZpQ8_0, true,  false}, // Q6_K(g16-packed + hi) + Q8_0(g32)
+        {false, false, 8, 4, 128, 32, kSymZpQ8_0, 0,         false, false}, // Q8_0(g128) + Q4_K(g32)
+        {false, false, 4, 8, 16, 32, kSymZpMxfp4, kSymZpQ8_0, false, false}, // NVFP4(g16) + Q8_0(g32)
+    };
+    for (const auto& topo : all_topologies()) {
+        for (uint32_t M : {1u, 4u}) {
+            for (const auto& cb : combos) {
+                MultiCoreCmdBuffer cmd(topo);
+                PleLayerConfig pc;
+                pc.M = M;
+                pc.hidden_size = 128;
+                pc.hc_mult = 4;
+                pc.ple_emb_dim = 256;
+                pc.conv_kernel = 4;
+                pc.conv_dilation = 3;
+                pc.n_seqs = (M == 4u) ? 2u : 1u;
+                pc.conv_state_slot_stride = 65536u;
+                pc.key_is_bf16 = cb.k_bf16;
+                pc.val_is_bf16 = cb.v_bf16;
+                pc.key_bits = cb.k_bits;
+                pc.val_bits = cb.v_bits;
+                pc.key_group_size = cb.k_gs;
+                pc.val_group_size = cb.v_gs;
+                pc.key_sym_zp = cb.k_zp;
+                pc.val_sym_zp = cb.v_zp;
+                pc.offset_w_key = 0x10000;
+                pc.offset_w_key_hi = cb.use_k_hi ? 0x30000 : 0ULL;
+                pc.offset_q_key = 0x50000;
+                pc.offset_w_value = 0x60000;
+                pc.offset_w_value_hi = cb.use_v_hi ? 0x70000 : 0ULL;
+                pc.offset_q_value = 0x80000;
+                uint32_t peak = emit_ple_layer_4core(cmd, pc);
+                verify_cmd_valid(cmd, peak);
+            }
+        }
+    }
+
+    // 3. QsaIndexerPrepConfig independent mixed precision (BF16+Q8_0, Q8_0+BF16, Q6_K+Q8_0)
+    for (const auto& topo : all_topologies()) {
+        for (const auto& cb : combos) {
+            MultiCoreCmdBuffer cmd(topo);
+            QsaIndexerPrepConfig qc;
+            qc.M = 2;
+            qc.hidden_size = 256;
+            qc.idx_n_heads = 4;
+            qc.idx_head_dim = 64;
+            qc.rotary_dim = 64;
+            qc.q_is_bf16 = cb.k_bf16;
+            qc.k_is_bf16 = cb.v_bf16;
+            qc.q_bits = cb.k_bits;
+            qc.k_bits = cb.v_bits;
+            qc.q_group_size = cb.k_gs;
+            qc.k_group_size = cb.v_gs;
+            qc.q_sym_zp = cb.k_zp;
+            qc.k_sym_zp = cb.v_zp;
+            qc.offset_q_proj_w = 0x10000;
+            qc.offset_q_proj_w_hi = cb.use_k_hi ? 0x20000 : 0ULL;
+            qc.offset_q_proj_q = 0x30000;
+            qc.offset_k_proj_w = 0x40000;
+            qc.offset_k_proj_w_hi = cb.use_v_hi ? 0x50000 : 0ULL;
+            qc.offset_k_proj_q = 0x60000;
+            uint32_t peak = emit_qsa_indexer_prep_4core(cmd, qc);
+            verify_cmd_valid(cmd, peak);
+        }
     }
 }
 

@@ -1740,7 +1740,7 @@ uint32_t emit_qsa_indexer_prep_4core(MultiCoreCmdBuffer& cmd_buf, const QsaIndex
     uint32_t peak = 0u;
 
     // Step 1: q_idx_raw = input @ index_q_proj^T, k_raw = input @ index_k_proj^T
-    if (cfg.weights_are_bf16) {
+    if (cfg.q_is_bf16 && cfg.k_is_bf16) {
         Bf16MatMulConfig mq;
         mq.M = cfg.M;
         mq.K = cfg.hidden_size;
@@ -1759,7 +1759,7 @@ uint32_t emit_qsa_indexer_prep_4core(MultiCoreCmdBuffer& cmd_buf, const QsaIndex
         mk.offset_output = cfg.offset_k_raw;
         mk.offset_weight = cfg.offset_k_proj_w;
         peak = std::max(peak, emit_bf16_matmul_4core(cmd_buf, mk));
-    } else {
+    } else if (!cfg.q_is_bf16 && !cfg.k_is_bf16) {
         Dq2MultiMatMulConfig mm;
         mm.M = cfg.M;
         mm.K = cfg.hidden_size;
@@ -1769,7 +1769,7 @@ uint32_t emit_qsa_indexer_prep_4core(MultiCoreCmdBuffer& cmd_buf, const QsaIndex
 
         Dq2MultiProjSpec pq;
         pq.N = q_dim;
-        pq.group_size = cfg.group_size;
+        pq.group_size = cfg.q_group_size;
         pq.weight_bits = cfg.q_bits;
         pq.sym_zp_bf16 = cfg.q_sym_zp;
         pq.tag_output = cfg.tag_act;
@@ -1777,12 +1777,13 @@ uint32_t emit_qsa_indexer_prep_4core(MultiCoreCmdBuffer& cmd_buf, const QsaIndex
         pq.tag_weight = cfg.tag_weights;
         pq.tag_scale_zp = cfg.tag_weights;
         pq.offset_weight = cfg.offset_q_proj_w;
+        pq.offset_weight_hi = cfg.offset_q_proj_w_hi;
         pq.offset_scale_zp = cfg.offset_q_proj_q;
         mm.projs.push_back(pq);
 
         Dq2MultiProjSpec pk;
         pk.N = D;
-        pk.group_size = cfg.group_size;
+        pk.group_size = cfg.k_group_size;
         pk.weight_bits = cfg.k_bits;
         pk.sym_zp_bf16 = cfg.k_sym_zp;
         pk.tag_output = cfg.tag_act;
@@ -1790,10 +1791,79 @@ uint32_t emit_qsa_indexer_prep_4core(MultiCoreCmdBuffer& cmd_buf, const QsaIndex
         pk.tag_weight = cfg.tag_weights;
         pk.tag_scale_zp = cfg.tag_weights;
         pk.offset_weight = cfg.offset_k_proj_w;
+        pk.offset_weight_hi = cfg.offset_k_proj_w_hi;
         pk.offset_scale_zp = cfg.offset_k_proj_q;
         mm.projs.push_back(pk);
 
         peak = std::max(peak, emit_dq2_multi_matmul_4core(cmd_buf, mm));
+    } else {
+        if (cfg.q_is_bf16) {
+            Bf16MatMulConfig mq;
+            mq.M = cfg.M;
+            mq.K = cfg.hidden_size;
+            mq.N = q_dim;
+            mq.tag_input = cfg.tag_act;
+            mq.offset_input = cfg.offset_input;
+            mq.tag_output = cfg.tag_act;
+            mq.offset_output = cfg.offset_q_idx;
+            mq.tag_weight = cfg.tag_weights;
+            mq.offset_weight = cfg.offset_q_proj_w;
+            mq.emit_barriers = false;
+            peak = std::max(peak, emit_bf16_matmul_4core(cmd_buf, mq));
+        } else {
+            Dq2MatMulConfig mq;
+            mq.M = cfg.M;
+            mq.K = cfg.hidden_size;
+            mq.N = q_dim;
+            mq.group_size = cfg.q_group_size;
+            mq.weight_bits = cfg.q_bits;
+            mq.sym_zp_bf16 = cfg.q_sym_zp;
+            mq.tag_input = cfg.tag_act;
+            mq.offset_input = cfg.offset_input;
+            mq.tag_output = cfg.tag_act;
+            mq.offset_output = cfg.offset_q_idx;
+            mq.tag_weight = cfg.tag_weights;
+            mq.tag_scale_zp = cfg.tag_weights;
+            mq.offset_weight = cfg.offset_q_proj_w;
+            mq.offset_weight_hi = cfg.offset_q_proj_w_hi;
+            mq.offset_scale_zp = cfg.offset_q_proj_q;
+            mq.emit_barriers = false;
+            peak = std::max(peak, emit_dq2_matmul_4core(cmd_buf, mq).peak_lmem_bytes_per_lane);
+        }
+
+        if (cfg.k_is_bf16) {
+            Bf16MatMulConfig mk;
+            mk.M = cfg.M;
+            mk.K = cfg.hidden_size;
+            mk.N = D;
+            mk.tag_input = cfg.tag_act;
+            mk.offset_input = cfg.offset_input;
+            mk.tag_output = cfg.tag_act;
+            mk.offset_output = cfg.offset_k_raw;
+            mk.tag_weight = cfg.tag_weights;
+            mk.offset_weight = cfg.offset_k_proj_w;
+            mk.emit_barriers = false;
+            peak = std::max(peak, emit_bf16_matmul_4core(cmd_buf, mk));
+        } else {
+            Dq2MatMulConfig mk;
+            mk.M = cfg.M;
+            mk.K = cfg.hidden_size;
+            mk.N = D;
+            mk.group_size = cfg.k_group_size;
+            mk.weight_bits = cfg.k_bits;
+            mk.sym_zp_bf16 = cfg.k_sym_zp;
+            mk.tag_input = cfg.tag_act;
+            mk.offset_input = cfg.offset_input;
+            mk.tag_output = cfg.tag_act;
+            mk.offset_output = cfg.offset_k_raw;
+            mk.tag_weight = cfg.tag_weights;
+            mk.tag_scale_zp = cfg.tag_weights;
+            mk.offset_weight = cfg.offset_k_proj_w;
+            mk.offset_weight_hi = cfg.offset_k_proj_w_hi;
+            mk.offset_scale_zp = cfg.offset_k_proj_q;
+            mk.emit_barriers = false;
+            peak = std::max(peak, emit_dq2_matmul_4core(cmd_buf, mk).peak_lmem_bytes_per_lane);
+        }
     }
     cmd_buf.emit_all_cores_barrier(next_msg_id(msg));
 
@@ -2292,7 +2362,7 @@ uint32_t emit_ple_layer_4core(MultiCoreCmdBuffer& cmd_buf, const PleLayerConfig&
     uint32_t peak = 0u;
 
     // Step 1: key [M, hc * H] = ple_emb @ ple_key^T, value [M, H] = ple_emb @ ple_value^T
-    if (cfg.kv_weights_are_bf16) {
+    if (cfg.key_is_bf16 && cfg.val_is_bf16) {
         Bf16MatMulConfig mk;
         mk.M = cfg.M;
         mk.K = cfg.ple_emb_dim;
@@ -2311,7 +2381,7 @@ uint32_t emit_ple_layer_4core(MultiCoreCmdBuffer& cmd_buf, const PleLayerConfig&
         mv.offset_output = cfg.offset_value;
         mv.offset_weight = cfg.offset_w_value;
         peak = std::max(peak, emit_bf16_matmul_4core(cmd_buf, mv));
-    } else {
+    } else if (!cfg.key_is_bf16 && !cfg.val_is_bf16) {
         Dq2MultiMatMulConfig mm;
         mm.M = cfg.M;
         mm.K = cfg.ple_emb_dim;
@@ -2321,7 +2391,7 @@ uint32_t emit_ple_layer_4core(MultiCoreCmdBuffer& cmd_buf, const PleLayerConfig&
 
         Dq2MultiProjSpec pk;
         pk.N = hc_dim;
-        pk.group_size = cfg.group_size;
+        pk.group_size = cfg.key_group_size;
         pk.weight_bits = cfg.key_bits;
         pk.sym_zp_bf16 = cfg.key_sym_zp;
         pk.tag_output = cfg.tag_act;
@@ -2329,12 +2399,13 @@ uint32_t emit_ple_layer_4core(MultiCoreCmdBuffer& cmd_buf, const PleLayerConfig&
         pk.tag_weight = cfg.tag_weights;
         pk.tag_scale_zp = cfg.tag_weights;
         pk.offset_weight = cfg.offset_w_key;
+        pk.offset_weight_hi = cfg.offset_w_key_hi;
         pk.offset_scale_zp = cfg.offset_q_key;
         mm.projs.push_back(pk);
 
         Dq2MultiProjSpec pv;
         pv.N = H;
-        pv.group_size = cfg.group_size;
+        pv.group_size = cfg.val_group_size;
         pv.weight_bits = cfg.val_bits;
         pv.sym_zp_bf16 = cfg.val_sym_zp;
         pv.tag_output = cfg.tag_act;
@@ -2342,10 +2413,79 @@ uint32_t emit_ple_layer_4core(MultiCoreCmdBuffer& cmd_buf, const PleLayerConfig&
         pv.tag_weight = cfg.tag_weights;
         pv.tag_scale_zp = cfg.tag_weights;
         pv.offset_weight = cfg.offset_w_value;
+        pv.offset_weight_hi = cfg.offset_w_value_hi;
         pv.offset_scale_zp = cfg.offset_q_value;
         mm.projs.push_back(pv);
 
         peak = std::max(peak, emit_dq2_multi_matmul_4core(cmd_buf, mm));
+    } else {
+        if (cfg.key_is_bf16) {
+            Bf16MatMulConfig mk;
+            mk.M = cfg.M;
+            mk.K = cfg.ple_emb_dim;
+            mk.N = hc_dim;
+            mk.tag_input = cfg.tag_act;
+            mk.offset_input = cfg.offset_ple_emb;
+            mk.tag_output = cfg.tag_act;
+            mk.offset_output = cfg.offset_key;
+            mk.tag_weight = cfg.tag_weights;
+            mk.offset_weight = cfg.offset_w_key;
+            mk.emit_barriers = false;
+            peak = std::max(peak, emit_bf16_matmul_4core(cmd_buf, mk));
+        } else {
+            Dq2MatMulConfig mk;
+            mk.M = cfg.M;
+            mk.K = cfg.ple_emb_dim;
+            mk.N = hc_dim;
+            mk.group_size = cfg.key_group_size;
+            mk.weight_bits = cfg.key_bits;
+            mk.sym_zp_bf16 = cfg.key_sym_zp;
+            mk.tag_input = cfg.tag_act;
+            mk.offset_input = cfg.offset_ple_emb;
+            mk.tag_output = cfg.tag_act;
+            mk.offset_output = cfg.offset_key;
+            mk.tag_weight = cfg.tag_weights;
+            mk.tag_scale_zp = cfg.tag_weights;
+            mk.offset_weight = cfg.offset_w_key;
+            mk.offset_weight_hi = cfg.offset_w_key_hi;
+            mk.offset_scale_zp = cfg.offset_q_key;
+            mk.emit_barriers = false;
+            peak = std::max(peak, emit_dq2_matmul_4core(cmd_buf, mk).peak_lmem_bytes_per_lane);
+        }
+
+        if (cfg.val_is_bf16) {
+            Bf16MatMulConfig mv;
+            mv.M = cfg.M;
+            mv.K = cfg.ple_emb_dim;
+            mv.N = H;
+            mv.tag_input = cfg.tag_act;
+            mv.offset_input = cfg.offset_ple_emb;
+            mv.tag_output = cfg.tag_act;
+            mv.offset_output = cfg.offset_value;
+            mv.tag_weight = cfg.tag_weights;
+            mv.offset_weight = cfg.offset_w_value;
+            mv.emit_barriers = false;
+            peak = std::max(peak, emit_bf16_matmul_4core(cmd_buf, mv));
+        } else {
+            Dq2MatMulConfig mv;
+            mv.M = cfg.M;
+            mv.K = cfg.ple_emb_dim;
+            mv.N = H;
+            mv.group_size = cfg.val_group_size;
+            mv.weight_bits = cfg.val_bits;
+            mv.sym_zp_bf16 = cfg.val_sym_zp;
+            mv.tag_input = cfg.tag_act;
+            mv.offset_input = cfg.offset_ple_emb;
+            mv.tag_output = cfg.tag_act;
+            mv.offset_output = cfg.offset_value;
+            mv.tag_weight = cfg.tag_weights;
+            mv.tag_scale_zp = cfg.tag_weights;
+            mv.offset_weight = cfg.offset_w_value;
+            mv.offset_weight_hi = cfg.offset_w_value_hi;
+            mv.offset_scale_zp = cfg.offset_q_value;
+            mv.emit_barriers = false;
+            peak = std::max(peak, emit_dq2_matmul_4core(cmd_buf, mv).peak_lmem_bytes_per_lane);
+        }
     }
     cmd_buf.emit_all_cores_barrier(next_msg_id(msg));
 

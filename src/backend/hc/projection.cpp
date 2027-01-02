@@ -60,32 +60,13 @@ bool HcRequest::project_fa(const HcPrefill& opts, size_t i) {
                     qc.rotary_dim = graph.rotary_dim;
                     qc.rope_interleaved = (l.qsa.rope.mode == GGML_ROPE_TYPE_NORMAL);
                     qc.rms_eps = l.qsa.qk_norm_eps;
-                    qc.weights_are_bf16 = (l.qsa.index_q_proj->type == GGML_TYPE_BF16 &&
-                                           l.qsa.index_k_proj->type == GGML_TYPE_BF16);
                     qc.tag_act = kTagActNeuron;
                     qc.offset_input = scratch.neuron.norm;
                     qc.offset_q_idx = scratch.q4_base + scratch.hc.qsa_qidx;
                     qc.offset_k_raw = scratch.q4_base + scratch.hc.qsa_kraw;
                     qc.tag_weights = kTagLayerWeights;
-                    if (qc.weights_are_bf16) {
-                        qc.offset_q_proj_w = wbuf0->offset_of(l.qsa.index_q_proj);
-                        qc.offset_k_proj_w = wbuf0->offset_of(l.qsa.index_k_proj);
-                    } else {
-                        BufferContext* tb = nullptr;
-                        RepackedTensorInfo mq, mk;
-                        if (!resolve_weight_meta(l.qsa.index_q_proj, tb, mq) ||
-                            !resolve_weight_meta(l.qsa.index_k_proj, tb, mk)) {
-                            throw std::runtime_error("cv84x6-hc: missing indexer q/k proj meta");
-                        }
-                        qc.q_bits = mq.weight_bits;
-                        qc.q_sym_zp = mq.sym_zp_bf16;
-                        qc.k_bits = mk.weight_bits;
-                        qc.k_sym_zp = mk.sym_zp_bf16;
-                        qc.group_size = mq.group_size;
-                        qc.offset_q_proj_w = mq.w_offset;
-                        qc.offset_q_proj_q = mq.q_offset;
-                        qc.offset_k_proj_w = mk.w_offset;
-                        qc.offset_k_proj_q = mk.q_offset;
+                    if (!fill_qsa_indexer_weights(l.qsa, wbuf0, qc)) {
+                        throw std::runtime_error("cv84x6-hc: missing indexer q/k proj meta");
                     }
                     qc.offset_q_norm_w = wbuf0->offset_of(l.qsa.index_q_norm);
                     qc.tag_rope = kTagRopeMask;

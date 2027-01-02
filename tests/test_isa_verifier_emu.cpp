@@ -1550,7 +1550,7 @@ TEST_CASE(g3_emu_hc_qsa_ple_and_vit_primitives) {
 
         PleLayerConfig pl;
         pl.M = M; pl.hidden_size = H; pl.hc_mult = HC; pl.ple_emb_dim = PE;
-        pl.conv_kernel = CK; pl.conv_dilation = DIL; pl.kv_weights_are_bf16 = true;
+        pl.conv_kernel = CK; pl.conv_dilation = DIL; pl.key_is_bf16 = true; pl.val_is_bf16 = true;
         pl.offset_ple_emb = 0x0; pl.offset_res_hc = 0x2000;
         pl.offset_key = 0x4000; pl.offset_value = 0x6000; pl.offset_conv_buf = 0x8000;
         pl.offset_w_key = 0x0; pl.offset_w_value = 0x8000;
@@ -4018,6 +4018,351 @@ TEST_CASE(g3_emu_attn_sinks_and_swiglu_oai_moe_bias_124_cores) {
                                        cb_zb ? "moe_prefill_cb_swiglu_oai_bias" : "moe_prefill_tpl_swiglu_oai_bias");
                 }
             }
+        }
+    }
+}
+
+TEST_CASE(g3_ple_mixed_quant_matrix_and_qsa_prep_parity) {
+    // Full-stack ISA verifier + emulator parity against pure FP32 ple_layer_ref_f32
+    // across Decode (M=1), Prefill (M=4), Multi-Seq Batched (M=4, n_seqs=2), 1/2/4 cores,
+    // PLE lookup table formats (BF16 / Q8_0 / IQ4_NL / Q4_K, scale != 1, repeated IDs),
+    // and independent ple_key x ple_value precision / group_size / split-plane combinations.
+    DetRng rng(0x504C454Du);
+    const std::vector<CoreTopology> topos = {
+        CoreTopology{0, 1, false},
+        CoreTopology{0, 2, true},
+        CoreTopology{0, 4, true},
+    };
+
+    const uint32_t H = 64, HC = 2, HC_DIM = HC * H, PE = 128, CK = 4, DIL = 2;
+    const uint32_t hist = (CK - 1u) * DIL;
+    const uint32_t PLE_NH = 4, PLE_HD = PE / PLE_NH;
+
+    // 1. Verify PLE table lookup (BF16, Q8_0, IQ4_NL, Q4_K; scale != 1; repeated IDs) -> PLE Layer
+    {
+        const uint32_t M = 3;
+        const uint32_t n_rows = 6;
+        const float table_scale = 1.375f;
+        const std::vector<int32_t> row_ids = {
+            0, 2, 2, 4,
+            1, 2, 3, 5,
+            2, 0, 5, 2,
+        };
+        const auto res_bf16 = f32_vec_to_bf16(make_rand_f32(rng, M * HC_DIM, -0.5f, 0.5f));
+        const auto wk_bf16 = f32_vec_to_bf16(make_rand_f32(rng, HC_DIM * PE, -0.35f, 0.35f));
+        const auto pw_v = make_rand_dq2_weight(rng, H, PE, 8u, 32u, kSymZpQ8_0);
+        const auto nk = make_rand_f32(rng, HC_DIM, 0.7f, 1.3f);
+        const auto nq = make_rand_f32(rng, HC_DIM, 0.7f, 1.3f);
+        const auto nc = make_rand_f32(rng, HC_DIM, 0.7f, 1.3f);
+        const auto cw = make_rand_f32(rng, CK * HC_DIM, -0.25f, 0.25f);
+        const auto cs = make_rand_f32(rng, hist * HC_DIM, -0.2f, 0.2f);
+
+        for (GgmlType gt : {GgmlType::BF16, GgmlType::Q8_0, GgmlType::IQ4_NL, GgmlType::Q4_K}) {
+            const uint32_t hd = (gt == GgmlType::Q4_K) ? 256u : PLE_HD;
+            const uint32_t nh = (gt == GgmlType::Q4_K) ? 1u : PLE_NH;
+            const uint32_t cur_pe = hd * nh;
+            size_t blk_elems = 0, blk_bytes = 0;
+            ggml_type_block_info(gt, blk_elems, blk_bytes);
+            const size_t row_bytes = (hd / blk_elems) * blk_bytes;
+            std::vector<uint8_t> table(n_rows * row_bytes, 0);
+            for (uint32_t r = 0; r < n_rows; ++r) {
+                uint8_t* rp = table.data() + r * row_bytes;
+                if (gt == GgmlType::BF16) {
+                    for (uint32_t d = 0; d < hd; ++d) {
+                        uint16_t b = f32_to_bf16(rng.uniform_f32(-0.5f, 0.5f));
+                        std::memcpy(rp + d * sizeof(uint16_t), &b, sizeof(b));
+                    }
+                } else {
+                    const uint32_t n_blks = hd / static_cast<uint32_t>(blk_elems);
+                    for (uint32_t b = 0; b < n_blks; ++b) {
+                        uint8_t* bp = rp + b * blk_bytes;
+                        uint16_t d = f32_to_f16(rng.uniform_f32(0.01f, 0.04f));
+                        std::memcpy(bp, &d, sizeof(d));
+                        if (gt == GgmlType::Q4_K) {
+                            uint16_t dmin = f32_to_f16(rng.uniform_f32(0.002f, 0.01f));
+                            std::memcpy(bp + 2u, &dmin, sizeof(dmin));
+                            for (size_t j = 4u; j < blk_bytes; ++j) bp[j] = static_cast<uint8_t>(rng.next_u64() & 0xFFu);
+                        } else {
+                            for (size_t j = 2u; j < blk_bytes; ++j) bp[j] = static_cast<uint8_t>(rng.next_u64() & 0xFFu);
+                        }
+                    }
+                }
+            }
+            std::vector<int32_t> cur_ids(M * nh);
+            for (size_t i = 0; i < cur_ids.size(); ++i) cur_ids[i] = row_ids[i];
+            std::vector<uint16_t> ple_bf16(M * cur_pe, 0);
+            ple_lookup_rows_to_bf16(table.data(), gt, n_rows, hd, nh, cur_ids.data(), M, table_scale, ple_bf16.data());
+
+            const auto cur_wk_bf16 = (cur_pe == PE) ? wk_bf16 : f32_vec_to_bf16(make_rand_f32(rng, HC_DIM * cur_pe, -0.35f, 0.35f));
+            const auto cur_pw_v = (cur_pe == PE) ? pw_v : make_rand_dq2_weight(rng, H, cur_pe, 8u, 32u, kSymZpQ8_0);
+            auto cs_ref = cs;
+            std::vector<float> ref_out(M * HC_DIM);
+            ple_layer_ref_f32(bf16_vec_to_f32(ple_bf16).data(), bf16_vec_to_f32(res_bf16).data(),
+                              bf16_vec_to_f32(cur_wk_bf16).data(), simulate_dq2_to_f32(cur_pw_v).data(),
+                              nk.data(), nq.data(), nc.data(), cw.data(), cs_ref.data(),
+                              M, 1u, H, HC, cur_pe, CK, DIL, 1e-6f, ref_out.data());
+
+            PleLayerConfig pl;
+            pl.M = M; pl.hidden_size = H; pl.hc_mult = HC; pl.ple_emb_dim = cur_pe;
+            pl.conv_kernel = CK; pl.conv_dilation = DIL;
+            pl.key_is_bf16 = true; pl.val_is_bf16 = false;
+            pl.val_bits = cur_pw_v.weight_bits; pl.val_group_size = cur_pw_v.group_size; pl.val_sym_zp = cur_pw_v.sym_zp_bf16;
+            pl.offset_ple_emb = 0x0;
+            pl.offset_res_hc = 0x4000;
+            pl.offset_key = 0x8000;
+            pl.offset_value = 0xC000;
+            pl.offset_conv_buf = 0x10000;
+            pl.offset_w_key = 0x0;
+            pl.offset_w_value = align_up_sz(cur_wk_bf16.size() * 2u, 4096u);
+            pl.offset_q_value = align_up_sz(pl.offset_w_value + cur_pw_v.weights.size(), 4096u);
+            pl.offset_norm_key = align_up_sz(pl.offset_q_value + cur_pw_v.scale_bf16.size() * 2u, 4096u);
+            pl.offset_norm_query = pl.offset_norm_key + 0x1000;
+            pl.offset_norm_conv = pl.offset_norm_query + 0x1000;
+
+            MultiCoreCmdBuffer cmd(CoreTopology{0, 4, true});
+            emit_ple_layer_4core(cmd, pl);
+            cmd.finalize();
+            ASSERT_TRUE(verify_cmd_buffer(cmd).ok);
+
+            IsaEmulator emu;
+            emu.alloc_region(pl.tag_act, 0x30000);
+            emu.alloc_region(pl.tag_weights, pl.offset_norm_conv + 0x2000);
+            emu.alloc_region(pl.tag_conv_w, cw.size() * 4u + 256u);
+            emu.alloc_region(pl.tag_conv_state, cs.size() * 4u + 256u);
+            emu.write_region(pl.tag_act, pl.offset_ple_emb, ple_bf16.data(), ple_bf16.size() * 2u);
+            emu.write_region(pl.tag_act, pl.offset_res_hc, res_bf16.data(), res_bf16.size() * 2u);
+            emu.write_region(pl.tag_weights, pl.offset_w_key, cur_wk_bf16.data(), cur_wk_bf16.size() * 2u);
+            upload_dq2_weight(emu, pl.tag_weights, pl.offset_w_value, pl.tag_weights, pl.offset_q_value, cur_pw_v);
+            emu.write_region(pl.tag_weights, pl.offset_norm_key, nk.data(), nk.size() * 4u);
+            emu.write_region(pl.tag_weights, pl.offset_norm_query, nq.data(), nq.size() * 4u);
+            emu.write_region(pl.tag_weights, pl.offset_norm_conv, nc.data(), nc.size() * 4u);
+            emu.write_region(pl.tag_conv_w, 0, cw.data(), cw.size() * 4u);
+            emu.write_region(pl.tag_conv_state, 0, cs.data(), cs.size() * 4u);
+
+            auto er = emu.execute(cmd, /*poison_lmem=*/true);
+            if (!er.ok) std::printf("  [EMU-FAIL] ple_lookup_type=%d: %s\n", static_cast<int>(gt), er.error.c_str());
+            ASSERT_TRUE(er.ok);
+            std::vector<uint16_t> got(M * HC_DIM);
+            emu.read_region(pl.tag_act, pl.offset_res_hc, got.data(), got.size() * 2u);
+            assert_accuracy_ok(ref_out, bf16_vec_to_f32(got), 0.999, "ple_table_mixed_kv");
+        }
+    }
+
+    // 2. Full ple_key x ple_value precision / group_size / split-plane matrix across M=1, M=4, batched M=4/n_seqs=2 & 1/2/4 cores
+    struct KvSpec {
+        const char* name;
+        bool k_bf16, v_bf16;
+        uint32_t k_bits, v_bits;
+        uint32_t k_gs, v_gs;
+        uint16_t k_zp, v_zp;
+        bool explicit_k_hi;
+    };
+    const std::vector<KvSpec> specs = {
+        {"BF16+BF16",           true,  true,  8, 8,  32, 32, 0,           0,          false},
+        {"Q8_0+Q8_0",           false, false, 8, 8,  32, 32, kSymZpQ8_0,  kSymZpQ8_0, false},
+        {"BF16+Q8_0",           true,  false, 8, 8,  32, 32, 0,           kSymZpQ8_0, false},
+        {"Q8_0+BF16",           false, true,  8, 8,  32, 32, kSymZpQ8_0,  0,          false},
+        {"Q4_K+Q8_0",           false, false, 4, 8,  32, 32, 0,           kSymZpQ8_0, false},
+        {"Q8_0+Q4_K",           false, false, 8, 4,  32, 32, kSymZpQ8_0,  0,          false},
+        {"Q6_K(g16,hi)+Q8_0",   false, false, 6, 8,  32, 32, 0,           kSymZpQ8_0, true},
+        {"Q8_0(g128)+Q4_K(g32)",false, false, 8, 4, 128, 32, kSymZpQ8_0,  0,          false},
+        {"NVFP4(g16)+Q8_0(g32)",false, false, 4, 8,  16, 32, kSymZpMxfp4, kSymZpQ8_0, false},
+    };
+
+    struct BatchCase {
+        uint32_t M;
+        uint32_t n_seqs;
+    };
+    const std::vector<BatchCase> batches = {{1u, 1u}, {4u, 1u}, {4u, 2u}};
+
+    for (const auto& sp : specs) {
+        const auto wk_bf16 = sp.k_bf16 ? f32_vec_to_bf16(make_rand_f32(rng, HC_DIM * PE, -0.35f, 0.35f)) : std::vector<uint16_t>{};
+        const auto wv_bf16 = sp.v_bf16 ? f32_vec_to_bf16(make_rand_f32(rng, H * PE, -0.35f, 0.35f)) : std::vector<uint16_t>{};
+        const auto pw_k = !sp.k_bf16 ? make_rand_dq2_weight(rng, HC_DIM, PE, sp.k_bits, sp.k_gs, sp.k_zp) : Dq2PackedWeight{};
+        const auto pw_v = !sp.v_bf16 ? make_rand_dq2_weight(rng, H, PE, sp.v_bits, sp.v_gs, sp.v_zp) : Dq2PackedWeight{};
+        const auto wk_ref = sp.k_bf16 ? bf16_vec_to_f32(wk_bf16) : simulate_dq2_to_f32(pw_k);
+        const auto wv_ref = sp.v_bf16 ? bf16_vec_to_f32(wv_bf16) : simulate_dq2_to_f32(pw_v);
+        const auto nk = make_rand_f32(rng, HC_DIM, 0.7f, 1.3f);
+        const auto nq = make_rand_f32(rng, HC_DIM, 0.7f, 1.3f);
+        const auto nc = make_rand_f32(rng, HC_DIM, 0.7f, 1.3f);
+        const auto cw = make_rand_f32(rng, CK * HC_DIM, -0.25f, 0.25f);
+
+        for (const auto& bc : batches) {
+            const uint32_t M = bc.M;
+            const uint32_t n_seqs = bc.n_seqs;
+            const uint64_t slot_stride = align_up_sz(static_cast<size_t>(hist) * HC_DIM * sizeof(float), 4096u);
+            const auto ple_bf16 = f32_vec_to_bf16(make_rand_f32(rng, M * PE, -0.5f, 0.5f));
+            const auto res_bf16 = f32_vec_to_bf16(make_rand_f32(rng, M * HC_DIM, -0.5f, 0.5f));
+            const auto cs = make_rand_f32(rng, n_seqs * hist * HC_DIM, -0.2f, 0.2f);
+            auto cs_ref = cs;
+            std::vector<float> ref_out(M * HC_DIM);
+            ple_layer_ref_f32(bf16_vec_to_f32(ple_bf16).data(), bf16_vec_to_f32(res_bf16).data(),
+                              wk_ref.data(), wv_ref.data(), nk.data(), nq.data(), nc.data(),
+                              cw.data(), cs_ref.data(),
+                              M, n_seqs, H, HC, PE, CK, DIL, 1e-6f, ref_out.data());
+
+            PleLayerConfig pl;
+            pl.M = M; pl.hidden_size = H; pl.hc_mult = HC; pl.ple_emb_dim = PE;
+            pl.conv_kernel = CK; pl.conv_dilation = DIL;
+            pl.n_seqs = n_seqs;
+            pl.conv_state_slot_stride = slot_stride;
+            pl.key_is_bf16 = sp.k_bf16;
+            pl.val_is_bf16 = sp.v_bf16;
+            pl.key_bits = sp.k_bits; pl.val_bits = sp.v_bits;
+            pl.key_group_size = sp.k_gs; pl.val_group_size = sp.v_gs;
+            pl.key_sym_zp = sp.k_zp; pl.val_sym_zp = sp.v_zp;
+            pl.offset_ple_emb = 0x0;
+            pl.offset_res_hc = 0x4000;
+            pl.offset_key = 0x8000;
+            pl.offset_value = 0xC000;
+            pl.offset_conv_buf = 0x10000;
+
+            uint64_t wcur = 0;
+            auto alloc_w = [&](size_t sz) { uint64_t o = wcur; wcur = align_up_sz(wcur + std::max<size_t>(sz, 256u), 4096u); return o; };
+            pl.offset_w_key = alloc_w(sp.k_bf16 ? wk_bf16.size() * 2u : pw_k.weights.size());
+            if (!sp.k_bf16 && sp.explicit_k_hi) {
+                // Place Plane-1 at an explicit non-adjacent offset to verify offset_w_key_hi wiring!
+                const size_t p0_bytes = pw_k.plane1_byte_offset();
+                const size_t p1_bytes = pw_k.weights.size() - p0_bytes;
+                pl.offset_w_key_hi = alloc_w(p1_bytes);
+            }
+            if (!sp.k_bf16) {
+                pl.offset_q_key = alloc_w(pw_k.has_sym_scale_2b() ? pw_k.scale_bf16.size() * 2u : pw_k.scale_zp.size() * 4u);
+            }
+            pl.offset_w_value = alloc_w(sp.v_bf16 ? wv_bf16.size() * 2u : pw_v.weights.size());
+            if (!sp.v_bf16) {
+                pl.offset_q_value = alloc_w(pw_v.has_sym_scale_2b() ? pw_v.scale_bf16.size() * 2u : pw_v.scale_zp.size() * 4u);
+            }
+            pl.offset_norm_key = alloc_w(nk.size() * 4u);
+            pl.offset_norm_query = alloc_w(nq.size() * 4u);
+            pl.offset_norm_conv = alloc_w(nc.size() * 4u);
+
+            for (const auto& topo : topos) {
+                // Check all 3 topologies on M=1 and M=4/n_seqs=2; 4-core on M=4/n_seqs=1
+                if (M == 4u && n_seqs == 1u && topo.num_cores != 4u) continue;
+                MultiCoreCmdBuffer cmd(topo);
+                emit_ple_layer_4core(cmd, pl);
+                cmd.finalize();
+                auto vr = verify_cmd_buffer(cmd);
+                if (!vr.ok) std::printf("  [VER-FAIL] %s M=%u s=%u %s: %s\n", sp.name, M, n_seqs, topo.to_string().c_str(), vr.summary().c_str());
+                ASSERT_TRUE(vr.ok);
+
+                IsaEmulator emu;
+                emu.alloc_region(pl.tag_act, 0x40000);
+                emu.alloc_region(pl.tag_weights, wcur + 4096u);
+                emu.alloc_region(pl.tag_conv_w, cw.size() * 4u + 256u);
+                emu.alloc_region(pl.tag_conv_state, n_seqs * slot_stride + 256u);
+                emu.write_region(pl.tag_act, pl.offset_ple_emb, ple_bf16.data(), ple_bf16.size() * 2u);
+                emu.write_region(pl.tag_act, pl.offset_res_hc, res_bf16.data(), res_bf16.size() * 2u);
+                if (sp.k_bf16) {
+                    emu.write_region(pl.tag_weights, pl.offset_w_key, wk_bf16.data(), wk_bf16.size() * 2u);
+                } else if (sp.explicit_k_hi) {
+                    const size_t p0_bytes = pw_k.plane1_byte_offset();
+                    const size_t p1_bytes = pw_k.weights.size() - p0_bytes;
+                    emu.write_region(pl.tag_weights, pl.offset_w_key, pw_k.weights.data(), p0_bytes);
+                    emu.write_region(pl.tag_weights, pl.offset_w_key_hi, pw_k.weights.data() + p0_bytes, p1_bytes);
+                    if (pw_k.has_sym_scale_2b()) {
+                        emu.write_region(pl.tag_weights, pl.offset_q_key, pw_k.scale_bf16.data(), pw_k.scale_bf16.size() * 2u);
+                    } else {
+                        emu.write_region(pl.tag_weights, pl.offset_q_key, pw_k.scale_zp.data(), pw_k.scale_zp.size() * 4u);
+                    }
+                } else {
+                    upload_dq2_weight(emu, pl.tag_weights, pl.offset_w_key, pl.tag_weights, pl.offset_q_key, pw_k);
+                }
+                if (sp.v_bf16) {
+                    emu.write_region(pl.tag_weights, pl.offset_w_value, wv_bf16.data(), wv_bf16.size() * 2u);
+                } else {
+                    upload_dq2_weight(emu, pl.tag_weights, pl.offset_w_value, pl.tag_weights, pl.offset_q_value, pw_v);
+                }
+                emu.write_region(pl.tag_weights, pl.offset_norm_key, nk.data(), nk.size() * 4u);
+                emu.write_region(pl.tag_weights, pl.offset_norm_query, nq.data(), nq.size() * 4u);
+                emu.write_region(pl.tag_weights, pl.offset_norm_conv, nc.data(), nc.size() * 4u);
+                emu.write_region(pl.tag_conv_w, 0, cw.data(), cw.size() * 4u);
+                for (uint32_t s = 0; s < n_seqs; ++s) {
+                    emu.write_region(pl.tag_conv_state, s * slot_stride,
+                                     cs.data() + static_cast<size_t>(s) * hist * HC_DIM,
+                                     static_cast<size_t>(hist) * HC_DIM * sizeof(float));
+                }
+
+                auto er = emu.execute(cmd, /*poison_lmem=*/true);
+                if (!er.ok) std::printf("  [EMU-FAIL] %s M=%u s=%u %s: %s\n", sp.name, M, n_seqs, topo.to_string().c_str(), er.error.c_str());
+                ASSERT_TRUE(er.ok);
+
+                std::vector<uint16_t> got(M * HC_DIM);
+                emu.read_region(pl.tag_act, pl.offset_res_hc, got.data(), got.size() * 2u);
+                assert_accuracy_ok(ref_out, bf16_vec_to_f32(got), 0.999, sp.name);
+
+                // Verify updated conv_state matches FP32 reference across all sequence slots!
+                std::vector<float> got_cs(n_seqs * hist * HC_DIM);
+                for (uint32_t s = 0; s < n_seqs; ++s) {
+                    emu.read_region(pl.tag_conv_state, s * slot_stride,
+                                    got_cs.data() + static_cast<size_t>(s) * hist * HC_DIM,
+                                    static_cast<size_t>(hist) * HC_DIM * sizeof(float));
+                }
+                assert_accuracy_ok(cs_ref, got_cs, 0.999, sp.name);
+            }
+        }
+    }
+
+    // 3. QsaIndexerPrepConfig independent mixed precision (BF16+Q8_0, Q8_0+BF16, Q6_K+Q8_0) parity
+    {
+        const uint32_t M = 2, qH = 128, n_ih = 2, iD = 64, rotD = 32;
+        const auto x_bf = f32_vec_to_bf16(make_rand_f32(rng, M * qH, -0.5f, 0.5f));
+        const auto qn = make_rand_f32(rng, iD, 0.8f, 1.2f);
+        std::vector<float> cos_v(M * (rotD / 2u), 1.0f), sin_v(M * (rotD / 2u), 0.0f);
+
+        struct QsaCase { bool q_bf16, k_bf16; uint32_t q_bits, k_bits; uint16_t q_zp, k_zp; const char* name; };
+        for (const auto& qc_case : std::vector<QsaCase>{
+                 {true, false, 8, 8, 0, kSymZpQ8_0, "qsa_BF16+Q8_0"},
+                 {false, true, 8, 8, kSymZpQ8_0, 0, "qsa_Q8_0+BF16"},
+                 {false, false, 6, 8, 0, kSymZpQ8_0, "qsa_Q6_K+Q8_0"},
+             }) {
+            const auto wq_bf = qc_case.q_bf16 ? f32_vec_to_bf16(make_rand_f32(rng, n_ih * iD * qH, -0.3f, 0.3f)) : std::vector<uint16_t>{};
+            const auto wk_bf = qc_case.k_bf16 ? f32_vec_to_bf16(make_rand_f32(rng, iD * qH, -0.3f, 0.3f)) : std::vector<uint16_t>{};
+            const auto pw_q = !qc_case.q_bf16 ? make_rand_dq2_weight(rng, n_ih * iD, qH, qc_case.q_bits, 32u, qc_case.q_zp) : Dq2PackedWeight{};
+            const auto pw_k = !qc_case.k_bf16 ? make_rand_dq2_weight(rng, iD, qH, qc_case.k_bits, 32u, qc_case.k_zp) : Dq2PackedWeight{};
+            const auto wk_ref = qc_case.k_bf16 ? bf16_vec_to_f32(wk_bf) : simulate_dq2_to_f32(pw_k);
+            const auto k_ref = matmul_nt_f32(bf16_vec_to_f32(x_bf), wk_ref, M, qH, iD);
+
+            QsaIndexerPrepConfig cfg;
+            cfg.M = M; cfg.hidden_size = qH; cfg.idx_n_heads = n_ih; cfg.idx_head_dim = iD;
+            cfg.rotary_dim = rotD; cfg.rope_interleaved = false;
+            cfg.q_is_bf16 = qc_case.q_bf16; cfg.k_is_bf16 = qc_case.k_bf16;
+            cfg.q_bits = qc_case.q_bits; cfg.k_bits = qc_case.k_bits;
+            cfg.q_group_size = 32; cfg.k_group_size = 32;
+            cfg.q_sym_zp = qc_case.q_zp; cfg.k_sym_zp = qc_case.k_zp;
+            cfg.offset_input = 0x0; cfg.offset_q_idx = 0x4000; cfg.offset_k_raw = 0x8000;
+            uint64_t wc = 0;
+            auto aw = [&](size_t s) { uint64_t o = wc; wc = align_up_sz(wc + std::max<size_t>(s, 256u), 4096u); return o; };
+            cfg.offset_q_proj_w = aw(qc_case.q_bf16 ? wq_bf.size() * 2u : pw_q.weights.size());
+            if (!qc_case.q_bf16) cfg.offset_q_proj_q = aw(pw_q.has_sym_scale_2b() ? pw_q.scale_bf16.size() * 2u : pw_q.scale_zp.size() * 4u);
+            cfg.offset_k_proj_w = aw(qc_case.k_bf16 ? wk_bf.size() * 2u : pw_k.weights.size());
+            if (!qc_case.k_bf16) cfg.offset_k_proj_q = aw(pw_k.has_sym_scale_2b() ? pw_k.scale_bf16.size() * 2u : pw_k.scale_zp.size() * 4u);
+            cfg.offset_q_norm_w = aw(qn.size() * 4u);
+            cfg.offset_rope_cos = 0x0; cfg.offset_rope_sin = 0x1000;
+
+            MultiCoreCmdBuffer cmd(CoreTopology{0, 2, true});
+            emit_qsa_indexer_prep_4core(cmd, cfg);
+            cmd.finalize();
+            ASSERT_TRUE(verify_cmd_buffer(cmd).ok);
+
+            IsaEmulator emu;
+            emu.alloc_region(cfg.tag_act, 0x10000);
+            emu.alloc_region(cfg.tag_weights, wc + 4096u);
+            emu.alloc_region(cfg.tag_rope, 0x2000);
+            emu.write_region(cfg.tag_act, cfg.offset_input, x_bf.data(), x_bf.size() * 2u);
+            if (qc_case.q_bf16) emu.write_region(cfg.tag_weights, cfg.offset_q_proj_w, wq_bf.data(), wq_bf.size() * 2u);
+            else upload_dq2_weight(emu, cfg.tag_weights, cfg.offset_q_proj_w, cfg.tag_weights, cfg.offset_q_proj_q, pw_q);
+            if (qc_case.k_bf16) emu.write_region(cfg.tag_weights, cfg.offset_k_proj_w, wk_bf.data(), wk_bf.size() * 2u);
+            else upload_dq2_weight(emu, cfg.tag_weights, cfg.offset_k_proj_w, cfg.tag_weights, cfg.offset_k_proj_q, pw_k);
+            emu.write_region(cfg.tag_weights, cfg.offset_q_norm_w, qn.data(), qn.size() * 4u);
+            emu.write_region(cfg.tag_rope, cfg.offset_rope_cos, cos_v.data(), cos_v.size() * 4u);
+            emu.write_region(cfg.tag_rope, cfg.offset_rope_sin, sin_v.data(), sin_v.size() * 4u);
+
+            ASSERT_TRUE(emu.execute(cmd, /*poison_lmem=*/true).ok);
+            std::vector<uint16_t> got_k(M * iD);
+            emu.read_region(cfg.tag_act, cfg.offset_k_raw, got_k.data(), got_k.size() * 2u);
+            assert_accuracy_ok(k_ref, bf16_vec_to_f32(got_k), 0.999, qc_case.name);
         }
     }
 }

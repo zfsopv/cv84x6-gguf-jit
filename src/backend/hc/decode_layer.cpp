@@ -53,32 +53,13 @@ void HcRequest::emit_layer_attn_stage(const HcDecodeConfig& opts, const std::vec
                 qc.rotary_dim = graph.rotary_dim;
                 qc.rope_interleaved = (l.qsa.rope.mode == GGML_ROPE_TYPE_NORMAL);
                 qc.rms_eps = l.qsa.qk_norm_eps;
-                qc.weights_are_bf16 = (l.qsa.index_q_proj->type == GGML_TYPE_BF16 &&
-                                       l.qsa.index_k_proj->type == GGML_TYPE_BF16);
                 qc.tag_act = kTagActNeuron;
                 qc.offset_input = scratch.neuron.norm;
                 qc.offset_q_idx = scratch.q4_base + scratch.hc.qsa_qidx;
                 qc.offset_k_raw = scratch.q4_base + scratch.hc.qsa_kraw;
                 qc.tag_weights = kTagLayerWeights;
-                if (qc.weights_are_bf16) {
-                    qc.offset_q_proj_w = wbuf0->offset_of(l.qsa.index_q_proj);
-                    qc.offset_k_proj_w = wbuf0->offset_of(l.qsa.index_k_proj);
-                } else {
-                    BufferContext* tb = nullptr;
-                    RepackedTensorInfo mq, mk;
-                    if (!resolve_weight_meta(l.qsa.index_q_proj, tb, mq) ||
-                        !resolve_weight_meta(l.qsa.index_k_proj, tb, mk)) {
-                        throw std::runtime_error("cv84x6-hc: missing indexer q/k proj meta");
-                    }
-                    qc.q_bits = mq.weight_bits;
-                    qc.q_sym_zp = mq.sym_zp_bf16;
-                    qc.k_bits = mk.weight_bits;
-                    qc.k_sym_zp = mk.sym_zp_bf16;
-                    qc.group_size = mq.group_size;
-                    qc.offset_q_proj_w = mq.w_offset;
-                    qc.offset_q_proj_q = mq.q_offset;
-                    qc.offset_k_proj_w = mk.w_offset;
-                    qc.offset_k_proj_q = mk.q_offset;
+                if (!fill_qsa_indexer_weights(l.qsa, wbuf0, qc)) {
+                    throw std::runtime_error("cv84x6-hc: missing indexer q/k proj meta");
                 }
                 qc.offset_q_norm_w = wbuf0->offset_of(l.qsa.index_q_norm);
                 qc.tag_rope = kTagRopeMask;
@@ -340,7 +321,6 @@ void HcRequest::build_step(const HcDecodeConfig& opts, HcStages& parts, CachedMo
             pc.rms_eps = ple.rms_eps;
             pc.n_seqs = history.gdn_n_seqs;
             pc.conv_state_slot_stride = history.ple_conv_slot_bytes;
-            pc.kv_weights_are_bf16 = (ple.ple_key->type == GGML_TYPE_BF16);
             pc.tag_act = kTagActNeuron;
             pc.offset_ple_emb = scratch.q4_base + scratch.hc.ple_emb;
             pc.offset_res_hc = scratch.q4_base + scratch.hc.hc_res;
@@ -348,25 +328,8 @@ void HcRequest::build_step(const HcDecodeConfig& opts, HcStages& parts, CachedMo
             pc.offset_value = scratch.neuron.norm;
             pc.offset_conv_buf = scratch.q4_base + scratch.hc.ple_cbuf;
             pc.tag_weights = kTagLayerWeights;
-            if (pc.kv_weights_are_bf16) {
-                pc.offset_w_key = wbuf0->offset_of(ple.ple_key);
-                pc.offset_w_value = wbuf0->offset_of(ple.ple_value);
-            } else {
-                BufferContext* tb = nullptr;
-                RepackedTensorInfo mk, mv;
-                if (!resolve_weight_meta(ple.ple_key, tb, mk) ||
-                    !resolve_weight_meta(ple.ple_value, tb, mv)) {
-                    throw std::runtime_error("cv84x6-hc: missing ple_key/ple_value meta");
-                }
-                pc.key_bits = mk.weight_bits;
-                pc.key_sym_zp = mk.sym_zp_bf16;
-                pc.val_bits = mv.weight_bits;
-                pc.val_sym_zp = mv.sym_zp_bf16;
-                pc.group_size = mk.group_size;
-                pc.offset_w_key = mk.w_offset;
-                pc.offset_q_key = mk.q_offset;
-                pc.offset_w_value = mv.w_offset;
-                pc.offset_q_value = mv.q_offset;
+            if (!fill_ple_kv_weights(ple, wbuf0, pc)) {
+                throw std::runtime_error("cv84x6-hc: missing ple_key/ple_value meta");
             }
             pc.offset_norm_key = wbuf0->offset_of(ple.ple_norm_key);
             pc.offset_norm_query = wbuf0->offset_of(ple.ple_norm_query);

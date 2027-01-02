@@ -9,6 +9,12 @@
 namespace cv84x6::backend {
 
 bool HcInputs::resolve(const MatchedLlmGraph& g, BufferContext* wbuf0) {
+    const uint32_t ple_emb_dim = g.has_ple ? (g.ple_n_heads * g.ple_head_dim) : 0u;
+    if (g.has_ple) {
+        if (!validate_ple_table(g) || ple_emb_dim == 0u || (ple_emb_dim % 16u) != 0) {
+            return false;
+        }
+    }
     moe_w.resize(g.layers.size());
     for (size_t i = 0; i < g.layers.size(); ++i) {
         const auto& l = g.layers[i];
@@ -23,6 +29,12 @@ bool HcInputs::resolve(const MatchedLlmGraph& g, BufferContext* wbuf0) {
             all_fast_tag_shift = false;
         }
         if (l.ple.active) {
+            if (!g.has_ple || l.ple.conv_kernel < 2u || l.ple.conv_dilation == 0u ||
+                g.hc_mult < 2u || (g.hidden_size % 16u) != 0 ||
+                !validate_bf16_or_repacked_proj(l.ple.ple_key, wbuf0, ple_emb_dim) ||
+                !validate_bf16_or_repacked_proj(l.ple.ple_value, wbuf0, ple_emb_dim)) {
+                return false;
+            }
             if (!first_ple) first_ple = &l;
             ple_hist = (l.ple.conv_kernel - 1u) * l.ple.conv_dilation;
         }
@@ -45,6 +57,10 @@ bool HcInputs::resolve(const MatchedLlmGraph& g, BufferContext* wbuf0) {
                 rotary_dim = (l.rope.n_dims > 0) ? static_cast<uint32_t>(l.rope.n_dims) : l.head_dim;
             }
             if (l.qsa.active) {
+                if (!validate_bf16_or_repacked_proj(l.qsa.index_q_proj, wbuf0, g.hidden_size) ||
+                    !validate_bf16_or_repacked_proj(l.qsa.index_k_proj, wbuf0, g.hidden_size)) {
+                    return false;
+                }
                 ++n_qsa_layers;
                 idx_n_heads = l.qsa.idx_n_heads;
                 idx_head_dim = l.qsa.idx_head_dim;
@@ -291,7 +307,7 @@ bool HcRequest::prepare_embeddings() {
     // 2. Host-side TENSOR_READ_LAZY PLE sparse lookup (0 B NPU ION!)
     if (g.has_ple && g.ple_table_w != nullptr && g.ple_rows_ids != nullptr) {
         GgmlType ple_gt{};
-        if (!map_ggml_embd_type(g.ple_table_w->type, ple_gt) || g.ple_table_w->data == nullptr) {
+        if (!validate_ple_table(g) || !map_ggml_embd_type(g.ple_table_w->type, ple_gt)) {
             return false;
         }
         std::vector<int32_t> ple_rows(static_cast<size_t>(g.M) * g.ple_n_heads);
@@ -300,7 +316,7 @@ bool HcRequest::prepare_embeddings() {
         }
         host_ple_bf16.resize(static_cast<size_t>(g.M) * ple_emb_dim);
         const auto* table = g.ple_table_w;
-        if (ple_rows.size() > UINT32_MAX || table->ne[0] != g.ple_head_dim) return false;
+        if (ple_rows.size() > UINT32_MAX) return false;
         if (ctx.lookup_warmup_bytes && ggml_is_contiguous(table)) {
             const auto start = std::chrono::steady_clock::now();
             const auto issued = ctx.lookup_warmup.prefetch(table->data, ggml_nbytes(table), ctx.lookup_warmup_bytes);
