@@ -11294,6 +11294,44 @@ bool try_execute_audio_streaming_lfm_codec(BackendContext& ctx, ggml_cgraph* cgr
 // & 1-Launch RNN-T Predictor / Joint Decoders (Pure Topology, 0 Model Hardcoding)
 // ============================================================================
 
+struct CaBiasSpec {
+    const ggml_tensor* expr = nullptr;     // Exact tensor operand in graph (leaf, VIEW, RESHAPE, or REPEAT)
+    const ggml_tensor* logical = nullptr;  // Contiguous F32 logical view/leaf before REPEAT
+    const ggml_tensor* root = nullptr;     // Storage root leaf (op == NONE, view_src == nullptr)
+    uint64_t view_offs = 0;                // Accumulated byte offset from root to logical
+    uint32_t src_len = 0;                  // Logical broadcast-axis length (divides N_out)
+    bool is_repeat = false;
+
+    explicit operator bool() const noexcept { return logical != nullptr; }
+};
+
+struct CaStaticTensorKey {
+    bool present = false;
+    bool is_repeat = false;
+    ggml_backend_buffer_t root_buffer = nullptr;
+    uint64_t buffer_id = 0;
+    uint64_t write_epoch = 0;
+    uint64_t clear_epoch = 0;
+    uintptr_t data_addr = 0;
+    uint64_t view_offs = 0;
+    int32_t type = 0;
+    int64_t ne[4] = {0, 0, 0, 0};
+    size_t nb[4] = {0, 0, 0, 0};
+    int64_t expr_ne[4] = {0, 0, 0, 0};
+
+    bool operator==(const CaStaticTensorKey& o) const noexcept {
+        return present == o.present && is_repeat == o.is_repeat &&
+               root_buffer == o.root_buffer && buffer_id == o.buffer_id &&
+               write_epoch == o.write_epoch && clear_epoch == o.clear_epoch &&
+               data_addr == o.data_addr && view_offs == o.view_offs &&
+               type == o.type &&
+               ne[0] == o.ne[0] && ne[1] == o.ne[1] && ne[2] == o.ne[2] && ne[3] == o.ne[3] &&
+               nb[0] == o.nb[0] && nb[1] == o.nb[1] && nb[2] == o.nb[2] && nb[3] == o.nb[3] &&
+               expr_ne[0] == o.expr_ne[0] && expr_ne[1] == o.expr_ne[1] &&
+               expr_ne[2] == o.expr_ne[2] && expr_ne[3] == o.expr_ne[3];
+    }
+};
+
 struct CaStemStage {
     bool is_dw = false;
     bool is_pw1x1 = false;
@@ -11304,7 +11342,7 @@ struct CaStemStage {
     uint32_t kh = 0, kw = 0, sh = 1, sw = 1, dh = 1, dw = 1;
     uint32_t pad_top = 0, pad_bottom = 0, pad_left = 0, pad_right = 0;
     const ggml_tensor* weight = nullptr;
-    const ggml_tensor* bias = nullptr;
+    CaBiasSpec bias;
     const ggml_tensor* time_mask = nullptr;
     const ggml_tensor* sub_cache_in = nullptr;
     const ggml_tensor* sub_cache_out = nullptr;
@@ -11312,32 +11350,32 @@ struct CaStemStage {
 };
 
 struct CaFfnBlock {
-    const ggml_tensor* norm_w = nullptr;
-    const ggml_tensor* norm_b = nullptr;
+    CaBiasSpec norm_w;
+    CaBiasSpec norm_b;
     float norm_eps = 1e-5f;
     const ggml_tensor* fc1_w = nullptr;
-    const ggml_tensor* fc1_b = nullptr;
+    CaBiasSpec fc1_b;
     const ggml_tensor* fc2_w = nullptr;
-    const ggml_tensor* fc2_b = nullptr;
+    CaBiasSpec fc2_b;
     uint32_t ffn_size = 0;
     float res_scale = 0.5f;
 };
 
 struct CaConfLayer {
     CaFfnBlock ffn1;
-    const ggml_tensor* attn_norm_w = nullptr;
-    const ggml_tensor* attn_norm_b = nullptr;
+    CaBiasSpec attn_norm_w;
+    CaBiasSpec attn_norm_b;
     float attn_norm_eps = 1e-5f;
     const ggml_tensor* q_w = nullptr;
-    const ggml_tensor* q_b = nullptr;
+    CaBiasSpec q_b;
     const ggml_tensor* k_w = nullptr;
-    const ggml_tensor* k_b = nullptr;
+    CaBiasSpec k_b;
     const ggml_tensor* v_w = nullptr;
-    const ggml_tensor* v_b = nullptr;
+    CaBiasSpec v_b;
     const ggml_tensor* o_w = nullptr;
-    const ggml_tensor* o_b = nullptr;
-    const ggml_tensor* pos_bias_u = nullptr;
-    const ggml_tensor* pos_bias_v = nullptr;
+    CaBiasSpec o_b;
+    CaBiasSpec pos_bias_u;
+    CaBiasSpec pos_bias_v;
     const ggml_tensor* projected_pos_emb = nullptr;
     const ggml_tensor* k_cache_in = nullptr;
     const ggml_tensor* v_cache_in = nullptr;
@@ -11345,18 +11383,18 @@ struct CaConfLayer {
     const ggml_tensor* v_cache_out = nullptr;
     float attn_scale = 0.0f;
 
-    const ggml_tensor* conv_norm_w = nullptr;
-    const ggml_tensor* conv_norm_b = nullptr;
+    CaBiasSpec conv_norm_w;
+    CaBiasSpec conv_norm_b;
     float conv_norm_eps = 1e-5f;
     const ggml_tensor* conv_pw1_w = nullptr;
-    const ggml_tensor* conv_pw1_b = nullptr;
+    CaBiasSpec conv_pw1_b;
     const ggml_tensor* conv_dw_w = nullptr;
-    const ggml_tensor* conv_dw_b = nullptr;
-    const ggml_tensor* conv_post_ln_w = nullptr;
-    const ggml_tensor* conv_post_ln_b = nullptr;
+    CaBiasSpec conv_dw_b;
+    CaBiasSpec conv_post_ln_w;
+    CaBiasSpec conv_post_ln_b;
     float conv_post_ln_eps = 1e-5f;
     const ggml_tensor* conv_pw2_w = nullptr;
-    const ggml_tensor* conv_pw2_b = nullptr;
+    CaBiasSpec conv_pw2_b;
     const ggml_tensor* conv_cache_in = nullptr;
     const ggml_tensor* conv_cache_out = nullptr;
     uint32_t conv_kernel = 9;
@@ -11364,8 +11402,8 @@ struct CaConfLayer {
     uint32_t conv_pad_right = 0;
 
     CaFfnBlock ffn2;
-    const ggml_tensor* out_norm_w = nullptr;
-    const ggml_tensor* out_norm_b = nullptr;
+    CaBiasSpec out_norm_w;
+    CaBiasSpec out_norm_b;
     float out_norm_eps = 1e-5f;
 };
 
@@ -11389,13 +11427,13 @@ struct MatchedCacheAwareConfGraph {
     const ggml_tensor* attn_mask_2d = nullptr;
     const ggml_tensor* prompt = nullptr;
     const ggml_tensor* pre_enc_w = nullptr;
-    const ggml_tensor* pre_enc_b = nullptr;
+    CaBiasSpec pre_enc_b;
     const ggml_tensor* prompt_l1_w = nullptr;
-    const ggml_tensor* prompt_l1_b = nullptr;
+    CaBiasSpec prompt_l1_b;
     const ggml_tensor* prompt_l2_w = nullptr;
-    const ggml_tensor* prompt_l2_b = nullptr;
+    CaBiasSpec prompt_l2_b;
     const ggml_tensor* out_proj_w = nullptr;
-    const ggml_tensor* out_proj_b = nullptr;
+    CaBiasSpec out_proj_b;
     const ggml_tensor* output = nullptr;
 
     std::vector<CaStemStage> stem_stages;
@@ -11420,6 +11458,7 @@ struct CacheAwareConfPlan {
     uint64_t off_attn_mask = 0;
     std::vector<detail::StaticProgram> progs;
     std::vector<ggml_backend_buffer_t> tracked_buffers;
+    std::vector<CaStaticTensorKey> static_tensors;
 };
 
 struct RnntJointPlan {
@@ -11434,6 +11473,7 @@ struct RnntJointPlan {
     uint64_t off_out = 0;
     detail::StaticProgram prog;
     std::vector<ggml_backend_buffer_t> tracked_buffers;
+    std::vector<CaStaticTensorKey> static_tensors;
 };
 
 struct RnntPredJointPlan {
@@ -11453,6 +11493,7 @@ struct RnntPredJointPlan {
     uint64_t off_logits = 0;
     detail::StaticProgram prog;
     std::vector<ggml_backend_buffer_t> tracked_buffers;
+    std::vector<CaStaticTensorKey> static_tensors;
 };
 
 struct CaExtrasState {
@@ -11535,10 +11576,49 @@ inline bool ca_is_leaf(const ggml_tensor* t) {
     return t != nullptr && t->op == GGML_OP_NONE && t->src[0] == nullptr;
 }
 
-inline bool ca_is_weight_like(const ggml_tensor* t) {
-    if (!t) return false;
+inline const ggml_tensor* ca_root_view_tensor(const ggml_tensor* t, uint64_t* out_offs = nullptr) noexcept {
+    uint64_t off = 0;
+    int guard = 0;
+    while (t && t->view_src && guard++ < 16) {
+        off += static_cast<uint64_t>(t->view_offs);
+        t = t->view_src;
+    }
+    if (out_offs) *out_offs = off;
+    return (t && t->view_src == nullptr) ? t : nullptr;
+}
+
+inline bool ca_is_identity_reshape(const ggml_tensor* outer, const ggml_tensor* inner) noexcept {
+    if (!outer || !inner || outer == inner) return false;
+    if (outer->op != GGML_OP_RESHAPE || outer->view_src != inner || outer->view_offs != 0) return false;
+    if (outer->type != inner->type || !ggml_is_contiguous(outer) || !ggml_is_contiguous(inner)) return false;
+    if (ggml_nelements(outer) != ggml_nelements(inner)) return false;
+    if (outer->data && inner->data && outer->data != inner->data) return false;
+    if (outer->buffer && inner->buffer && outer->buffer != inner->buffer) return false;
+    return true;
+}
+
+inline const ggml_tensor* ca_strip_identity_reshape(
+    const ggml_tensor* t, bool keep_ne0 = false,
+    std::vector<const ggml_tensor*>* matched_nodes = nullptr) {
+    int guard = 0;
+    while (t && guard++ < 16 && t->op == GGML_OP_RESHAPE && t->src[0] &&
+           ca_is_identity_reshape(t, t->src[0])) {
+        if (keep_ne0 && t->ne[0] != t->src[0]->ne[0]) break;
+        if (matched_nodes) matched_nodes->push_back(t);
+        t = t->src[0];
+    }
+    return t;
+}
+
+inline bool ca_is_weight_like(const ggml_tensor* t,
+                              std::vector<const ggml_tensor*>* matched_nodes = nullptr) {
+    if (!t || !ggml_is_contiguous(t) || t->ne[2] != 1 || t->ne[3] != 1) return false;
     if (ca_is_leaf(t)) return true;
-    if (t->op == GGML_OP_RESHAPE && t->src[0] && ca_is_leaf(t->src[0])) return true;
+    if (t->op == GGML_OP_RESHAPE && t->src[0] && ca_is_identity_reshape(t, t->src[0]) &&
+        ca_is_leaf(t->src[0])) {
+        if (matched_nodes) matched_nodes->push_back(t);
+        return true;
+    }
     return false;
 }
 
@@ -11563,82 +11643,424 @@ const ggml_tensor* ca_strip_views(const ggml_tensor* t, bool strip_cont = true) 
     return t;
 }
 
-bool ca_match_unary(const ggml_tensor* t, ggml_unary_op uo, const ggml_tensor*& out_in) {
-    t = ca_strip_reshape(t);
+bool ca_validate_f32_param_view_chain(const ggml_tensor* logical, CaBiasSpec& out,
+                                      std::vector<const ggml_tensor*>* matched_nodes = nullptr) {
+    if (!logical || logical->type != GGML_TYPE_F32 || !ggml_is_contiguous(logical)) return false;
+    if (logical->nb[0] != sizeof(float)) return false;
+    const int64_t ne = ggml_nelements(logical);
+    if (ne <= 0) return false;
+
+    uint64_t voff = 0;
+    const ggml_tensor* cur = logical;
+    int guard = 0;
+    std::vector<const ggml_tensor*> chain_nodes;
+    while (cur && cur->view_src && guard++ < 16) {
+        if (cur->op != GGML_OP_VIEW && cur->op != GGML_OP_RESHAPE) return false;
+        if (cur->type != GGML_TYPE_F32) return false;
+        chain_nodes.push_back(cur);
+        voff += static_cast<uint64_t>(cur->view_offs);
+        cur = cur->view_src;
+    }
+    if (!cur || cur->view_src != nullptr || !ca_is_leaf(cur) || cur->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const size_t l_bytes = static_cast<size_t>(ne) * sizeof(float);
+    const size_t r_bytes = ggml_nbytes(cur);
+    if (l_bytes > r_bytes || voff > static_cast<uint64_t>(r_bytes - l_bytes)) return false;
+    if (logical->data && cur->data) {
+        const uintptr_t la = reinterpret_cast<uintptr_t>(logical->data);
+        const uintptr_t ra = reinterpret_cast<uintptr_t>(cur->data);
+        if (la < ra || static_cast<uint64_t>(la - ra) != voff) return false;
+    }
+    if (matched_nodes) {
+        for (const ggml_tensor* cn : chain_nodes) matched_nodes->push_back(cn);
+    }
+    out.logical = logical;
+    out.root = cur;
+    out.view_offs = voff;
+    return true;
+}
+
+bool ca_extract_1d_bias(const ggml_tensor* arg, int64_t N_out, int64_t M_rows, CaBiasSpec& out,
+                        std::vector<const ggml_tensor*>* matched_nodes = nullptr) {
+    out = CaBiasSpec{};
+    if (!arg || N_out <= 0 || M_rows <= 0) return false;
+    const ggml_tensor* cur = arg;
+    std::vector<const ggml_tensor*> local_nodes;
+    if (cur->op == GGML_OP_REPEAT) {
+        if (!cur->src[0] || cur->type != GGML_TYPE_F32 || !ggml_is_contiguous(cur)) return false;
+        if (cur->ne[0] <= 0 || (N_out % cur->ne[0]) != 0 ||
+            cur->ne[1] <= 0 || (M_rows % cur->ne[1]) != 0 ||
+            cur->ne[2] != 1 || cur->ne[3] != 1) {
+            return false;
+        }
+        out.is_repeat = true;
+        local_nodes.push_back(cur);
+        cur = cur->src[0];
+    }
+    if (!cur || cur->ne[0] <= 0 || (N_out % cur->ne[0]) != 0 ||
+        cur->ne[1] != 1 || cur->ne[2] != 1 || cur->ne[3] != 1) {
+        return false;
+    }
+    if (!ca_validate_f32_param_view_chain(cur, out, &local_nodes)) return false;
+    out.expr = arg;
+    out.src_len = static_cast<uint32_t>(cur->ne[0]);
+    if (matched_nodes) {
+        matched_nodes->insert(matched_nodes->end(), local_nodes.begin(), local_nodes.end());
+    }
+    return true;
+}
+
+bool ca_extract_channel_bias(const ggml_tensor* arg, int64_t C_out, int64_t W_out, int64_t H_out,
+                             CaBiasSpec& out) {
+    out = CaBiasSpec{};
+    if (!arg || C_out <= 0 || W_out <= 0 || H_out <= 0) return false;
+    const ggml_tensor* cur = arg;
+    if (cur->op == GGML_OP_REPEAT) {
+        if (!cur->src[0] || cur->type != GGML_TYPE_F32 || !ggml_is_contiguous(cur)) return false;
+        if (cur->ne[0] <= 0 || (W_out % cur->ne[0]) != 0 ||
+            cur->ne[1] <= 0 || (H_out % cur->ne[1]) != 0 ||
+            cur->ne[2] <= 0 || (C_out % cur->ne[2]) != 0 ||
+            cur->ne[3] != 1) {
+            return false;
+        }
+        out.is_repeat = true;
+        cur = cur->src[0];
+    }
+    if (!cur || cur->ne[0] != 1 || cur->ne[1] != 1 ||
+        cur->ne[2] <= 0 || (C_out % cur->ne[2]) != 0 || cur->ne[3] != 1) {
+        return false;
+    }
+    if (!ca_validate_f32_param_view_chain(cur, out)) return false;
+    out.expr = arg;
+    out.src_len = static_cast<uint32_t>(cur->ne[2]);
+    return true;
+}
+
+bool ca_extract_pos_bias(const ggml_tensor* arg, uint32_t head_dim, uint32_t S, uint32_t n_heads,
+                         CaBiasSpec& out) {
+    out = CaBiasSpec{};
+    if (!arg || head_dim == 0 || S == 0 || n_heads == 0) return false;
+    const ggml_tensor* cur = arg;
+    if (cur->op == GGML_OP_REPEAT) {
+        if (!cur->src[0] || cur->type != GGML_TYPE_F32 || !ggml_is_contiguous(cur)) return false;
+        if (cur->ne[0] != static_cast<int64_t>(head_dim) ||
+            (static_cast<int64_t>(S) % cur->ne[1]) != 0 ||
+            cur->ne[2] != static_cast<int64_t>(n_heads) || cur->ne[3] != 1) {
+            return false;
+        }
+        out.is_repeat = true;
+        cur = cur->src[0];
+    }
+    if (!cur || cur->ne[0] != static_cast<int64_t>(head_dim) ||
+        cur->ne[1] != 1 || cur->ne[2] != static_cast<int64_t>(n_heads) || cur->ne[3] != 1) {
+        return false;
+    }
+    if (!ca_validate_f32_param_view_chain(cur, out)) return false;
+    out.expr = arg;
+    out.src_len = head_dim * n_heads;
+    return true;
+}
+
+bool ca_pack_bias_f32(const CaBiasSpec& bs, uint32_t N_out, uint32_t N_pad, std::vector<float>& out) {
+    if (!bs.logical || bs.src_len == 0 || N_out == 0 || N_pad < N_out || (N_out % bs.src_len) != 0) {
+        return false;
+    }
+    auto src = fetch_tensor_as_f32_flat(bs.logical);
+    if (src.size() != bs.src_len) return false;
+    out.assign(N_pad, 0.0f);
+    for (uint32_t i = 0; i < N_out; ++i) {
+        out[i] = src[i % bs.src_len];
+    }
+    return true;
+}
+
+bool ca_is_static_buffer_eligible(const ggml_tensor* logical, const ggml_tensor* root) noexcept {
+    if (!logical || !root || !ca_is_leaf(root)) return false;
+    if (!logical->data || !root->data) return false;
+    const ggml_tensor* cur = logical;
+    int guard = 0;
+    while (cur && guard++ < 16) {
+        if ((cur->flags & GGML_TENSOR_FLAG_INPUT) != 0) return false;
+        if (!cur->view_src) break;
+        cur = cur->view_src;
+    }
+    if (cur != root || (root->flags & GGML_TENSOR_FLAG_INPUT) != 0) return false;
+    ggml_backend_buffer_t buf = root->buffer;
+    if (!buf || ggml_backend_buffer_is_host(buf)) return false;
+    const ggml_backend_buffer_usage usage = ggml_backend_buffer_get_usage(buf);
+    if (usage != GGML_BACKEND_BUFFER_USAGE_WEIGHTS && usage != GGML_BACKEND_BUFFER_USAGE_ANY) {
+        return false;
+    }
+    BufferContext* bc = find_buffer(buf);
+    return bc != nullptr && bc->ion.valid();
+}
+
+bool ca_append_static_key(std::vector<CaStaticTensorKey>& keys,
+                          std::vector<ggml_backend_buffer_t>& tracked_bufs,
+                          const ggml_tensor* logical, const ggml_tensor* expr = nullptr,
+                          bool optional_null = false) {
+    if (!logical) {
+        if (!optional_null) return false;
+        keys.push_back(CaStaticTensorKey{});
+        return true;
+    }
+    if (expr && (expr->flags & GGML_TENSOR_FLAG_INPUT) != 0) return false;
+    uint64_t voff = 0;
+    const ggml_tensor* root = ca_root_view_tensor(logical, &voff);
+    if (!ca_is_static_buffer_eligible(logical, root)) return false;
+    BufferContext* bc = find_buffer(root->buffer);
+    if (!bc) return false;
+
+    CaStaticTensorKey tk;
+    tk.present = true;
+    tk.is_repeat = (expr && expr->op == GGML_OP_REPEAT);
+    tk.root_buffer = root->buffer;
+    tk.buffer_id = bc->buffer_id;
+    tk.write_epoch = bc->write_epoch.load(std::memory_order_acquire);
+    tk.clear_epoch = bc->clear_epoch.load(std::memory_order_acquire);
+    tk.data_addr = reinterpret_cast<uintptr_t>(logical->data);
+    tk.view_offs = voff;
+    tk.type = static_cast<int32_t>(logical->type);
+    const ggml_tensor* ex = expr ? expr : logical;
+    for (int d = 0; d < 4; ++d) {
+        tk.ne[d] = logical->ne[d];
+        tk.nb[d] = logical->nb[d];
+        tk.expr_ne[d] = ex->ne[d];
+    }
+    keys.push_back(tk);
+    if (std::find(tracked_bufs.begin(), tracked_bufs.end(), root->buffer) == tracked_bufs.end()) {
+        tracked_bufs.push_back(root->buffer);
+    }
+    return true;
+}
+
+bool ca_append_static_bias_key(std::vector<CaStaticTensorKey>& keys,
+                               std::vector<ggml_backend_buffer_t>& tracked_bufs,
+                               const CaBiasSpec& bs, bool optional_null = true) {
+    return ca_append_static_key(keys, tracked_bufs, bs.logical, bs.expr, optional_null);
+}
+
+uint64_t ca_hash_static_keys(uint64_t h, const std::vector<CaStaticTensorKey>& keys) noexcept {
+    h = mix_hash(h, keys.size());
+    for (const auto& tk : keys) {
+        h = mix_hash(h, (static_cast<uint64_t>(tk.present) << 1) | static_cast<uint64_t>(tk.is_repeat));
+        h = mix_hash(h, tk.buffer_id);
+        h = mix_hash(h, tk.write_epoch);
+        h = mix_hash(h, tk.clear_epoch);
+        h = mix_hash(h, tk.data_addr);
+        h = mix_hash(h, tk.view_offs);
+        h = mix_hash(h, static_cast<uint64_t>(static_cast<uint32_t>(tk.type)));
+        for (int d = 0; d < 4; ++d) {
+            h = mix_hash(h, static_cast<uint64_t>(tk.ne[d]));
+            h = mix_hash(h, static_cast<uint64_t>(tk.nb[d]));
+            h = mix_hash(h, static_cast<uint64_t>(tk.expr_ne[d]));
+        }
+    }
+    return h;
+}
+
+template <typename MapT, typename LruT>
+void ca_evict_stale_plans_locked(BareRuntime* rt, MapT& mp, LruT& lru) {
+    for (auto it = mp.begin(); it != mp.end();) {
+        bool stale = false;
+        for (const auto& tk : it->second.static_tensors) {
+            if (!tk.present || !tk.root_buffer) continue;
+            BufferContext* bc = find_buffer(tk.root_buffer);
+            if (!bc || bc->buffer_id != tk.buffer_id ||
+                bc->write_epoch.load(std::memory_order_acquire) != tk.write_epoch ||
+                bc->clear_epoch.load(std::memory_order_acquire) != tk.clear_epoch) {
+                stale = true;
+                break;
+            }
+        }
+        if (stale) {
+            if (rt) rt->sync_if_inflight();
+            const uint64_t k = it->first;
+            it = mp.erase(it);
+            lru.erase(std::remove(lru.begin(), lru.end(), k), lru.end());
+        } else {
+            ++it;
+        }
+    }
+}
+
+bool ca_verify_graph_coverage(
+    ggml_cgraph* cg,
+    const std::vector<const ggml_tensor*>& covered_outputs,
+    const std::vector<const ggml_tensor*>& expected_leaves,
+    const std::vector<const ggml_tensor*>* exact_matched_nodes = nullptr) {
+    if (!cg) return false;
+    const int n_nodes = ggml_graph_n_nodes(cg);
+    if (n_nodes <= 0 || covered_outputs.empty()) return false;
+
+    std::unordered_set<const ggml_tensor*> graph_nodes;
+    graph_nodes.reserve(static_cast<size_t>(n_nodes) * 2u);
+    for (int i = 0; i < n_nodes; ++i) {
+        const ggml_tensor* nd = ggml_graph_node(cg, i);
+        if (!nd) return false;
+        graph_nodes.insert(nd);
+    }
+
+    std::unordered_set<const ggml_tensor*> leaf_set;
+    leaf_set.reserve(expected_leaves.size() * 2u + 8u);
+    for (const ggml_tensor* lf : expected_leaves) {
+        if (!lf) continue;
+        if (!ca_is_leaf(lf) || graph_nodes.count(lf) != 0) return false;
+        leaf_set.insert(lf);
+    }
+
+    std::unordered_set<const ggml_tensor*> out_set;
+    out_set.reserve(covered_outputs.size() * 4u + 8u);
+    for (const ggml_tensor* o : covered_outputs) {
+        if (!o || graph_nodes.count(o) == 0) return false;
+        out_set.insert(o);
+        const ggml_tensor* cur = o;
+        int hops = 0;
+        while (cur && cur->op == GGML_OP_RESHAPE && cur->view_src && hops < 8) {
+            if (!ca_is_identity_reshape(cur, cur->view_src)) break;
+            if (graph_nodes.count(cur->view_src) != 0) {
+                out_set.insert(cur->view_src);
+            }
+            cur = cur->view_src;
+            ++hops;
+        }
+    }
+
+    if (out_set.count(ggml_graph_node(cg, n_nodes - 1)) == 0) return false;
+    for (int i = 0; i < n_nodes; ++i) {
+        const ggml_tensor* nd = ggml_graph_node(cg, i);
+        if ((nd->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 && out_set.count(nd) == 0) {
+            return false;
+        }
+    }
+
+    if (exact_matched_nodes) {
+        std::unordered_set<const ggml_tensor*> matched_set(
+            exact_matched_nodes->begin(), exact_matched_nodes->end());
+        for (int i = 0; i < n_nodes; ++i) {
+            if (matched_set.count(ggml_graph_node(cg, i)) == 0) return false;
+        }
+    }
+
+    std::unordered_set<const ggml_tensor*> visited;
+    visited.reserve(static_cast<size_t>(n_nodes) * 2u);
+    std::vector<const ggml_tensor*> stack(covered_outputs.begin(), covered_outputs.end());
+    while (!stack.empty()) {
+        const ggml_tensor* cur = stack.back();
+        stack.pop_back();
+        if (!cur || !visited.insert(cur).second) continue;
+        if (leaf_set.count(cur) != 0) continue;
+        if (graph_nodes.count(cur) == 0) {
+            if (exact_matched_nodes) return false;
+            continue;
+        }
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (cur->src[s]) stack.push_back(cur->src[s]);
+        }
+        if (cur->view_src) stack.push_back(cur->view_src);
+    }
+
+    for (int i = 0; i < n_nodes; ++i) {
+        if (visited.count(ggml_graph_node(cg, i)) == 0) return false;
+    }
+    return true;
+}
+
+bool ca_match_unary(const ggml_tensor* t, ggml_unary_op uo, const ggml_tensor*& out_in,
+                    std::vector<const ggml_tensor*>* matched_nodes = nullptr) {
+    std::vector<const ggml_tensor*> local;
+    t = ca_strip_identity_reshape(t, /*keep_ne0=*/true, &local);
     if (!t || t->op != GGML_OP_UNARY || !t->src[0]) return false;
     if (ggml_get_unary_op(t) != uo) return false;
+    local.push_back(t);
+    if (matched_nodes) matched_nodes->insert(matched_nodes->end(), local.begin(), local.end());
     out_in = t->src[0];
     return true;
 }
 
 bool ca_match_linear(const ggml_tensor* t, const ggml_tensor*& out_in,
-                     const ggml_tensor*& out_w, const ggml_tensor*& out_b) {
-    out_b = nullptr;
-    t = ca_strip_reshape(t);
+                     const ggml_tensor*& out_w, CaBiasSpec& out_b,
+                     std::vector<const ggml_tensor*>* matched_nodes = nullptr) {
+    out_b = CaBiasSpec{};
+    std::vector<const ggml_tensor*> local;
+    t = ca_strip_identity_reshape(t, /*keep_ne0=*/true, &local);
     if (!t) return false;
     if (t->op == GGML_OP_ADD && t->src[0] && t->src[1]) {
-        const ggml_tensor* b = ca_strip_views(t->src[1], true);
-        if (b && b->op == GGML_OP_REPEAT && b->src[0]) b = ca_strip_views(b->src[0], true);
-        const ggml_tensor* mm = ca_strip_reshape(t->src[0]);
-        if (ca_is_leaf(b) && mm && mm->op == GGML_OP_MUL_MAT) {
-            out_b = b;
-            t = mm;
+        std::vector<const ggml_tensor*> mm_nodes;
+        const ggml_tensor* mm0 = ca_strip_identity_reshape(t->src[0], /*keep_ne0=*/true, &mm_nodes);
+        CaBiasSpec bspec;
+        std::vector<const ggml_tensor*> b_nodes;
+        if (mm0 && mm0->op == GGML_OP_MUL_MAT && mm0->ne[2] == 1 && mm0->ne[3] == 1 &&
+            ca_extract_1d_bias(t->src[1], mm0->ne[0], mm0->ne[1], bspec, &b_nodes)) {
+            local.push_back(t);
+            local.insert(local.end(), mm_nodes.begin(), mm_nodes.end());
+            local.insert(local.end(), b_nodes.begin(), b_nodes.end());
+            out_b = bspec;
+            t = mm0;
         } else {
-            b = ca_strip_views(t->src[0], true);
-            if (b && b->op == GGML_OP_REPEAT && b->src[0]) b = ca_strip_views(b->src[0], true);
-            mm = ca_strip_reshape(t->src[1]);
-            if (ca_is_leaf(b) && mm && mm->op == GGML_OP_MUL_MAT) {
-                out_b = b;
-                t = mm;
+            mm_nodes.clear();
+            b_nodes.clear();
+            const ggml_tensor* mm1 = ca_strip_identity_reshape(t->src[1], /*keep_ne0=*/true, &mm_nodes);
+            if (mm1 && mm1->op == GGML_OP_MUL_MAT && mm1->ne[2] == 1 && mm1->ne[3] == 1 &&
+                ca_extract_1d_bias(t->src[0], mm1->ne[0], mm1->ne[1], bspec, &b_nodes)) {
+                local.push_back(t);
+                local.insert(local.end(), mm_nodes.begin(), mm_nodes.end());
+                local.insert(local.end(), b_nodes.begin(), b_nodes.end());
+                out_b = bspec;
+                t = mm1;
+            } else {
+                return false;
             }
         }
     }
     if (!t || t->op != GGML_OP_MUL_MAT || !t->src[0] || !t->src[1]) return false;
-    if (!ca_is_weight_like(t->src[0])) return false;
+    if (t->ne[2] != 1 || t->ne[3] != 1) return false;
+    if (!ca_is_weight_like(t->src[0], &local)) return false;
+    local.push_back(t);
+    if (matched_nodes) matched_nodes->insert(matched_nodes->end(), local.begin(), local.end());
     out_w = t->src[0];
-    out_in = ca_strip_views(t->src[1], true);
+    out_in = t->src[1];
     return out_in != nullptr;
 }
 
 bool ca_match_layernorm(const ggml_tensor* t, const ggml_tensor*& out_in,
-                        const ggml_tensor*& out_w, const ggml_tensor*& out_b, float& out_eps) {
-    out_w = nullptr;
-    out_b = nullptr;
+                        CaBiasSpec& out_w, CaBiasSpec& out_b, float& out_eps) {
+    out_w = CaBiasSpec{};
+    out_b = CaBiasSpec{};
     out_eps = 1e-5f;
-    t = ca_strip_reshape(t);
-    if (!t) return false;
+    t = ca_strip_identity_reshape(t, /*keep_ne0=*/true);
+    if (!t || t->ne[2] != 1 || t->ne[3] != 1) return false;
+    const int64_t H = t->ne[0];
+    const int64_t S = t->ne[1];
     if (t->op == GGML_OP_ADD && t->src[0] && t->src[1]) {
-        auto get_leaf = [](const ggml_tensor* x) -> const ggml_tensor* {
-            if (x && x->op == GGML_OP_REPEAT && x->src[0]) x = x->src[0];
-            x = ca_strip_views(x, true);
-            return ca_is_leaf(x) ? x : nullptr;
-        };
-        if (const ggml_tensor* b = get_leaf(t->src[1])) {
-            out_b = b;
-            t = ca_strip_reshape(t->src[0]);
-        } else if (const ggml_tensor* b0 = get_leaf(t->src[0])) {
-            out_b = b0;
-            t = ca_strip_reshape(t->src[1]);
+        CaBiasSpec bspec;
+        if (ca_extract_1d_bias(t->src[1], H, S, bspec)) {
+            out_b = bspec;
+            t = ca_strip_identity_reshape(t->src[0], /*keep_ne0=*/true);
+        } else if (ca_extract_1d_bias(t->src[0], H, S, bspec)) {
+            out_b = bspec;
+            t = ca_strip_identity_reshape(t->src[1], /*keep_ne0=*/true);
+        } else {
+            return false;
         }
     }
     if (t && t->op == GGML_OP_MUL && t->src[0] && t->src[1]) {
-        auto get_leaf = [](const ggml_tensor* x) -> const ggml_tensor* {
-            if (x && x->op == GGML_OP_REPEAT && x->src[0]) x = x->src[0];
-            x = ca_strip_views(x, true);
-            return ca_is_leaf(x) ? x : nullptr;
-        };
-        if (const ggml_tensor* w = get_leaf(t->src[1])) {
-            out_w = w;
-            t = ca_strip_reshape(t->src[0]);
-        } else if (const ggml_tensor* w0 = get_leaf(t->src[0])) {
-            out_w = w0;
-            t = ca_strip_reshape(t->src[1]);
+        CaBiasSpec wspec;
+        if (ca_extract_1d_bias(t->src[1], H, S, wspec)) {
+            out_w = wspec;
+            t = ca_strip_identity_reshape(t->src[0], /*keep_ne0=*/true);
+        } else if (ca_extract_1d_bias(t->src[0], H, S, wspec)) {
+            out_w = wspec;
+            t = ca_strip_identity_reshape(t->src[1], /*keep_ne0=*/true);
+        } else {
+            return false;
         }
     }
     if (!t || t->op != GGML_OP_NORM || !t->src[0]) return false;
     out_eps = ca_op_f32(t, 0);
-    out_in = ca_strip_reshape(t->src[0]);
-    return out_in != nullptr && out_w != nullptr;
+    out_in = ca_strip_identity_reshape(t->src[0], /*keep_ne0=*/true);
+    return out_in != nullptr && static_cast<bool>(out_w);
 }
 
 bool ca_match_mask_mul(const ggml_tensor* t, const ggml_tensor*& out_in, const ggml_tensor*& out_mask) {
@@ -11737,7 +12159,7 @@ bool ca_match_conv2d(const ggml_tensor* node,
     const ggml_tensor* cur = ca_strip_views(node, true);
     if (!cur) return false;
     if (cur->op == GGML_OP_CONV_2D && cur->src[0] && cur->src[1]) {
-        const ggml_tensor* w = ca_strip_views(cur->src[0], true);
+        const ggml_tensor* w = ca_strip_identity_reshape(cur->src[0]);
         if (!ca_is_leaf(w)) return false;
         const int32_t s0 = ca_op_i32(cur, 0), s1 = ca_op_i32(cur, 1);
         const int32_t p0 = ca_op_i32(cur, 2), p1 = ca_op_i32(cur, 3);
@@ -11755,12 +12177,12 @@ bool ca_match_conv2d(const ggml_tensor* node,
         const ggml_tensor* im2col = nullptr;
         const ggml_tensor* w_cand = nullptr;
         if (s0_n && s0_n->op == GGML_OP_IM2COL && s0_n->src[0] && s0_n->src[1]) {
-            im2col = s0_n; w_cand = s1_n;
+            im2col = s0_n; w_cand = ca_strip_identity_reshape(cur->src[1]);
         } else if (s1_n && s1_n->op == GGML_OP_IM2COL && s1_n->src[0] && s1_n->src[1]) {
-            im2col = s1_n; w_cand = s0_n;
+            im2col = s1_n; w_cand = ca_strip_identity_reshape(cur->src[0]);
         }
         if (im2col && w_cand) {
-            const ggml_tensor* w = ca_strip_views(im2col->src[0], true);
+            const ggml_tensor* w = ca_strip_identity_reshape(im2col->src[0]);
             if (!ca_is_leaf(w) || w != w_cand) return false;
             const int32_t s0 = ca_op_i32(im2col, 0), s1 = ca_op_i32(im2col, 1);
             const int32_t p0 = ca_op_i32(im2col, 2), p1 = ca_op_i32(im2col, 3);
@@ -11808,17 +12230,17 @@ bool match_cache_aware_conformer_graph(const ggml_cgraph* cgraph, MatchedCacheAw
         if (!cand || cand->type != GGML_TYPE_F32 || cand->ne[2] != 1 || cand->ne[3] != 1) continue;
         const ggml_tensor* p2_out = nullptr;
         const ggml_tensor* op_w = nullptr;
-        const ggml_tensor* op_b = nullptr;
+        CaBiasSpec op_b;
         if (!ca_match_linear(cand, p2_out, op_w, op_b)) continue;
         const ggml_tensor* act_out = nullptr;
         const ggml_tensor* p2_w = nullptr;
-        const ggml_tensor* p2_b = nullptr;
+        CaBiasSpec p2_b;
         if (!ca_match_linear(p2_out, act_out, p2_w, p2_b)) continue;
         const ggml_tensor* p1_out = nullptr;
         if (!ca_match_unary(act_out, GGML_UNARY_OP_RELU, p1_out)) continue;
         const ggml_tensor* cat_node = nullptr;
         const ggml_tensor* p1_w = nullptr;
-        const ggml_tensor* p1_b = nullptr;
+        CaBiasSpec p1_b;
         if (!ca_match_linear(p1_out, cat_node, p1_w, p1_b)) continue;
         cat_node = ca_strip_reshape(cat_node);
         if (!cat_node || cat_node->op != GGML_OP_CONCAT || !cat_node->src[0] || !cat_node->src[1]) continue;
@@ -11912,7 +12334,7 @@ bool match_cache_aware_conformer_graph(const ggml_cgraph* cgraph, MatchedCacheAw
             if (!dw_out || dw_out->op != GGML_OP_CONV_2D_DW || !dw_out->src[0] || !dw_out->src[1]) {
                 return false;
             }
-            const ggml_tensor* dw_w = ca_strip_views(dw_out->src[0], true);
+            const ggml_tensor* dw_w = ca_strip_identity_reshape(dw_out->src[0]);
             if (!ca_is_leaf(dw_w)) return false;
             ly.conv_dw_w = dw_w;
             ly.conv_kernel = static_cast<uint32_t>(dw_out->src[0]->ne[0]);
@@ -12040,21 +12462,17 @@ bool match_cache_aware_conformer_graph(const ggml_cgraph* cgraph, MatchedCacheAw
             }
 
             auto extract_q_bias = [&](const ggml_tensor* t, const ggml_tensor*& out_qh,
-                                      const ggml_tensor*& out_pb) -> bool {
+                                      CaBiasSpec& out_pb) -> bool {
                 const ggml_tensor* u = ca_strip_views(t, true);
                 if (!u || u->op != GGML_OP_ADD || !u->src[0] || !u->src[1]) return false;
-                auto get_pb = [](const ggml_tensor* x) -> const ggml_tensor* {
-                    if (x && x->op == GGML_OP_REPEAT && x->src[0]) x = x->src[0];
-                    x = ca_strip_views(x, true);
-                    return ca_is_leaf(x) ? x : nullptr;
-                };
-                if (const ggml_tensor* b1 = get_pb(u->src[1])) {
-                    out_pb = b1;
+                CaBiasSpec pb;
+                if (ca_extract_pos_bias(u->src[1], head_dim, S, n_heads, pb)) {
+                    out_pb = pb;
                     out_qh = u->src[0];
                     return true;
                 }
-                if (const ggml_tensor* b0 = get_pb(u->src[0])) {
-                    out_pb = b0;
+                if (ca_extract_pos_bias(u->src[0], head_dim, S, n_heads, pb)) {
+                    out_pb = pb;
                     out_qh = u->src[1];
                     return true;
                 }
@@ -12191,23 +12609,21 @@ bool match_cache_aware_conformer_graph(const ggml_cgraph* cgraph, MatchedCacheAw
         }
         // Optional bias add
         if (p && p->op == GGML_OP_ADD && p->src[0] && p->src[1]) {
-            auto get_b = [](const ggml_tensor* x) -> const ggml_tensor* {
-                if (x && x->op == GGML_OP_REPEAT && x->src[0]) x = x->src[0];
-                x = ca_strip_views(x, true);
-                return ca_is_leaf(x) ? x : nullptr;
-            };
-            if (const ggml_tensor* b1 = get_b(p->src[1])) {
-                st.bias = b1;
+            CaBiasSpec bspec;
+            if (ca_extract_channel_bias(p->src[1], p->ne[2], p->ne[0], p->ne[1], bspec)) {
+                st.bias = bspec;
                 p = ca_strip_reshape(p->src[0]);
-            } else if (const ggml_tensor* b0 = get_b(p->src[0])) {
-                st.bias = b0;
+            } else if (ca_extract_channel_bias(p->src[0], p->ne[2], p->ne[0], p->ne[1], bspec)) {
+                st.bias = bspec;
                 p = ca_strip_reshape(p->src[1]);
+            } else {
+                return false;
             }
         }
         const ggml_tensor* conv_in = nullptr;
         if (p && p->op == GGML_OP_CONV_2D_DW && p->src[0] && p->src[1]) {
             st.is_dw = true;
-            st.weight = ca_strip_views(p->src[0], true);
+            st.weight = ca_strip_identity_reshape(p->src[0]);
             conv_in = p->src[1];
             st.sw = static_cast<uint32_t>(ca_op_i32(p, 0));
             st.sh = static_cast<uint32_t>(ca_op_i32(p, 1));
@@ -12359,6 +12775,44 @@ bool match_cache_aware_conformer_graph(const ggml_cgraph* cgraph, MatchedCacheAw
         }
     }
 
+    // 4b. Verify whole-graph coverage and explicit output completeness (both offline & streaming)
+    {
+        std::vector<const ggml_tensor*> covered_outputs;
+        covered_outputs.push_back(out.output);
+        if (out.is_streaming) {
+            for (const auto& st : out.stem_stages) {
+                if (!st.is_pw1x1 && st.sub_cache_out) covered_outputs.push_back(st.sub_cache_out);
+            }
+            for (const auto& ly : out.layers) {
+                covered_outputs.push_back(ly.k_cache_out);
+                covered_outputs.push_back(ly.v_cache_out);
+                covered_outputs.push_back(ly.conv_cache_out);
+            }
+        }
+        std::vector<const ggml_tensor*> expected_leaves = {
+            out.input, out.prompt, out.keep_mask, out.attn_mask_2d,
+            ca_root_view_tensor(out.pre_enc_w), out.pre_enc_b.root,
+            ca_root_view_tensor(out.prompt_l1_w), out.prompt_l1_b.root,
+            ca_root_view_tensor(out.prompt_l2_w), out.prompt_l2_b.root,
+            ca_root_view_tensor(out.out_proj_w), out.out_proj_b.root,
+        };
+        for (const auto& st : out.stem_stages) {
+            expected_leaves.push_back(ca_root_view_tensor(st.weight));
+            expected_leaves.push_back(st.bias.root);
+            expected_leaves.push_back(st.time_mask);
+            expected_leaves.push_back(st.sub_cache_in);
+        }
+        for (const auto& ly : out.layers) {
+            expected_leaves.push_back(ly.projected_pos_emb);
+            expected_leaves.push_back(ly.k_cache_in);
+            expected_leaves.push_back(ly.v_cache_in);
+            expected_leaves.push_back(ly.conv_cache_in);
+        }
+        if (!ca_verify_graph_coverage(cg, covered_outputs, expected_leaves, nullptr)) {
+            return false;
+        }
+    }
+
     // Compute structural hash
     uint64_t h = 0x517cc1b727220a95ULL;
     h = mix_hash(h, out.is_streaming ? 1ULL : 0ULL);
@@ -12405,7 +12859,9 @@ bool try_execute_audio_cache_aware_conformer(BackendContext& ctx, ggml_cgraph* c
     BareRuntime* rt = ctx.dev_ctx ? ctx.dev_ctx->ensure_runtime() : nullptr;
     if (!rt) return false;
 
-    ggml_backend_buffer_t w_ggml_buf = g.pre_enc_w->buffer;
+    const ggml_tensor* pre_enc_w_root = ca_root_view_tensor(g.pre_enc_w);
+    if (!pre_enc_w_root) return false;
+    ggml_backend_buffer_t w_ggml_buf = pre_enc_w_root->buffer;
     BufferContext* wbuf = find_buffer(w_ggml_buf);
     if (!wbuf || !wbuf->ion.valid()) return false;
 
@@ -12413,7 +12869,11 @@ bool try_execute_audio_cache_aware_conformer(BackendContext& ctx, ggml_cgraph* c
     BufferContext* sbuf = find_buffer(s_ggml_buf);
     if (!sbuf || !sbuf->ion.valid()) return false;
 
-    auto check_w = [&](const ggml_tensor* t) { return !t || t->buffer == w_ggml_buf; };
+    auto check_w = [&](const ggml_tensor* t) {
+        if (!t) return true;
+        const ggml_tensor* r = ca_root_view_tensor(t);
+        return r != nullptr && r->buffer == w_ggml_buf;
+    };
     auto check_s = [&](const ggml_tensor* t) { return !t || t->buffer == s_ggml_buf; };
     if (!check_w(g.pre_enc_w) || !check_w(g.prompt_l1_w) || !check_w(g.prompt_l2_w) || !check_w(g.out_proj_w)) {
         return false;
@@ -12439,8 +12899,64 @@ bool try_execute_audio_cache_aware_conformer(BackendContext& ctx, ggml_cgraph* c
         }
     }
 
+    // Collect full static tensor keys and buffer dependencies for every baked weight and bias
+    std::vector<CaStaticTensorKey> static_keys;
+    std::vector<ggml_backend_buffer_t> tracked_bufs;
+    static_keys.reserve(g.layers.size() * 36u + g.stem_stages.size() * 2u + 8u);
+    bool keys_ok = true;
+    keys_ok = keys_ok && ca_append_static_key(static_keys, tracked_bufs, g.pre_enc_w, g.pre_enc_w, false);
+    keys_ok = keys_ok && ca_append_static_bias_key(static_keys, tracked_bufs, g.pre_enc_b, true);
+    keys_ok = keys_ok && ca_append_static_key(static_keys, tracked_bufs, g.prompt_l1_w, g.prompt_l1_w, false);
+    keys_ok = keys_ok && ca_append_static_bias_key(static_keys, tracked_bufs, g.prompt_l1_b, true);
+    keys_ok = keys_ok && ca_append_static_key(static_keys, tracked_bufs, g.prompt_l2_w, g.prompt_l2_w, false);
+    keys_ok = keys_ok && ca_append_static_bias_key(static_keys, tracked_bufs, g.prompt_l2_b, true);
+    keys_ok = keys_ok && ca_append_static_key(static_keys, tracked_bufs, g.out_proj_w, g.out_proj_w, false);
+    keys_ok = keys_ok && ca_append_static_bias_key(static_keys, tracked_bufs, g.out_proj_b, true);
+    for (const auto& st : g.stem_stages) {
+        keys_ok = keys_ok && ca_append_static_key(static_keys, tracked_bufs, st.weight, st.weight, false);
+        keys_ok = keys_ok && ca_append_static_bias_key(static_keys, tracked_bufs, st.bias, true);
+    }
+    for (const auto& ly : g.layers) {
+        auto add_ffn = [&](const CaFfnBlock& f) {
+            keys_ok = keys_ok && ca_append_static_bias_key(static_keys, tracked_bufs, f.norm_w, false);
+            keys_ok = keys_ok && ca_append_static_bias_key(static_keys, tracked_bufs, f.norm_b, true);
+            keys_ok = keys_ok && ca_append_static_key(static_keys, tracked_bufs, f.fc1_w, f.fc1_w, false);
+            keys_ok = keys_ok && ca_append_static_bias_key(static_keys, tracked_bufs, f.fc1_b, true);
+            keys_ok = keys_ok && ca_append_static_key(static_keys, tracked_bufs, f.fc2_w, f.fc2_w, false);
+            keys_ok = keys_ok && ca_append_static_bias_key(static_keys, tracked_bufs, f.fc2_b, true);
+        };
+        add_ffn(ly.ffn1);
+        keys_ok = keys_ok && ca_append_static_bias_key(static_keys, tracked_bufs, ly.attn_norm_w, false);
+        keys_ok = keys_ok && ca_append_static_bias_key(static_keys, tracked_bufs, ly.attn_norm_b, true);
+        keys_ok = keys_ok && ca_append_static_key(static_keys, tracked_bufs, ly.q_w, ly.q_w, false);
+        keys_ok = keys_ok && ca_append_static_bias_key(static_keys, tracked_bufs, ly.q_b, true);
+        keys_ok = keys_ok && ca_append_static_key(static_keys, tracked_bufs, ly.k_w, ly.k_w, false);
+        keys_ok = keys_ok && ca_append_static_bias_key(static_keys, tracked_bufs, ly.k_b, true);
+        keys_ok = keys_ok && ca_append_static_key(static_keys, tracked_bufs, ly.v_w, ly.v_w, false);
+        keys_ok = keys_ok && ca_append_static_bias_key(static_keys, tracked_bufs, ly.v_b, true);
+        keys_ok = keys_ok && ca_append_static_key(static_keys, tracked_bufs, ly.o_w, ly.o_w, false);
+        keys_ok = keys_ok && ca_append_static_bias_key(static_keys, tracked_bufs, ly.o_b, true);
+        keys_ok = keys_ok && ca_append_static_bias_key(static_keys, tracked_bufs, ly.pos_bias_u, true);
+        keys_ok = keys_ok && ca_append_static_bias_key(static_keys, tracked_bufs, ly.pos_bias_v, true);
+        keys_ok = keys_ok && ca_append_static_bias_key(static_keys, tracked_bufs, ly.conv_norm_w, false);
+        keys_ok = keys_ok && ca_append_static_bias_key(static_keys, tracked_bufs, ly.conv_norm_b, true);
+        keys_ok = keys_ok && ca_append_static_key(static_keys, tracked_bufs, ly.conv_pw1_w, ly.conv_pw1_w, false);
+        keys_ok = keys_ok && ca_append_static_bias_key(static_keys, tracked_bufs, ly.conv_pw1_b, true);
+        keys_ok = keys_ok && ca_append_static_key(static_keys, tracked_bufs, ly.conv_dw_w, ly.conv_dw_w, false);
+        keys_ok = keys_ok && ca_append_static_bias_key(static_keys, tracked_bufs, ly.conv_dw_b, true);
+        keys_ok = keys_ok && ca_append_static_bias_key(static_keys, tracked_bufs, ly.conv_post_ln_w, false);
+        keys_ok = keys_ok && ca_append_static_bias_key(static_keys, tracked_bufs, ly.conv_post_ln_b, true);
+        keys_ok = keys_ok && ca_append_static_key(static_keys, tracked_bufs, ly.conv_pw2_w, ly.conv_pw2_w, false);
+        keys_ok = keys_ok && ca_append_static_bias_key(static_keys, tracked_bufs, ly.conv_pw2_b, true);
+        add_ffn(ly.ffn2);
+        keys_ok = keys_ok && ca_append_static_bias_key(static_keys, tracked_bufs, ly.out_norm_w, false);
+        keys_ok = keys_ok && ca_append_static_bias_key(static_keys, tracked_bufs, ly.out_norm_b, true);
+    }
+    if (!keys_ok) return false;
+
     constexpr uint8_t kTagStreamState = 11u;
     uint64_t pkey = g.structural_hash;
+    pkey = ca_hash_static_keys(pkey, static_keys);
     pkey = mix_hash(pkey, wbuf->base_addr);
     pkey = mix_hash(pkey, (static_cast<uint64_t>(rt->num_cores()) << 8) | rt->core_start());
     pkey = mix_hash(pkey, sbuf->offset_of(g.input));
@@ -12466,7 +12982,15 @@ bool try_execute_audio_cache_aware_conformer(BackendContext& ctx, ggml_cgraph* c
 
     auto& extras = get_ca_extras_state(ctx);
     std::lock_guard<std::mutex> elk(extras.mu);
+    ca_evict_stale_plans_locked(rt, extras.conf_plans, extras.conf_lru);
     auto it = extras.conf_plans.find(pkey);
+    if (it != extras.conf_plans.end() && it->second.static_tensors != static_keys) {
+        rt->sync_if_inflight();
+        extras.conf_plans.erase(it);
+        extras.conf_lru.erase(std::remove(extras.conf_lru.begin(), extras.conf_lru.end(), pkey),
+                              extras.conf_lru.end());
+        it = extras.conf_plans.end();
+    }
     if (it == extras.conf_plans.end()) {
         if (extras.conf_plans.size() >= CaExtrasState::kMaxConfPlans && !extras.conf_lru.empty()) {
             rt->sync_if_inflight();
@@ -12481,7 +13005,8 @@ bool try_execute_audio_cache_aware_conformer(BackendContext& ctx, ggml_cgraph* c
         plan.S = g.S;
         plan.S_kv = g.S_kv;
         plan.is_streaming = g.is_streaming;
-        plan.tracked_buffers.push_back(w_ggml_buf);
+        plan.tracked_buffers = std::move(tracked_bufs);
+        plan.static_tensors = std::move(static_keys);
 
         const auto attn_sp = plan_relpos_self_attn_scratch(g.S, g.n_heads, g.head_dim, g.S_kv);
         plan.S_pad = attn_sp.s_pad;
@@ -12527,9 +13052,15 @@ bool try_execute_audio_cache_aware_conformer(BackendContext& ctx, ggml_cgraph* c
             cw_cur += nbytes;
             return off;
         };
-        auto stage_f32 = [&](const ggml_tensor* t) -> uint64_t {
-            if (!t) return 0ULL;
-            auto v = fetch_tensor_as_f32_flat(t);
+        bool pack_ok = true;
+        auto stage_bias = [&](const CaBiasSpec& bs, uint32_t N_out, uint32_t N_pad = 0u) -> uint64_t {
+            if (!bs) return 0ULL;
+            const uint32_t pad = (N_pad >= N_out) ? N_pad : N_out;
+            std::vector<float> v;
+            if (!ca_pack_bias_f32(bs, N_out, pad, v)) {
+                pack_ok = false;
+                return 0ULL;
+            }
             return stage_blob(v.data(), v.size() * sizeof(float));
         };
 
@@ -12563,7 +13094,7 @@ bool try_execute_audio_cache_aware_conformer(BackendContext& ctx, ggml_cgraph* c
             ps.is_pw1x1 = st.is_pw1x1;
             ps.has_relu = st.has_relu;
             ps.has_mask = (st.time_mask != nullptr);
-            ps.has_bias = (st.bias != nullptr);
+            ps.has_bias = static_cast<bool>(st.bias);
             ps.in_h = st.in_h;
             ps.in_w = st.in_w;
             ps.in_c = st.in_c;
@@ -12606,7 +13137,7 @@ bool try_execute_audio_cache_aware_conformer(BackendContext& ctx, ggml_cgraph* c
                 ps.dw_sp = plan_conv2d_dw_scratch(ps.dw_cfg);
                 auto packed = pack_conv2d_dw_weight_to_f32(w_f32.data(), st.kw, st.kh, st.in_c);
                 ps.w_off = stage_blob(packed.data(), packed.size() * sizeof(float));
-                if (st.bias) ps.b_off = stage_f32(st.bias);
+                if (st.bias) ps.b_off = stage_bias(st.bias, st.out_c);
                 max_stem_elems = std::max(max_stem_elems, static_cast<uint64_t>(eff_ih) * eff_iw * st.in_c);
                 max_dw_scratch_bytes = std::max(max_dw_scratch_bytes, ps.dw_sp.scratch_bytes);
                 max_sub_cf_elems = std::max(max_sub_cf_elems, static_cast<uint64_t>(st.in_c) * eff_iw);
@@ -12617,7 +13148,7 @@ bool try_execute_audio_cache_aware_conformer(BackendContext& ctx, ggml_cgraph* c
                 std::vector<uint16_t> w_bf16(w_f32.size());
                 f32_to_bf16_vec(w_f32.data(), w_bf16.data(), w_f32.size());
                 ps.w_off = stage_blob(w_bf16.data(), w_bf16.size() * sizeof(uint16_t));
-                if (st.bias) ps.b_off = stage_f32(st.bias);
+                if (st.bias) ps.b_off = stage_bias(st.bias, st.out_c);
             } else {
                 const uint32_t eff_ih = g.is_streaming ? (st.in_h + (g.first_chunk ? 2u : 1u)) : st.in_h;
                 const uint32_t eff_iw = g.is_streaming ? (st.in_w + st.pad_left + st.pad_right) : st.in_w;
@@ -12654,22 +13185,17 @@ bool try_execute_audio_cache_aware_conformer(BackendContext& ctx, ggml_cgraph* c
                 repack_conv2d_weight_f32_to_bf16(w_f32.data(), st.kw, st.kh, st.in_c, st.out_c,
                                                  ps.c2d_sp.k_pad, ps.c2d_sp.oc_pad, packed_w);
                 ps.w_off = stage_blob(packed_w.data(), packed_w.size() * sizeof(uint16_t));
-                if (st.bias) {
-                    std::vector<float> b_pad(ps.c2d_sp.oc_pad, 0.0f);
-                    auto b_f32 = fetch_tensor_as_f32_flat(st.bias);
-                    std::memcpy(b_pad.data(), b_f32.data(), std::min(b_pad.size(), b_f32.size()) * sizeof(float));
-                    ps.b_off = stage_blob(b_pad.data(), b_pad.size() * sizeof(float));
-                }
+                if (st.bias) ps.b_off = stage_bias(st.bias, st.out_c, ps.c2d_sp.oc_pad);
                 max_stem_elems = std::max(max_stem_elems, static_cast<uint64_t>(eff_ih) * eff_iw * st.in_c);
                 max_im2col_bytes = std::max(max_im2col_bytes, ps.c2d_sp.im2col_bytes);
             }
             max_stem_elems = std::max(max_stem_elems, static_cast<uint64_t>(st.out_h) * st.out_w * st.out_c);
         }
 
-        const uint64_t off_pre_enc_b = stage_f32(g.pre_enc_b);
-        const uint64_t off_pl1_b = stage_f32(g.prompt_l1_b);
-        const uint64_t off_pl2_b = stage_f32(g.prompt_l2_b);
-        const uint64_t off_out_proj_b = stage_f32(g.out_proj_b);
+        const uint64_t off_pre_enc_b = stage_bias(g.pre_enc_b, g.H);
+        const uint64_t off_pl1_b = stage_bias(g.prompt_l1_b, g.prompt_mid);
+        const uint64_t off_pl2_b = stage_bias(g.prompt_l2_b, g.H);
+        const uint64_t off_out_proj_b = stage_bias(g.out_proj_b, g.out_dim);
 
         struct LayerOffs {
             uint64_t ff1_nw = 0, ff1_nb = 0, ff1_b1 = 0, ff1_b2 = 0;
@@ -12688,37 +13214,38 @@ bool try_execute_audio_cache_aware_conformer(BackendContext& ctx, ggml_cgraph* c
             auto& po = lpo[il];
             max_ffn = std::max({max_ffn, ly.ffn1.ffn_size, ly.ffn2.ffn_size});
             max_dw_k = std::max(max_dw_k, ly.conv_kernel);
-            po.ff1_nw = stage_f32(ly.ffn1.norm_w);
-            po.ff1_nb = stage_f32(ly.ffn1.norm_b);
-            po.ff1_b1 = stage_f32(ly.ffn1.fc1_b);
-            po.ff1_b2 = stage_f32(ly.ffn1.fc2_b);
-            po.attn_nw = stage_f32(ly.attn_norm_w);
-            po.attn_nb = stage_f32(ly.attn_norm_b);
-            po.q_b = stage_f32(ly.q_b);
-            po.k_b = stage_f32(ly.k_b);
-            po.v_b = stage_f32(ly.v_b);
-            po.o_b = stage_f32(ly.o_b);
-            po.pb_u = stage_f32(ly.pos_bias_u);
-            po.pb_v = stage_f32(ly.pos_bias_v);
-            po.conv_nw = stage_f32(ly.conv_norm_w);
-            po.conv_nb = stage_f32(ly.conv_norm_b);
-            po.pw1_b = stage_f32(ly.conv_pw1_b);
+            po.ff1_nw = stage_bias(ly.ffn1.norm_w, g.H);
+            po.ff1_nb = stage_bias(ly.ffn1.norm_b, g.H);
+            po.ff1_b1 = stage_bias(ly.ffn1.fc1_b, ly.ffn1.ffn_size);
+            po.ff1_b2 = stage_bias(ly.ffn1.fc2_b, g.H);
+            po.attn_nw = stage_bias(ly.attn_norm_w, g.H);
+            po.attn_nb = stage_bias(ly.attn_norm_b, g.H);
+            po.q_b = stage_bias(ly.q_b, g.H);
+            po.k_b = stage_bias(ly.k_b, g.H);
+            po.v_b = stage_bias(ly.v_b, g.H);
+            po.o_b = stage_bias(ly.o_b, g.H);
+            po.pb_u = stage_bias(ly.pos_bias_u, g.H);
+            po.pb_v = stage_bias(ly.pos_bias_v, g.H);
+            po.conv_nw = stage_bias(ly.conv_norm_w, g.H);
+            po.conv_nb = stage_bias(ly.conv_norm_b, g.H);
+            po.pw1_b = stage_bias(ly.conv_pw1_b, 2u * g.H);
             {
                 auto dw_raw = fetch_tensor_as_f32_flat(ly.conv_dw_w);
                 auto dw_tm = pack_dw_conv1d_weight_kc_to_time_major(dw_raw.data(), ly.conv_kernel, g.H);
                 po.dw_w = stage_blob(dw_tm.data(), dw_tm.size() * sizeof(float));
             }
-            po.dw_b = stage_f32(ly.conv_dw_b);
-            po.conv_pln_w = stage_f32(ly.conv_post_ln_w);
-            po.conv_pln_b = stage_f32(ly.conv_post_ln_b);
-            po.pw2_b = stage_f32(ly.conv_pw2_b);
-            po.ff2_nw = stage_f32(ly.ffn2.norm_w);
-            po.ff2_nb = stage_f32(ly.ffn2.norm_b);
-            po.ff2_b1 = stage_f32(ly.ffn2.fc1_b);
-            po.ff2_b2 = stage_f32(ly.ffn2.fc2_b);
-            po.out_nw = stage_f32(ly.out_norm_w);
-            po.out_nb = stage_f32(ly.out_norm_b);
+            po.dw_b = stage_bias(ly.conv_dw_b, g.H);
+            po.conv_pln_w = stage_bias(ly.conv_post_ln_w, g.H);
+            po.conv_pln_b = stage_bias(ly.conv_post_ln_b, g.H);
+            po.pw2_b = stage_bias(ly.conv_pw2_b, g.H);
+            po.ff2_nw = stage_bias(ly.ffn2.norm_w, g.H);
+            po.ff2_nb = stage_bias(ly.ffn2.norm_b, g.H);
+            po.ff2_b1 = stage_bias(ly.ffn2.fc1_b, ly.ffn2.ffn_size);
+            po.ff2_b2 = stage_bias(ly.ffn2.fc2_b, g.H);
+            po.out_nw = stage_bias(ly.out_norm_w, g.H);
+            po.out_nb = stage_bias(ly.out_norm_b, g.H);
         }
+        if (!pack_ok) return false;
 
         cw_cur = align_up_sz(static_cast<size_t>(std::max<uint64_t>(cw_cur, 4096ULL)), 4096u);
         plan.conv_w_ion = rt->alloc_ion(static_cast<size_t>(cw_cur));
@@ -13149,7 +13676,7 @@ bool try_execute_audio_cache_aware_conformer(BackendContext& ctx, ggml_cgraph* c
             bt.barrier_msg_id = take_msg();
             emit_batched_transpose_2d_4core(cmd, bt);
         }
-        emit_ca_linear(g.S, off_stem_flat, off_hidden, g.pre_enc_w, off_pre_enc_b, g.pre_enc_b != nullptr);
+        emit_ca_linear(g.S, off_stem_flat, off_hidden, g.pre_enc_w, off_pre_enc_b, static_cast<bool>(g.pre_enc_b));
         if (chunk_exceeds_limit()) flush_chunk();
 
         // 5b. Conformer Layers
@@ -13158,10 +13685,10 @@ bool try_execute_audio_cache_aware_conformer(BackendContext& ctx, ggml_cgraph* c
             const auto& po = lpo[il];
 
             // FFN 1
-            emit_ln(off_hidden, off_norm, po.ff1_nw, po.ff1_nb, ly.ffn1.norm_b != nullptr, ly.ffn1.norm_eps);
+            emit_ln(off_hidden, off_norm, po.ff1_nw, po.ff1_nb, static_cast<bool>(ly.ffn1.norm_b), ly.ffn1.norm_eps);
             emit_ca_linear(g.S, off_norm, off_ffn_mid, ly.ffn1.fc1_w, po.ff1_b1,
-                           ly.ffn1.fc1_b != nullptr, AudioConvAct::Silu);
-            emit_ca_linear(g.S, off_ffn_mid, off_proj_tmp, ly.ffn1.fc2_w, po.ff1_b2, ly.ffn1.fc2_b != nullptr);
+                           static_cast<bool>(ly.ffn1.fc1_b), AudioConvAct::Silu);
+            emit_ca_linear(g.S, off_ffn_mid, off_proj_tmp, ly.ffn1.fc2_w, po.ff1_b2, static_cast<bool>(ly.ffn1.fc2_b));
             {
                 ScaledResidualAddConfig ra;
                 ra.M = g.S;
@@ -13178,7 +13705,7 @@ bool try_execute_audio_cache_aware_conformer(BackendContext& ctx, ggml_cgraph* c
                 ra.barrier_msg_id = take_msg();
                 emit_scaled_residual_add_4core(cmd, ra);
             }
-            emit_ln(off_hidden, off_norm, po.attn_nw, po.attn_nb, ly.attn_norm_b != nullptr, ly.attn_norm_eps);
+            emit_ln(off_hidden, off_norm, po.attn_nw, po.attn_nb, static_cast<bool>(ly.attn_norm_b), ly.attn_norm_eps);
 
             // QKV projections (fuse via MultiMatMul when all 3 are DQ2 without bias!)
             const uint64_t sh_bytes = static_cast<uint64_t>(g.S) * g.H * 2ULL;
@@ -13215,9 +13742,9 @@ bool try_execute_audio_cache_aware_conformer(BackendContext& ctx, ggml_cgraph* c
                 emit_dq2_multi_matmul_4core(cmd, mm);
                 cmd.emit_all_cores_barrier(take_msg());
             } else {
-                emit_ca_linear(g.S, off_norm, off_qkv, ly.q_w, po.q_b, ly.q_b != nullptr);
-                emit_ca_linear(g.S, off_norm, off_qkv + sh_bytes, ly.k_w, po.k_b, ly.k_b != nullptr);
-                emit_ca_linear(g.S, off_norm, off_qkv + 2ULL * sh_bytes, ly.v_w, po.v_b, ly.v_b != nullptr);
+                emit_ca_linear(g.S, off_norm, off_qkv, ly.q_w, po.q_b, static_cast<bool>(ly.q_b));
+                emit_ca_linear(g.S, off_norm, off_qkv + sh_bytes, ly.k_w, po.k_b, static_cast<bool>(ly.k_b));
+                emit_ca_linear(g.S, off_norm, off_qkv + 2ULL * sh_bytes, ly.v_w, po.v_b, static_cast<bool>(ly.v_b));
             }
 
             // Cast layer projected_pos_emb [2*S_kv - 1, H] F32 from kTagStreamState -> off_p_rel_bf BF16 on-chip
@@ -13247,7 +13774,7 @@ bool try_execute_audio_cache_aware_conformer(BackendContext& ctx, ggml_cgraph* c
                 ac.q_row_stride = g.H;
                 ac.k_row_stride = g.H;
                 ac.v_row_stride = g.H;
-                ac.has_pos_bias = (ly.pos_bias_u != nullptr && ly.pos_bias_v != nullptr);
+                ac.has_pos_bias = (static_cast<bool>(ly.pos_bias_u) && static_cast<bool>(ly.pos_bias_v));
                 ac.has_attn_mask_2d = true;
                 ac.has_kv_prefix = g.is_streaming;
                 ac.write_kv_prefix = g.is_streaming;
@@ -13293,7 +13820,7 @@ bool try_execute_audio_cache_aware_conformer(BackendContext& ctx, ggml_cgraph* c
                 rm.barrier_msg_id = take_msg();
                 emit_row_scale_mask_4core(cmd, rm);
             }
-            emit_ca_linear(g.S, off_attn_out, off_proj_tmp, ly.o_w, po.o_b, ly.o_b != nullptr);
+            emit_ca_linear(g.S, off_attn_out, off_proj_tmp, ly.o_w, po.o_b, static_cast<bool>(ly.o_b));
 
             // Fused Residual Add + Conv Pre-LayerNorm
             {
@@ -13301,7 +13828,7 @@ bool try_execute_audio_cache_aware_conformer(BackendContext& ctx, ggml_cgraph* c
                 rln.M = g.S;
                 rln.hidden = g.H;
                 rln.eps = ly.conv_norm_eps;
-                rln.has_bias = (ly.conv_norm_b != nullptr);
+                rln.has_bias = static_cast<bool>(ly.conv_norm_b);
                 rln.tag_a = kTagActNeuron;
                 rln.offset_a = off_hidden;
                 rln.tag_b = kTagActNeuron;
@@ -13320,7 +13847,7 @@ bool try_execute_audio_cache_aware_conformer(BackendContext& ctx, ggml_cgraph* c
             }
 
             // Conv Module: PW1 -> [Load conv_cache] -> SplitGLU+KeepMask+CausalDW1D -> [Save conv_cache] -> LayerNorm -> SiLU -> PW2
-            emit_ca_linear(g.S, off_norm, off_ffn_mid, ly.conv_pw1_w, po.pw1_b, ly.conv_pw1_b != nullptr);
+            emit_ca_linear(g.S, off_norm, off_ffn_mid, ly.conv_pw1_w, po.pw1_b, static_cast<bool>(ly.conv_pw1_b));
             if (g.is_streaming) {
                 CastCopy2dConfig cc;
                 cc.rows = g.H;
@@ -13354,7 +13881,7 @@ bool try_execute_audio_cache_aware_conformer(BackendContext& ctx, ggml_cgraph* c
                 cdc.pad_left = ly.conv_pad_left;
                 cdc.pad_right = ly.conv_pad_right;
                 cdc.fused_glu_sigmoid = true;
-                cdc.has_dw_bias = (ly.conv_dw_b != nullptr);
+                cdc.has_dw_bias = static_cast<bool>(ly.conv_dw_b);
                 cdc.has_affine = false;
                 cdc.post_act = AudioConvAct::None;
                 cdc.has_row_mask = (g.keep_mask != nullptr);
@@ -13406,7 +13933,7 @@ bool try_execute_audio_cache_aware_conformer(BackendContext& ctx, ggml_cgraph* c
                 emit_cast_copy_2d_4core(cmd, cc);
             }
             emit_ln(off_norm, off_norm, po.conv_pln_w, po.conv_pln_b,
-                    ly.conv_post_ln_b != nullptr, ly.conv_post_ln_eps);
+                    static_cast<bool>(ly.conv_post_ln_b), ly.conv_post_ln_eps);
             {
                 AudioActConfig ac;
                 ac.M = g.S;
@@ -13420,7 +13947,7 @@ bool try_execute_audio_cache_aware_conformer(BackendContext& ctx, ggml_cgraph* c
                 ac.barrier_msg_id = take_msg();
                 emit_audio_act_4core(cmd, ac);
             }
-            emit_ca_linear(g.S, off_norm, off_proj_tmp, ly.conv_pw2_w, po.pw2_b, ly.conv_pw2_b != nullptr);
+            emit_ca_linear(g.S, off_norm, off_proj_tmp, ly.conv_pw2_w, po.pw2_b, static_cast<bool>(ly.conv_pw2_b));
 
             // Fused Residual Add + FFN2 LayerNorm
             {
@@ -13428,7 +13955,7 @@ bool try_execute_audio_cache_aware_conformer(BackendContext& ctx, ggml_cgraph* c
                 rln.M = g.S;
                 rln.hidden = g.H;
                 rln.eps = ly.ffn2.norm_eps;
-                rln.has_bias = (ly.ffn2.norm_b != nullptr);
+                rln.has_bias = static_cast<bool>(ly.ffn2.norm_b);
                 rln.tag_a = kTagActNeuron;
                 rln.offset_a = off_hidden;
                 rln.tag_b = kTagActNeuron;
@@ -13448,8 +13975,8 @@ bool try_execute_audio_cache_aware_conformer(BackendContext& ctx, ggml_cgraph* c
 
             // FFN 2 + Out LayerNorm
             emit_ca_linear(g.S, off_norm, off_ffn_mid, ly.ffn2.fc1_w, po.ff2_b1,
-                           ly.ffn2.fc1_b != nullptr, AudioConvAct::Silu);
-            emit_ca_linear(g.S, off_ffn_mid, off_proj_tmp, ly.ffn2.fc2_w, po.ff2_b2, ly.ffn2.fc2_b != nullptr);
+                           static_cast<bool>(ly.ffn2.fc1_b), AudioConvAct::Silu);
+            emit_ca_linear(g.S, off_ffn_mid, off_proj_tmp, ly.ffn2.fc2_w, po.ff2_b2, static_cast<bool>(ly.ffn2.fc2_b));
             {
                 ScaledResidualAddConfig ra;
                 ra.M = g.S;
@@ -13466,7 +13993,7 @@ bool try_execute_audio_cache_aware_conformer(BackendContext& ctx, ggml_cgraph* c
                 ra.barrier_msg_id = take_msg();
                 emit_scaled_residual_add_4core(cmd, ra);
             }
-            emit_ln(off_hidden, off_hidden, po.out_nw, po.out_nb, ly.out_norm_b != nullptr, ly.out_norm_eps);
+            emit_ln(off_hidden, off_hidden, po.out_nw, po.out_nb, static_cast<bool>(ly.out_norm_b), ly.out_norm_eps);
 
             if (il + 1u < g.layers.size() && chunk_exceeds_limit()) {
                 flush_chunk();
@@ -13505,9 +14032,9 @@ bool try_execute_audio_cache_aware_conformer(BackendContext& ctx, ggml_cgraph* c
             emit_cast_copy_2d_4core(cmd, c_p);
         }
         emit_ca_linear(g.S, off_ffn_mid, off_qkv, g.prompt_l1_w, off_pl1_b,
-                       g.prompt_l1_b != nullptr, AudioConvAct::Relu);
-        emit_ca_linear(g.S, off_qkv, off_hidden, g.prompt_l2_w, off_pl2_b, g.prompt_l2_b != nullptr);
-        emit_ca_linear(g.S, off_hidden, off_tail_out, g.out_proj_w, off_out_proj_b, g.out_proj_b != nullptr);
+                       static_cast<bool>(g.prompt_l1_b), AudioConvAct::Relu);
+        emit_ca_linear(g.S, off_qkv, off_hidden, g.prompt_l2_w, off_pl2_b, static_cast<bool>(g.prompt_l2_b));
+        emit_ca_linear(g.S, off_hidden, off_tail_out, g.out_proj_w, off_out_proj_b, static_cast<bool>(g.out_proj_b));
         {
             CastCopy2dConfig co;
             co.rows = g.S;
@@ -13635,44 +14162,81 @@ bool try_execute_audio_rnnt_joint(BackendContext& ctx, ggml_cgraph* cgraph, ggml
     if (n_nodes < 3 || n_nodes > 12) return false;
 
     const ggml_tensor* out_t = ggml_graph_node(cgraph, n_nodes - 1);
-    if (!out_t || out_t->type != GGML_TYPE_F32 || out_t->ne[1] != 1 || out_t->ne[2] != 1 || out_t->ne[3] != 1) {
+    if (!out_t || out_t->type != GGML_TYPE_F32 || !ggml_is_contiguous(out_t) ||
+        out_t->ne[1] != 1 || out_t->ne[2] != 1 || out_t->ne[3] != 1) {
         return false;
     }
+
+    std::vector<const ggml_tensor*> matched_nodes;
+    matched_nodes.reserve(static_cast<size_t>(n_nodes));
+
     const ggml_tensor* act_out = nullptr;
     const ggml_tensor* w_t = nullptr;
-    const ggml_tensor* b_t = nullptr;
-    if (!ca_match_linear(out_t, act_out, w_t, b_t)) return false;
+    CaBiasSpec b_spec;
+    if (!ca_match_linear(out_t, act_out, w_t, b_spec, &matched_nodes)) return false;
+
     const ggml_tensor* add_node = nullptr;
-    if (!ca_match_unary(act_out, GGML_UNARY_OP_RELU, add_node)) return false;
-    add_node = ca_strip_reshape(add_node);
+    if (!ca_match_unary(act_out, GGML_UNARY_OP_RELU, add_node, &matched_nodes)) return false;
+    add_node = ca_strip_identity_reshape(add_node, /*keep_ne0=*/true, &matched_nodes);
     if (!add_node || add_node->op != GGML_OP_ADD || !add_node->src[0] || !add_node->src[1]) return false;
-    const ggml_tensor* in_a = ca_strip_reshape(add_node->src[0]);
-    const ggml_tensor* in_b = ca_strip_reshape(add_node->src[1]);
+    matched_nodes.push_back(add_node);
+
+    const ggml_tensor* in_a = ca_strip_identity_reshape(add_node->src[0], /*keep_ne0=*/true, &matched_nodes);
+    const ggml_tensor* in_b = ca_strip_identity_reshape(add_node->src[1], /*keep_ne0=*/true, &matched_nodes);
     if (!ca_is_leaf(in_a) || !ca_is_leaf(in_b) ||
         in_a->type != GGML_TYPE_F32 || in_b->type != GGML_TYPE_F32 ||
-        in_a->ne[0] != in_b->ne[0] || in_a->ne[1] != 1 || in_b->ne[1] != 1) {
+        !ggml_is_contiguous(in_a) || !ggml_is_contiguous(in_b) ||
+        in_a->ne[0] != in_b->ne[0] || in_a->ne[1] != 1 || in_b->ne[1] != 1 ||
+        in_a->ne[2] != 1 || in_b->ne[2] != 1 || in_a->ne[3] != 1 || in_b->ne[3] != 1) {
         return false;
     }
+
     const uint32_t K = static_cast<uint32_t>(w_t->ne[0]);
     const uint32_t N = static_cast<uint32_t>(w_t->ne[1]);
     if (K == 0 || (K % 16u) != 0 || N < 64u || static_cast<uint32_t>(in_a->ne[0]) != K) return false;
 
+    const ggml_tensor* w_root = ca_root_view_tensor(w_t);
+    if (!w_root) return false;
+
+    // Strict whole-graph coverage & output completeness proof
+    std::vector<const ggml_tensor*> covered_outputs = {out_t};
+    std::vector<const ggml_tensor*> expected_leaves = {in_a, in_b, w_root};
+    if (b_spec.root) expected_leaves.push_back(b_spec.root);
+    if (!ca_verify_graph_coverage(cgraph, covered_outputs, expected_leaves, &matched_nodes)) {
+        return false;
+    }
+
     BareRuntime* rt = ctx.dev_ctx ? ctx.dev_ctx->ensure_runtime() : nullptr;
     if (!rt) return false;
-    BufferContext* wbuf = find_buffer(w_t->buffer);
+
+    // Static buffer admission gate + complete cache key & buffer dependency registration
+    std::vector<CaStaticTensorKey> static_keys;
+    std::vector<ggml_backend_buffer_t> tracked_bufs;
+    static_keys.reserve(2u);
+    if (!ca_append_static_key(static_keys, tracked_bufs, w_t, w_t, false)) return false;
+    if (!ca_append_static_bias_key(static_keys, tracked_bufs, b_spec, true)) return false;
+
+    BufferContext* wbuf = find_buffer(w_root->buffer);
     if (!wbuf || !wbuf->ion.valid()) return false;
 
     const uint32_t N_pad = align_up_u32(N, 16u);
     uint64_t pkey = 0x9e3779b97f4a7c15ULL;
+    pkey = ca_hash_static_keys(pkey, static_keys);
     pkey = mix_hash(pkey, wbuf->base_addr);
-    pkey = mix_hash(pkey, wbuf->offset_of(w_t));
-    pkey = mix_hash(pkey, b_t ? reinterpret_cast<uintptr_t>(b_t->data) : 0ULL);
     pkey = mix_hash(pkey, (static_cast<uint64_t>(K) << 32) | N_pad);
     pkey = mix_hash(pkey, (static_cast<uint64_t>(rt->num_cores()) << 8) | rt->core_start());
 
     auto& extras = get_ca_extras_state(ctx);
     std::lock_guard<std::mutex> elk(extras.mu);
+    ca_evict_stale_plans_locked(rt, extras.joint_plans, extras.joint_lru);
     auto it = extras.joint_plans.find(pkey);
+    if (it != extras.joint_plans.end() && it->second.static_tensors != static_keys) {
+        rt->sync_if_inflight();
+        extras.joint_plans.erase(it);
+        extras.joint_lru.erase(std::remove(extras.joint_lru.begin(), extras.joint_lru.end(), pkey),
+                               extras.joint_lru.end());
+        it = extras.joint_plans.end();
+    }
     if (it == extras.joint_plans.end()) {
         if (extras.joint_plans.size() >= CaExtrasState::kMaxRnntPlans && !extras.joint_lru.empty()) {
             rt->sync_if_inflight();
@@ -13684,14 +14248,14 @@ bool try_execute_audio_rnnt_joint(BackendContext& ctx, ggml_cgraph* cgraph, ggml
         plan.K = K;
         plan.N = N;
         plan.N_pad = N_pad;
-        plan.tracked_buffers.push_back(w_t->buffer);
+        plan.tracked_buffers = std::move(tracked_bufs);
+        plan.static_tensors = std::move(static_keys);
         std::vector<std::pair<const ggml_tensor*, uint32_t>> wreqs = {{w_t, N_pad}};
-        if (!build_whisper_weight_slab(*rt, w_t->buffer, wbuf, wreqs, pkey, plan.wslab)) return false;
+        if (!build_whisper_weight_slab(*rt, w_root->buffer, wbuf, wreqs, pkey, plan.wslab)) return false;
 
-        if (b_t) {
-            auto bf = fetch_tensor_as_f32_flat(b_t);
-            std::vector<float> bpad(N_pad, 0.0f);
-            std::memcpy(bpad.data(), bf.data(), std::min(bf.size(), bpad.size()) * sizeof(float));
+        if (b_spec) {
+            std::vector<float> bpad;
+            if (!ca_pack_bias_f32(b_spec, N, N_pad, bpad)) return false;
             plan.aux_ion = rt->alloc_ion(align_up_sz(bpad.size() * sizeof(float), 4096u));
             plan.aux_ion.upload(bpad.data(), bpad.size() * sizeof(float), 0);
         } else {
@@ -13725,7 +14289,7 @@ bool try_execute_audio_rnnt_joint(BackendContext& ctx, ggml_cgraph* cgraph, ggml
             mm.emit_barriers = false;
             emit_dq2_matmul_4core(cmd, mm);
             cmd.emit_all_cores_barrier(0x19u);
-            if (b_t) {
+            if (b_spec) {
                 BiasAddConfig ba;
                 ba.M = 1u;
                 ba.N = mat.N_pad;
@@ -13750,7 +14314,7 @@ bool try_execute_audio_rnnt_joint(BackendContext& ctx, ggml_cgraph* cgraph, ggml
             mm.offset_output = plan.off_out;
             mm.tag_weight = mat.weight_tag;
             mm.offset_weight = mat.w_offset;
-            mm.has_bias = (b_t != nullptr);
+            mm.has_bias = static_cast<bool>(b_spec);
             mm.tag_bias = kTagAudioConvW;
             mm.offset_bias = 0;
             mm.emit_barriers = false;
@@ -13809,9 +14373,9 @@ struct MatchedRnntLstmLayer {
     const ggml_tensor* h_out = nullptr;
     const ggml_tensor* c_out = nullptr;
     const ggml_tensor* w_ih = nullptr;
-    const ggml_tensor* b_ih = nullptr;
+    CaBiasSpec b_ih;
     const ggml_tensor* w_hh = nullptr;
-    const ggml_tensor* b_hh = nullptr;
+    CaBiasSpec b_hh;
 };
 
 bool try_execute_audio_rnnt_predictor_joint(BackendContext& ctx, ggml_cgraph* cgraph, ggml_status& out_status) {
@@ -13821,43 +14385,54 @@ bool try_execute_audio_rnnt_predictor_joint(BackendContext& ctx, ggml_cgraph* cg
     // Locate logits output: Linear(joint_head) <- ReLU <- ADD(enc_frame, dec_cache_out)
     const ggml_tensor* logits_out = nullptr;
     const ggml_tensor* joint_w = nullptr;
-    const ggml_tensor* joint_b = nullptr;
+    CaBiasSpec joint_b;
     const ggml_tensor* enc_frame = nullptr;
     const ggml_tensor* dec_cache_out = nullptr;
     const ggml_tensor* dec_proj_w = nullptr;
-    const ggml_tensor* dec_proj_b = nullptr;
+    CaBiasSpec dec_proj_b;
     const ggml_tensor* lstm_top = nullptr;
+    std::vector<const ggml_tensor*> matched_nodes;
 
     for (int ni = n_nodes - 1; ni >= 0; --ni) {
         const ggml_tensor* cand = ggml_graph_node(cgraph, ni);
-        if (!cand || cand->type != GGML_TYPE_F32 || cand->ne[1] != 1 || cand->ne[2] != 1 || cand->ne[3] != 1) {
+        if (!cand || cand->type != GGML_TYPE_F32 || !ggml_is_contiguous(cand) ||
+            cand->ne[1] != 1 || cand->ne[2] != 1 || cand->ne[3] != 1) {
             continue;
         }
+        std::vector<const ggml_tensor*> head_nodes;
         const ggml_tensor* act_out = nullptr;
         const ggml_tensor* jw = nullptr;
-        const ggml_tensor* jb = nullptr;
-        if (!ca_match_linear(cand, act_out, jw, jb)) continue;
+        CaBiasSpec jb;
+        if (!ca_match_linear(cand, act_out, jw, jb, &head_nodes)) continue;
         const ggml_tensor* add_n = nullptr;
-        if (!ca_match_unary(act_out, GGML_UNARY_OP_RELU, add_n)) continue;
-        add_n = ca_strip_reshape(add_n);
+        if (!ca_match_unary(act_out, GGML_UNARY_OP_RELU, add_n, &head_nodes)) continue;
+        add_n = ca_strip_identity_reshape(add_n, /*keep_ne0=*/true, &head_nodes);
         if (!add_n || add_n->op != GGML_OP_ADD || !add_n->src[0] || !add_n->src[1]) continue;
+        head_nodes.push_back(add_n);
+
         const ggml_tensor* a = add_n->src[0];
         const ggml_tensor* b = add_n->src[1];
+        std::vector<const ggml_tensor*> enc_rsh;
+        const ggml_tensor* a_s = ca_strip_identity_reshape(a, /*keep_ne0=*/true, &enc_rsh);
+        std::vector<const ggml_tensor*> b_rsh;
+        const ggml_tensor* b_s = ca_strip_identity_reshape(b, /*keep_ne0=*/true, &b_rsh);
         const ggml_tensor* enc_c = nullptr;
         const ggml_tensor* dec_c = nullptr;
-        if (ca_is_leaf(ca_strip_reshape(a)) && !ca_is_leaf(ca_strip_reshape(b))) {
-            enc_c = ca_strip_reshape(a);
+        if (ca_is_leaf(a_s) && !ca_is_leaf(b_s)) {
+            enc_c = a_s;
             dec_c = b;
-        } else if (ca_is_leaf(ca_strip_reshape(b)) && !ca_is_leaf(ca_strip_reshape(a))) {
-            enc_c = ca_strip_reshape(b);
+            head_nodes.insert(head_nodes.end(), enc_rsh.begin(), enc_rsh.end());
+        } else if (ca_is_leaf(b_s) && !ca_is_leaf(a_s)) {
+            enc_c = b_s;
             dec_c = a;
+            head_nodes.insert(head_nodes.end(), b_rsh.begin(), b_rsh.end());
         } else {
             continue;
         }
         const ggml_tensor* top = nullptr;
         const ggml_tensor* dpw = nullptr;
-        const ggml_tensor* dpb = nullptr;
-        if (!ca_match_linear(dec_c, top, dpw, dpb)) continue;
+        CaBiasSpec dpb;
+        if (!ca_match_linear(dec_c, top, dpw, dpb, &head_nodes)) continue;
         logits_out = cand;
         joint_w = jw;
         joint_b = jb;
@@ -13866,6 +14441,7 @@ bool try_execute_audio_rnnt_predictor_joint(BackendContext& ctx, ggml_cgraph* cg
         dec_proj_w = dpw;
         dec_proj_b = dpb;
         lstm_top = top;
+        matched_nodes = std::move(head_nodes);
         break;
     }
     if (!logits_out || !lstm_top) return false;
@@ -13875,56 +14451,83 @@ bool try_execute_audio_rnnt_predictor_joint(BackendContext& ctx, ggml_cgraph* cg
     if (D == 0 || (D % 16u) != 0 || V < 64u ||
         static_cast<uint32_t>(dec_proj_w->ne[1]) != D ||
         static_cast<uint32_t>(joint_w->ne[0]) != D ||
-        static_cast<uint32_t>(enc_frame->ne[0]) != D) {
+        enc_frame->type != GGML_TYPE_F32 || !ggml_is_contiguous(enc_frame) ||
+        static_cast<uint32_t>(enc_frame->ne[0]) != D ||
+        enc_frame->ne[1] != 1 || enc_frame->ne[2] != 1 || enc_frame->ne[3] != 1) {
         return false;
     }
 
     // Trace N LSTMCell layers backwards from lstm_top
     std::vector<MatchedRnntLstmLayer> rev_layers;
-    const ggml_tensor* cur = lstm_top;
+    const ggml_tensor* cur = ca_strip_identity_reshape(lstm_top, /*keep_ne0=*/true, &matched_nodes);
     while (cur && cur->op == GGML_OP_MUL && cur->src[0] && cur->src[1]) {
         MatchedRnntLstmLayer ly;
         ly.h_out = cur;
+        matched_nodes.push_back(cur);
         const ggml_tensor* o_sig = cur->src[0];
         const ggml_tensor* c_tanh = cur->src[1];
         const ggml_tensor* o_slice = nullptr;
         const ggml_tensor* c_out = nullptr;
-        if (!ca_match_unary(o_sig, GGML_UNARY_OP_SIGMOID, o_slice) ||
-            !ca_match_unary(c_tanh, GGML_UNARY_OP_TANH, c_out)) {
+        std::vector<const ggml_tensor*> un_nodes;
+        if (!ca_match_unary(o_sig, GGML_UNARY_OP_SIGMOID, o_slice, &un_nodes) ||
+            !ca_match_unary(c_tanh, GGML_UNARY_OP_TANH, c_out, &un_nodes)) {
+            un_nodes.clear();
             std::swap(o_sig, c_tanh);
-            if (!ca_match_unary(o_sig, GGML_UNARY_OP_SIGMOID, o_slice) ||
-                !ca_match_unary(c_tanh, GGML_UNARY_OP_TANH, c_out)) {
+            if (!ca_match_unary(o_sig, GGML_UNARY_OP_SIGMOID, o_slice, &un_nodes) ||
+                !ca_match_unary(c_tanh, GGML_UNARY_OP_TANH, c_out, &un_nodes)) {
                 break;
             }
         }
+        matched_nodes.insert(matched_nodes.end(), un_nodes.begin(), un_nodes.end());
         ly.c_out = c_out;
-        const ggml_tensor* c_add = ca_strip_reshape(c_out);
+        const ggml_tensor* c_add = ca_strip_identity_reshape(c_out, /*keep_ne0=*/true, &matched_nodes);
         if (!c_add || c_add->op != GGML_OP_ADD || !c_add->src[0] || !c_add->src[1]) return false;
-        const ggml_tensor* m0 = ca_strip_reshape(c_add->src[0]);
-        const ggml_tensor* m1 = ca_strip_reshape(c_add->src[1]);
+        matched_nodes.push_back(c_add);
+        const ggml_tensor* m0 = ca_strip_identity_reshape(c_add->src[0], /*keep_ne0=*/true, &matched_nodes);
+        const ggml_tensor* m1 = ca_strip_identity_reshape(c_add->src[1], /*keep_ne0=*/true, &matched_nodes);
         if (!m0 || m0->op != GGML_OP_MUL || !m1 || m1->op != GGML_OP_MUL) return false;
+        matched_nodes.push_back(m0);
+        matched_nodes.push_back(m1);
 
         // One MUL is (forget_gate * cell_in), the other is (input_gate * candidate_tanh)
-        auto match_fc = [&](const ggml_tensor* m, const ggml_tensor*& f_sl, const ggml_tensor*& c_in) -> bool {
+        auto match_fc = [&](const ggml_tensor* m, const ggml_tensor*& f_sl, const ggml_tensor*& c_in,
+                            std::vector<const ggml_tensor*>& out_nodes) -> bool {
+            out_nodes.clear();
             const ggml_tensor* s0 = m->src[0];
             const ggml_tensor* s1 = m->src[1];
-            if (ca_match_unary(s0, GGML_UNARY_OP_SIGMOID, f_sl) && ca_is_leaf(ca_strip_reshape(s1))) {
-                c_in = ca_strip_reshape(s1);
-                return true;
+            std::vector<const ggml_tensor*> tmp;
+            if (ca_match_unary(s0, GGML_UNARY_OP_SIGMOID, f_sl, &tmp)) {
+                const ggml_tensor* c1 = ca_strip_identity_reshape(s1, /*keep_ne0=*/true, &tmp);
+                if (ca_is_leaf(c1)) {
+                    c_in = c1;
+                    out_nodes = std::move(tmp);
+                    return true;
+                }
             }
-            if (ca_match_unary(s1, GGML_UNARY_OP_SIGMOID, f_sl) && ca_is_leaf(ca_strip_reshape(s0))) {
-                c_in = ca_strip_reshape(s0);
-                return true;
+            tmp.clear();
+            if (ca_match_unary(s1, GGML_UNARY_OP_SIGMOID, f_sl, &tmp)) {
+                const ggml_tensor* c0 = ca_strip_identity_reshape(s0, /*keep_ne0=*/true, &tmp);
+                if (ca_is_leaf(c0)) {
+                    c_in = c0;
+                    out_nodes = std::move(tmp);
+                    return true;
+                }
             }
             return false;
         };
-        auto match_ig = [&](const ggml_tensor* m, const ggml_tensor*& i_sl, const ggml_tensor*& g_sl) -> bool {
-            if (ca_match_unary(m->src[0], GGML_UNARY_OP_SIGMOID, i_sl) &&
-                ca_match_unary(m->src[1], GGML_UNARY_OP_TANH, g_sl)) {
+        auto match_ig = [&](const ggml_tensor* m, const ggml_tensor*& i_sl, const ggml_tensor*& g_sl,
+                            std::vector<const ggml_tensor*>& out_nodes) -> bool {
+            out_nodes.clear();
+            std::vector<const ggml_tensor*> tmp;
+            if (ca_match_unary(m->src[0], GGML_UNARY_OP_SIGMOID, i_sl, &tmp) &&
+                ca_match_unary(m->src[1], GGML_UNARY_OP_TANH, g_sl, &tmp)) {
+                out_nodes = std::move(tmp);
                 return true;
             }
-            if (ca_match_unary(m->src[1], GGML_UNARY_OP_SIGMOID, i_sl) &&
-                ca_match_unary(m->src[0], GGML_UNARY_OP_TANH, g_sl)) {
+            tmp.clear();
+            if (ca_match_unary(m->src[1], GGML_UNARY_OP_SIGMOID, i_sl, &tmp) &&
+                ca_match_unary(m->src[0], GGML_UNARY_OP_TANH, g_sl, &tmp)) {
+                out_nodes = std::move(tmp);
                 return true;
             }
             return false;
@@ -13932,54 +14535,91 @@ bool try_execute_audio_rnnt_predictor_joint(BackendContext& ctx, ggml_cgraph* cg
         const ggml_tensor* f_slice = nullptr;
         const ggml_tensor* i_slice = nullptr;
         const ggml_tensor* g_slice = nullptr;
-        if (match_fc(m0, f_slice, ly.c_in) && match_ig(m1, i_slice, g_slice)) {
-        } else if (match_fc(m1, f_slice, ly.c_in) && match_ig(m0, i_slice, g_slice)) {
+        std::vector<const ggml_tensor*> fc_nodes, ig_nodes;
+        if (match_fc(m0, f_slice, ly.c_in, fc_nodes) && match_ig(m1, i_slice, g_slice, ig_nodes)) {
+        } else if (match_fc(m1, f_slice, ly.c_in, fc_nodes) && match_ig(m0, i_slice, g_slice, ig_nodes)) {
         } else {
             return false;
         }
-        const ggml_tensor* gates = ca_strip_views(o_slice, true);
-        if (!gates || gates != ca_strip_views(f_slice, true) ||
-            gates != ca_strip_views(i_slice, true) || gates != ca_strip_views(g_slice, true) ||
+        matched_nodes.insert(matched_nodes.end(), fc_nodes.begin(), fc_nodes.end());
+        matched_nodes.insert(matched_nodes.end(), ig_nodes.begin(), ig_nodes.end());
+
+        // Validate gate slices: optional CONT -> VIEW(gates, D, 1, ..., offset)
+        auto match_gate_slice = [&](const ggml_tensor* sl, size_t exp_off,
+                                    const ggml_tensor*& out_gates) -> bool {
+            if (!sl) return false;
+            sl = ca_strip_identity_reshape(sl, /*keep_ne0=*/true, &matched_nodes);
+            if (sl && sl->op == GGML_OP_CONT && sl->src[0]) {
+                matched_nodes.push_back(sl);
+                sl = sl->src[0];
+            }
+            if (!sl || sl->op != GGML_OP_VIEW || !sl->view_src) return false;
+            if (sl->type != GGML_TYPE_F32 || !ggml_is_contiguous(sl) ||
+                sl->ne[0] != static_cast<int64_t>(D) || sl->ne[1] != 1 || sl->ne[2] != 1 || sl->ne[3] != 1 ||
+                sl->view_offs != exp_off) {
+                return false;
+            }
+            matched_nodes.push_back(sl);
+            out_gates = sl->view_src;
+            return true;
+        };
+        const size_t d_bytes = static_cast<size_t>(D) * sizeof(float);
+        const ggml_tensor* gi = nullptr;
+        const ggml_tensor* gf = nullptr;
+        const ggml_tensor* gg = nullptr;
+        const ggml_tensor* go = nullptr;
+        if (!match_gate_slice(i_slice, 0u, gi) ||
+            !match_gate_slice(f_slice, d_bytes, gf) ||
+            !match_gate_slice(g_slice, 2u * d_bytes, gg) ||
+            !match_gate_slice(o_slice, 3u * d_bytes, go)) {
+            return false;
+        }
+        const ggml_tensor* gates = ca_strip_identity_reshape(go, /*keep_ne0=*/true, &matched_nodes);
+        if (!gates || gates != ca_strip_identity_reshape(gi, true) ||
+            gates != ca_strip_identity_reshape(gf, true) ||
+            gates != ca_strip_identity_reshape(gg, true) ||
             gates->op != GGML_OP_ADD || !gates->src[0] || !gates->src[1]) {
             return false;
         }
-        // Check gate slice offsets match standard (i=0, f=D, g=2D, o=3D)
-        auto slice_off = [](const ggml_tensor* sl) -> size_t {
-            if (sl && sl->op == GGML_OP_CONT && sl->src[0]) sl = sl->src[0];
-            return (sl && sl->op == GGML_OP_VIEW) ? sl->view_offs : static_cast<size_t>(-1);
-        };
-        const size_t d_bytes = static_cast<size_t>(D) * sizeof(float);
-        if (slice_off(i_slice) != 0 || slice_off(f_slice) != d_bytes ||
-            slice_off(g_slice) != 2u * d_bytes || slice_off(o_slice) != 3u * d_bytes) {
-            return false;
-        }
+        matched_nodes.push_back(gates);
 
         const ggml_tensor* x0 = nullptr;
         const ggml_tensor* w0 = nullptr;
-        const ggml_tensor* b0 = nullptr;
+        CaBiasSpec b0;
         const ggml_tensor* x1 = nullptr;
         const ggml_tensor* w1 = nullptr;
-        const ggml_tensor* b1 = nullptr;
-        if (!ca_match_linear(gates->src[0], x0, w0, b0) || !ca_match_linear(gates->src[1], x1, w1, b1)) {
+        CaBiasSpec b1;
+        if (!ca_match_linear(gates->src[0], x0, w0, b0, &matched_nodes) ||
+            !ca_match_linear(gates->src[1], x1, w1, b1, &matched_nodes)) {
             return false;
         }
+        const ggml_tensor* x0_s = ca_strip_identity_reshape(x0, /*keep_ne0=*/true, &matched_nodes);
+        const ggml_tensor* x1_s = ca_strip_identity_reshape(x1, /*keep_ne0=*/true, &matched_nodes);
         // Leaf input is h_in (weight_hh); non-leaf input is x_prev (weight_ih)
         const ggml_tensor* prev_x = nullptr;
-        if (ca_is_leaf(x1) && !ca_is_leaf(x0)) {
-            ly.h_in = x1;
+        if (ca_is_leaf(x1_s) && !ca_is_leaf(x0_s)) {
+            ly.h_in = x1_s;
             ly.w_hh = w1;
             ly.b_hh = b1;
             ly.w_ih = w0;
             ly.b_ih = b0;
-            prev_x = x0;
-        } else if (ca_is_leaf(x0) && !ca_is_leaf(x1)) {
-            ly.h_in = x0;
+            prev_x = x0_s;
+        } else if (ca_is_leaf(x0_s) && !ca_is_leaf(x1_s)) {
+            ly.h_in = x0_s;
             ly.w_hh = w0;
             ly.b_hh = b0;
             ly.w_ih = w1;
             ly.b_ih = b1;
-            prev_x = x1;
+            prev_x = x1_s;
         } else {
+            return false;
+        }
+        if (ly.h_in->type != GGML_TYPE_F32 || !ggml_is_contiguous(ly.h_in) ||
+            ly.h_in->ne[0] != static_cast<int64_t>(D) || ly.h_in->ne[1] != 1 ||
+            ly.h_in->ne[2] != 1 || ly.h_in->ne[3] != 1 ||
+            ly.c_in->type != GGML_TYPE_F32 || !ggml_is_contiguous(ly.c_in) ||
+            ly.c_in->ne[0] != static_cast<int64_t>(D) || ly.c_in->ne[1] != 1 ||
+            ly.c_in->ne[2] != 1 || ly.c_in->ne[3] != 1) {
             return false;
         }
         if (ly.w_ih->ne[0] != static_cast<int64_t>(D) || ly.w_ih->ne[1] != static_cast<int64_t>(4u * D) ||
@@ -13987,45 +14627,100 @@ bool try_execute_audio_rnnt_predictor_joint(BackendContext& ctx, ggml_cgraph* cg
             return false;
         }
         rev_layers.push_back(ly);
-        cur = ca_strip_reshape(prev_x);
+        cur = ca_strip_identity_reshape(prev_x, /*keep_ne0=*/true, &matched_nodes);
     }
     if (rev_layers.empty() || !cur || cur->op != GGML_OP_GET_ROWS || !cur->src[0] || !cur->src[1]) {
         return false;
     }
+    matched_nodes.push_back(cur);
     const ggml_tensor* emb_w = cur->src[0];
-    const ggml_tensor* tok_id = ca_strip_reshape(cur->src[1]);
-    if (!ca_is_leaf(emb_w) || !ca_is_leaf(tok_id) || tok_id->type != GGML_TYPE_I32 ||
+    const ggml_tensor* tok_id = ca_strip_identity_reshape(cur->src[1], /*keep_ne0=*/true, &matched_nodes);
+    if (!ca_is_leaf(emb_w) || !ggml_is_contiguous(emb_w) ||
+        emb_w->ne[2] != 1 || emb_w->ne[3] != 1 ||
+        !ca_is_leaf(tok_id) || tok_id->type != GGML_TYPE_I32 ||
+        !ggml_is_contiguous(tok_id) ||
         ggml_nelements(tok_id) != 1 || emb_w->ne[0] != static_cast<int64_t>(D)) {
         return false;
     }
     std::vector<MatchedRnntLstmLayer> layers(rev_layers.rbegin(), rev_layers.rend());
 
+    // Strict whole-graph coverage & output completeness proof
+    std::vector<const ggml_tensor*> covered_outputs;
+    covered_outputs.push_back(logits_out);
+    covered_outputs.push_back(dec_cache_out);
+    for (const auto& ly : layers) {
+        covered_outputs.push_back(ly.h_out);
+        covered_outputs.push_back(ly.c_out);
+    }
+    std::vector<const ggml_tensor*> expected_leaves = {
+        emb_w, tok_id, enc_frame,
+        ca_root_view_tensor(dec_proj_w), dec_proj_b.root,
+        ca_root_view_tensor(joint_w), joint_b.root,
+    };
+    for (const auto& ly : layers) {
+        expected_leaves.push_back(ly.h_in);
+        expected_leaves.push_back(ly.c_in);
+        expected_leaves.push_back(ca_root_view_tensor(ly.w_ih));
+        expected_leaves.push_back(ly.b_ih.root);
+        expected_leaves.push_back(ca_root_view_tensor(ly.w_hh));
+        expected_leaves.push_back(ly.b_hh.root);
+    }
+    if (!ca_verify_graph_coverage(cgraph, covered_outputs, expected_leaves, &matched_nodes)) {
+        return false;
+    }
+
     BareRuntime* rt = ctx.dev_ctx ? ctx.dev_ctx->ensure_runtime() : nullptr;
     if (!rt) return false;
-    ggml_backend_buffer_t w_ggml_buf = joint_w->buffer;
+
+    const ggml_tensor* joint_w_root = ca_root_view_tensor(joint_w);
+    const ggml_tensor* dec_proj_w_root = ca_root_view_tensor(dec_proj_w);
+    if (!joint_w_root || !dec_proj_w_root) return false;
+    ggml_backend_buffer_t w_ggml_buf = joint_w_root->buffer;
     BufferContext* wbuf = find_buffer(w_ggml_buf);
     if (!wbuf || !wbuf->ion.valid()) return false;
-    if (dec_proj_w->buffer != w_ggml_buf) return false;
+    if (dec_proj_w_root->buffer != w_ggml_buf) return false;
     for (const auto& ly : layers) {
-        if (ly.w_ih->buffer != w_ggml_buf || ly.w_hh->buffer != w_ggml_buf) return false;
+        const ggml_tensor* wih_r = ca_root_view_tensor(ly.w_ih);
+        const ggml_tensor* whh_r = ca_root_view_tensor(ly.w_hh);
+        if (!wih_r || !whh_r || wih_r->buffer != w_ggml_buf || whh_r->buffer != w_ggml_buf) return false;
     }
+
+    // Static buffer admission gate + complete cache key & buffer dependency registration
+    std::vector<CaStaticTensorKey> static_keys;
+    std::vector<ggml_backend_buffer_t> tracked_bufs;
+    static_keys.reserve(layers.size() * 4u + 4u);
+    bool keys_ok = true;
+    keys_ok = keys_ok && ca_append_static_key(static_keys, tracked_bufs, joint_w, joint_w, false);
+    keys_ok = keys_ok && ca_append_static_bias_key(static_keys, tracked_bufs, joint_b, true);
+    keys_ok = keys_ok && ca_append_static_key(static_keys, tracked_bufs, dec_proj_w, dec_proj_w, false);
+    keys_ok = keys_ok && ca_append_static_bias_key(static_keys, tracked_bufs, dec_proj_b, true);
+    for (const auto& ly : layers) {
+        keys_ok = keys_ok && ca_append_static_key(static_keys, tracked_bufs, ly.w_ih, ly.w_ih, false);
+        keys_ok = keys_ok && ca_append_static_bias_key(static_keys, tracked_bufs, ly.b_ih, true);
+        keys_ok = keys_ok && ca_append_static_key(static_keys, tracked_bufs, ly.w_hh, ly.w_hh, false);
+        keys_ok = keys_ok && ca_append_static_bias_key(static_keys, tracked_bufs, ly.b_hh, true);
+    }
+    if (!keys_ok) return false;
 
     const uint32_t V_pad = align_up_u32(V, 16u);
     uint64_t pkey = 0x243f6a8885a308d3ULL;
+    pkey = ca_hash_static_keys(pkey, static_keys);
     pkey = mix_hash(pkey, wbuf->base_addr);
-    pkey = mix_hash(pkey, wbuf->offset_of(joint_w));
-    pkey = mix_hash(pkey, wbuf->offset_of(dec_proj_w));
     pkey = mix_hash(pkey, (static_cast<uint64_t>(D) << 32) | V_pad);
     pkey = mix_hash(pkey, layers.size());
     pkey = mix_hash(pkey, (static_cast<uint64_t>(rt->num_cores()) << 8) | rt->core_start());
-    for (const auto& ly : layers) {
-        pkey = mix_hash(pkey, wbuf->offset_of(ly.w_ih));
-        pkey = mix_hash(pkey, wbuf->offset_of(ly.w_hh));
-    }
 
     auto& extras = get_ca_extras_state(ctx);
     std::lock_guard<std::mutex> elk(extras.mu);
+    ca_evict_stale_plans_locked(rt, extras.pred_plans, extras.pred_lru);
     auto it = extras.pred_plans.find(pkey);
+    if (it != extras.pred_plans.end() && it->second.static_tensors != static_keys) {
+        rt->sync_if_inflight();
+        extras.pred_plans.erase(it);
+        extras.pred_lru.erase(std::remove(extras.pred_lru.begin(), extras.pred_lru.end(), pkey),
+                              extras.pred_lru.end());
+        it = extras.pred_plans.end();
+    }
     if (it == extras.pred_plans.end()) {
         if (extras.pred_plans.size() >= CaExtrasState::kMaxRnntPlans && !extras.pred_lru.empty()) {
             rt->sync_if_inflight();
@@ -14038,7 +14733,8 @@ bool try_execute_audio_rnnt_predictor_joint(BackendContext& ctx, ggml_cgraph* cg
         plan.V = V;
         plan.V_pad = V_pad;
         plan.n_layers = static_cast<uint32_t>(layers.size());
-        plan.tracked_buffers.push_back(w_ggml_buf);
+        plan.tracked_buffers = std::move(tracked_bufs);
+        plan.static_tensors = std::move(static_keys);
 
         std::vector<std::pair<const ggml_tensor*, uint32_t>> wreqs;
         for (const auto& ly : layers) {
@@ -14069,22 +14765,27 @@ bool try_execute_audio_rnnt_predictor_joint(BackendContext& ctx, ggml_cgraph* cg
         for (size_t il = 0; il < layers.size(); ++il) {
             std::vector<float> comb(4u * D, 0.0f);
             if (layers[il].b_ih) {
-                auto v = fetch_tensor_as_f32_flat(layers[il].b_ih);
-                for (size_t i = 0; i < comb.size() && i < v.size(); ++i) comb[i] += v[i];
+                std::vector<float> v;
+                if (!ca_pack_bias_f32(layers[il].b_ih, 4u * D, 4u * D, v)) return false;
+                for (size_t i = 0; i < comb.size(); ++i) comb[i] += v[i];
             }
             if (layers[il].b_hh) {
-                auto v = fetch_tensor_as_f32_flat(layers[il].b_hh);
-                for (size_t i = 0; i < comb.size() && i < v.size(); ++i) comb[i] += v[i];
+                std::vector<float> v;
+                if (!ca_pack_bias_f32(layers[il].b_hh, 4u * D, 4u * D, v)) return false;
+                for (size_t i = 0; i < comb.size(); ++i) comb[i] += v[i];
             }
             off_lstm_b[il] = stage_f32_vec(comb);
         }
         uint64_t off_dec_b = 0;
-        if (dec_proj_b) off_dec_b = stage_f32_vec(fetch_tensor_as_f32_flat(dec_proj_b));
+        if (dec_proj_b) {
+            std::vector<float> db;
+            if (!ca_pack_bias_f32(dec_proj_b, D, D, db)) return false;
+            off_dec_b = stage_f32_vec(db);
+        }
         uint64_t off_joint_b = 0;
         if (joint_b) {
-            auto jb = fetch_tensor_as_f32_flat(joint_b);
-            std::vector<float> jpad(V_pad, 0.0f);
-            std::memcpy(jpad.data(), jb.data(), std::min(jb.size(), jpad.size()) * sizeof(float));
+            std::vector<float> jpad;
+            if (!ca_pack_bias_f32(joint_b, V, V_pad, jpad)) return false;
             off_joint_b = stage_f32_vec(jpad);
         }
         plan.aux_ion = rt->alloc_ion(align_up_sz(static_cast<size_t>(std::max<uint64_t>(aux_cur, 4096ULL)), 4096u));
@@ -14202,7 +14903,7 @@ bool try_execute_audio_rnnt_predictor_joint(BackendContext& ctx, ggml_cgraph* cg
         }
 
         emit_p_lin(x_in_off, plan.off_dec_cache,
-                   find_whisper_mat(plan.wslab, wbuf, dec_proj_w), off_dec_b, dec_proj_b != nullptr);
+                   find_whisper_mat(plan.wslab, wbuf, dec_proj_w), off_dec_b, static_cast<bool>(dec_proj_b));
         {
             ResidualAddConfig ra;
             ra.M = 1u;
@@ -14230,7 +14931,7 @@ bool try_execute_audio_rnnt_predictor_joint(BackendContext& ctx, ggml_cgraph* cg
             emit_audio_act_4core(cmd, ac);
         }
         emit_p_lin(off_joint, plan.off_logits,
-                   find_whisper_mat(plan.wslab, wbuf, joint_w, V_pad), off_joint_b, joint_b != nullptr);
+                   find_whisper_mat(plan.wslab, wbuf, joint_w, V_pad), off_joint_b, static_cast<bool>(joint_b));
 
         cmd.finalize();
         plan.prog = detail::StaticProgram::upload(*rt, cmd, ctx.opt_mmap_ion);
