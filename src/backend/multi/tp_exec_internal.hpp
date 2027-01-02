@@ -243,6 +243,9 @@ struct TpDecodeHalfTpl {
     bool is_ffn = false;
     bool is_gdn = false;
     bool skip_ar = false;
+    bool keep_ar_in_l2 = false;
+    bool res_b_in_l2 = false;
+    bool kept_in_l2 = false;
     DenseLayerTemplate shape;
     uint32_t M = 0;
     uint32_t fa_n_streams = 0;

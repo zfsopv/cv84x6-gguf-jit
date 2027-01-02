@@ -237,13 +237,16 @@ struct Bf16MatMulConfig {
 Dq2MatMulTilingInfo plan_dq2_matmul_tiling(const Dq2MatMulConfig& cfg,
                                            uint32_t num_cores = kCoreNum);
 
-// Optional two-rank output exchange. Scratch is an unused M*N BF16
+// Optional N-rank (2-chip or 4-chip) output exchange. Scratch is an unused M*N BF16
 // block in the output tag. If the matmul cannot pipeline its stores,
 // emitted stays false and the caller performs the ordinary reduction.
 struct C2cProjection {
-    uint64_t scratch;
-    uint32_t sequence;
+    uint64_t scratch = 0;
+    uint32_t sequence = 0;
     bool emitted = false;
+    uint32_t n_ranks = 2u;   // 2 or 4
+    uint32_t rank = 0u;      // logical rank in [0, n_ranks)
+    bool is_cascade = false; // true for 4-chip Cascade (0<->1<->2<->3); false for Switch/Direct
 };
 
 // Emit a complete 1/2/4-core dq2 W4/W5/W6/W8 BF16 MatMul into an existing MultiCoreCmdBuffer

@@ -37,20 +37,25 @@ bool try_materialize_pending_logits(BufferContext* bctx, uint64_t base_off, void
 
     if (entry.kind == PendingLogitsKind::ReadyNormIon) {
         // Tensor reads are byte ranges, even for a deferred BF16 result.
+        // In multi-chip TP mode, Rank 0 owns the normalized hidden buffer in neuron_ion.
+        auto& norm_ctx = ctx.multi_sub_ctxs.empty() ? ctx : *ctx.multi_sub_ctxs[0];
+        if (&norm_ctx != &ctx && norm_ctx.dev_ctx && norm_ctx.dev_ctx->rt) {
+            norm_ctx.dev_ctx->rt->sync_if_inflight();
+        }
         const size_t elem_off = offset / sizeof(float);
         const size_t prefix = offset % sizeof(float);
         const size_t elem_cnt = (prefix + size + sizeof(float) - 1) / sizeof(float);
-        if (!aligned) ctx.host_f32_out.resize(elem_cnt);
-        auto* out = aligned ? static_cast<float*>(dst) : ctx.host_f32_out.data();
-        const auto* mapped = ctx.opt_mmap_ion ? static_cast<const uint8_t*>(ctx.neuron_ion.map()) : nullptr;
+        if (!aligned) norm_ctx.host_f32_out.resize(elem_cnt);
+        auto* out = aligned ? static_cast<float*>(dst) : norm_ctx.host_f32_out.data();
+        const auto* mapped = norm_ctx.opt_mmap_ion ? static_cast<const uint8_t*>(norm_ctx.neuron_ion.map()) : nullptr;
         const size_t bf_off = static_cast<size_t>(entry.norm_ion_off) + elem_off * sizeof(uint16_t);
         if (mapped) {
-            ctx.neuron_ion.invalidate(bf_off, elem_cnt * sizeof(uint16_t));
+            norm_ctx.neuron_ion.invalidate(bf_off, elem_cnt * sizeof(uint16_t));
             bf16_to_f32_vec(reinterpret_cast<const uint16_t*>(mapped + bf_off), out, elem_cnt);
         } else {
-            ctx.host_bf16_out.resize(elem_cnt);
-            ctx.neuron_ion.download(ctx.host_bf16_out.data(), elem_cnt * sizeof(uint16_t), bf_off);
-            bf16_to_f32_vec(ctx.host_bf16_out.data(), out, elem_cnt);
+            norm_ctx.host_bf16_out.resize(elem_cnt);
+            norm_ctx.neuron_ion.download(norm_ctx.host_bf16_out.data(), elem_cnt * sizeof(uint16_t), bf_off);
+            bf16_to_f32_vec(norm_ctx.host_bf16_out.data(), out, elem_cnt);
         }
         if (!aligned) std::memcpy(dst, reinterpret_cast<const uint8_t*>(out) + prefix, size);
         return true;

@@ -1185,6 +1185,27 @@ bool IsaEmulator::exec_gdma_op_impl(const DecodedGdma& cmd, void* lmem_ptr,
             return false;
         }
 
+        auto resolve_global = [&](uint8_t tag, uint64_t base_addr45, uint64_t byte_delta,
+                                  size_t bytes, bool is_write, uint8_t*& out_ptr) -> bool {
+            if (tag == 0u && base_addr45 >= kL2SramBaseAddr &&
+                base_addr45 < kL2SramBaseAddr + kL2SramSizeBytes) {
+                if (!l2_sram) {
+                    err = "DMA_tensor L2 SRAM access without L2 buffer";
+                    return false;
+                }
+                const uint64_t full_addr = base_addr45 + byte_delta;
+                if (full_addr < kL2SramBaseAddr ||
+                    (full_addr - kL2SramBaseAddr) > l2_sram->size() ||
+                    bytes > l2_sram->size() - (full_addr - kL2SramBaseAddr)) {
+                    err = "DMA_tensor L2 SRAM OOB";
+                    return false;
+                }
+                out_ptr = l2_sram->data() + (full_addr - kL2SramBaseAddr);
+                return true;
+            }
+            return resolve_ddr(tag, extract_offset(base_addr45) + byte_delta, bytes, is_write, out_ptr, err);
+        };
+
         std::vector<uint8_t> staging(dst_total * elem_b);
         if (fill_en) {
             for (size_t i = 0; i < dst_total; ++i) {
@@ -1213,7 +1234,7 @@ bool IsaEmulator::exec_gdma_op_impl(const DecodedGdma& cmd, void* lmem_ptr,
                                 const uint64_t eoff = static_cast<uint64_t>(n) * s_ns +
                                                       static_cast<uint64_t>(c) * s_cs +
                                                       static_cast<uint64_t>(h) * s_hs;
-                                if (!resolve_ddr(src_tag, src_off + eoff * elem_b, row_bytes, false, sp, err)) {
+                                if (!resolve_global(src_tag, src_addr, eoff * elem_b, row_bytes, false, sp)) {
                                     return false;
                                 }
                             }
@@ -1237,7 +1258,7 @@ bool IsaEmulator::exec_gdma_op_impl(const DecodedGdma& cmd, void* lmem_ptr,
                                                           static_cast<uint64_t>(c) * s_cs +
                                                           static_cast<uint64_t>(h) * s_hs +
                                                           static_cast<uint64_t>(w) * s_ws;
-                                    if (!resolve_ddr(src_tag, src_off + eoff * elem_b, elem_b, false, sp, err)) {
+                                    if (!resolve_global(src_tag, src_addr, eoff * elem_b, elem_b, false, sp)) {
                                         return false;
                                     }
                                 }
@@ -1273,7 +1294,7 @@ bool IsaEmulator::exec_gdma_op_impl(const DecodedGdma& cmd, void* lmem_ptr,
                             const uint64_t eoff = static_cast<uint64_t>(n) * d_ns +
                                                   static_cast<uint64_t>(c) * d_cs +
                                                   static_cast<uint64_t>(h) * d_hs;
-                            if (!resolve_ddr(dst_tag, dst_off + eoff * elem_b, row_bytes, true, dp, err)) {
+                            if (!resolve_global(dst_tag, dst_addr, eoff * elem_b, row_bytes, true, dp)) {
                                 return false;
                             }
                         }
@@ -1297,7 +1318,7 @@ bool IsaEmulator::exec_gdma_op_impl(const DecodedGdma& cmd, void* lmem_ptr,
                                                       static_cast<uint64_t>(c) * d_cs +
                                                       static_cast<uint64_t>(h) * d_hs +
                                                       static_cast<uint64_t>(w) * d_ws;
-                                if (!resolve_ddr(dst_tag, dst_off + eoff * elem_b, elem_b, true, dp, err)) {
+                                if (!resolve_global(dst_tag, dst_addr, eoff * elem_b, elem_b, true, dp)) {
                                     return false;
                                 }
                             }

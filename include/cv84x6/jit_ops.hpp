@@ -99,6 +99,10 @@ struct ResidualRmsNormConfig {
     PatchRole weight_role = PatchRole::Weight;
     uint32_t patch_slot_id = 0;
 
+    // When M == 1, route the single row to this core (default 0; set to kCoreNum-1
+    // to directly consume Core 3 L2-resident C2C AllReduce output without an extra barrier).
+    uint32_t single_row_core = 0;
+
     bool emit_end_barrier = true;
     uint16_t barrier_msg_id = 0x18;
 };
@@ -277,6 +281,9 @@ struct ResidualAddConfig {
     uint64_t offset_out_scale = 0;
     PatchRole out_scale_role = PatchRole::Weight;
     uint32_t out_scale_slot_id = 0;
+
+    // When < num_cores, run all columns on this single core (e.g. Core 3 consuming L2-resident C2C output).
+    uint32_t single_core_id = UINT32_MAX;
 
     bool emit_end_barrier = true;
     uint16_t barrier_msg_id = 0x18;

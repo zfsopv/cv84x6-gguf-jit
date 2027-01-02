@@ -123,12 +123,23 @@ void build_tp_moe_prefill_rank_plan(TpMoeExecContext& exec,
                                               pl.neuron_layout.proj_tmp, pl.neuron_layout.proj_tmp,
                                               ar_elems_plan, msg, c2c_seq, /*skip_start_barrier=*/true);
             }
-            emit_transformer_attn_and_resnorm_4core(acmd, tcfg, msg);
+            const bool overlap_attn_c2c =
+                !ffn_only && !env_flag("CV84X6_NO_C2C_PINGPONG") &&
+                (n_ranks == 2u || n_ranks == 4u) && (st.rt->num_cores() == kCoreNum);
+            C2cProjection attn_ex{pl.neuron_layout.norm, c2c_seq, false,
+                                  static_cast<uint32_t>(n_ranks), static_cast<uint32_t>(r),
+                                  group.c2c_status().topology_kind == C2cTopologyKind::QuadCascade};
+            emit_transformer_attn_and_resnorm_4core(acmd, tcfg, msg,
+                                                    overlap_attn_c2c ? &attn_ex : nullptr);
             if (!ffn_only) {
-                emit_c2c_allreduce_bf16_nchip(acmd, n_ranks, static_cast<uint32_t>(r),
-                                              group.c2c_status().topology_kind, kTagActNeuron,
-                                              pl.neuron_layout.proj_tmp, pl.neuron_layout.proj_tmp,
-                                              ar_elems_plan, msg, c2c_seq, /*skip_start_barrier=*/true);
+                if (attn_ex.emitted) {
+                    c2c_seq = attn_ex.sequence;
+                } else {
+                    emit_c2c_allreduce_bf16_nchip(acmd, n_ranks, static_cast<uint32_t>(r),
+                                                  group.c2c_status().topology_kind, kTagActNeuron,
+                                                  pl.neuron_layout.proj_tmp, pl.neuron_layout.proj_tmp,
+                                                  ar_elems_plan, msg, c2c_seq, /*skip_start_barrier=*/true);
+                }
                 // C2C_AR ended with a full 8-engine barrier; reset msg to 0x18 so post-AR
                 // barriers (ResNorm / Router / SharedExp) never collide with C2C IDs 0x2A..0x2F.
                 msg = 0x18;
