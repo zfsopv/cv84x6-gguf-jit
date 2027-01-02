@@ -132,7 +132,7 @@
 | 55 | [**Stable Diffusion 1.5**](#model-sd-15) | Diffusion T2I | `sd.cpp` | CLIP + 2D UNet + VAE | ~0.9B | `F16` (`1.99 GiB`) | [HF](https://huggingface.co/second-state/stable-diffusion-v1-5-GGUF) | SoC / 切核 |
 | 56 | [**Z-Image-Turbo**](#model-z-image-turbo) | Diffusion T2I | `sd.cpp` | 6B DiT + Qwen3-4B + AE | 6B+ | `Q4_K_M` (`6.23 GiB` 合计) | [HF: DiT](https://huggingface.co/unsloth/Z-Image-Turbo-GGUF) · [HF: TE](https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF) · [HF: VAE](https://huggingface.co/black-forest-labs/FLUX.1-schnell) | SoC / 切核 |
 | 57 | [**MiniMax-H3-Image**](#model-minimax-h3-image) | Diffusion T2I | `sd.cpp` | 50L DiT + 32B TE + 24L VAE | 50L+ | `UD-Q4_K_XL` (`30.74 GiB` 合计) | [HF: DiT](https://huggingface.co/unsloth/MiniMax-H3-Image-GGUF) · [HF: TE](https://huggingface.co/unsloth/MiniMax-H3-GGUF) · [HF: VAE](https://huggingface.co/Comfy-Org/MiniMax-H3-Image) | SoC 冷/热/32G / 切核 |
-| 58 | [**MiniMax-H3 (T2VA)**](#model-minimax-h3-t2va) | Diffusion T2VA | `sd.cpp` | 50L FL2VA + 36L/Audio VAE | 50L+ | `Q4_K` (`33.07 GiB` 合计) | [HF](https://huggingface.co/unsloth/MiniMax-H3-GGUF) | SoC 冷/热/32G / 切核 |
+| 58 | [**MiniMax-H3 (T2VA)**](#model-minimax-h3-t2va) | Diffusion T2VA | `sd.cpp` | 50L FL2VA + 36L/Audio VAE | 50L+ | `Q4_K` (`33.02 GiB` 合计) | [HF](https://huggingface.co/unsloth/MiniMax-H3-GGUF) | SoC 20步热/冷/32G / 864×480 56f / 切核 |
 | 59 | [**Qwen-Image-2.1-Turbo**](#model-qwen-image-21-turbo) | Diffusion T2I / Edit / RGBA | `sd.cpp` | Prefix-DiT + Qwen3-VL-8B + 16×RGBA VAE | 7.1B+ | `Q4_K_M` (`10.30 GiB` 合计) | [HF: DiT](https://huggingface.co/unsloth/Qwen-Image-2.1-Turbo-GGUF) · [HF: TE](https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct-GGUF) · [HF: VAE](https://huggingface.co/Comfy-Org/Qwen-Image-2.1) | SoC 32G热/16G冷 / Edit / RGBA / 切核 |
 | 60 | [**FLUX.3 Image Klein**](#model-flux3-image-klein) | Diffusion T2I / Edit | `sd.cpp` | Flow-Map DiT + Qwen3-VL-4B + FLUX.2 VAE | 6B+ | `Q4_K_M` (`6.06 GiB` 合计) | [HF: DiT](https://huggingface.co/unsloth/flux-3-image-klein-GGUF) · [HF: TE](https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct-GGUF) · [HF: VAE](https://huggingface.co/Comfy-Org/flux2-dev) | SoC 16G全常驻 / Edit / 切核 |
 | 61 | [**Wan2.2-TI2V-5B**](#model-wan22-ti2v-5b) | Diffusion T2V / I2V | `sd.cpp` | 5B 3D DiT + UMT5-XXL (T5 RelBias) + 3D VAE | 5B+ | `Q4_K_M` (`7.91 GiB` 合计) | [HF: DiT/VAE](https://huggingface.co/QuantStack/Wan2.2-TI2V-5B-GGUF) · [HF: UMT5](https://huggingface.co/city96/umt5-xxl-encoder-gguf) | SoC 32G常驻/16G offload / T2V / I2V / 切核 |
@@ -1521,28 +1521,35 @@
 <a id="model-minimax-h3-t2va"></a>
 ### 6.4 MiniMax-H3（T2VA 音视频联合生成）
 
-- **规格与来源**：50L FL2VA DiT + 50L Qwen3-VL-32B TE + 36L Video VAE + BigVGAN Audio VAE，四文件合计 **`33.07 GiB`**；`512×288` 22 帧 @ `24 fps` + `32 kHz` 立体声，8 步 Euler；`--offload-to-cpu` 峰值 ION `17.30 GiB`，64GB 全常驻 `40.46 GiB`（退出 `post_ion=0 B`）；来源：[HF](https://huggingface.co/unsloth/MiniMax-H3-GGUF)。
+- **规格与来源**：50L FL2VA DiT（`10.64 GiB`）+ 50L Qwen3-VL-32B TE（`16.97 GiB`）+ 36L Video VAE（`4.85 GiB`）+ BigVGAN Audio VAE（`0.56 GiB`），四文件合计 **`33.02 GiB`**；来源：[HF](https://huggingface.co/unsloth/MiniMax-H3-GGUF)。
+- **步数口径说明**：原版 `MiniMax-H3`（无蒸馏/加速 LoRA）行业与上游默认基线为 **20 步 Euler（`CFG=1.0`，`video_sigma_shift=12.0`）**，对应 `stable-diffusion.cpp` 官方模板 `minimax-h3-text-to-av.dgl`（默认完整规格 `864×480`、56 帧 @ `24 fps` + `32 kHz` 立体声、20 步）；4–8 步仅适用于配套蒸馏/加速分支（如 `HyperFlow H3 Flash` 4/6/8 步、`Pika H3 Flex` 6 步、`pi-H3` 4 步）。下表**条件 A** 为基于 `PR #180`（`25f1c006`）+ 未修改上游 `stable-diffusion.cpp`（`96eeca1`）的 **20 步全链路实硅基线**；**条件 B / C** 保留 `PR #71` / `PR #76` 历史 **8 步快速验证**演进与切核对照。
+- **内存部署口径**：`--offload-to-cpu --vae-tiling` 峰值 NPU ION 仅 **`17.30 GiB`**（`512×288` 22 帧）/ **`18.02 GiB`**（`864×480` 56 帧 + `--temporal-tiling`），均 `< 24 GiB`（32GB 机型可直跑官方完整 `864×480` 56 帧 20 步）；**64GB 原厂零改分区**（`26 GiB NPU + 8 GiB VPP` ION + `27.7 GiB` OS RAM）启用 `--params-backend te=cpu` 将 DiT 与双 VAE 常驻 ION、50L TE 常驻 RAM，可免改分区实现零读盘真热启（峰值 ION `31.51 GiB` / RSS `20.77 GiB`，退出 `post_ion=0 B`）；定制 `50G ION` 4 组件全放 ION 峰值 ION 为 `40.46 GiB`。
 
-#### 条件 A：单芯 SoC 4 核 — `sd-cli` 冷启动 + `--offload-to-cpu`（最多 5 条）
-| 版本 | 配置 | TE (s) | FL2VA 单步 (s/it) | Video VAE (s) | Audio VAE (s) | DGL E2E (s) | 冷启动 E2E (s) | 精度 / 投毒 |
-|---|---|---:|---:|---:|---:|---:|---:|---|
-| PR #71 | 首版（Audio 走 CPU） | 64.22 | 4.16 (`19.2×`) | 15.10 (`19.5×`) | 66.02 | — | 216.72 (`4.38×`) | 22f `Cos 0.9937`, `RMS 0.2574`, 投毒 PASS |
-| PR #76 | **全 4c NPU + 块融合** | — | **3.65** (`-11.6%`) | **12.41–12.81** (`-21.9%`) | **1.30–1.33** (**`51.3×`**) | **103.4–118.8** | **145.40** | 22f `Cos 0.9933`, Audio `0.9987`, 投毒 PASS |
+#### 条件 A：单芯 SoC 4 核 — 原版 20 步官方基线（`CFG=1.0`, Euler, `--attn-type flash`，最多 5 条）
+| 版本 | 模式与规格 | TE (s) | FL2VA DiT 20 步 (s) | DiT 稳态 (s/it) | Video VAE (s) | Audio VAE (s) | DGL E2E (s) | 峰值 ION / RSS | 校验与备注 |
+|---|---|---:|---:|---:|---:|---:|---:|---|---|
+| PR #180 | **64GB 原厂零改分区 `sd-server` 真热启** (`512×288`, `22f`, `--params-backend te=cpu`, 换新 prompt R1/R2) | **7.99–11.27** *(含 7.23–7.41s stage)* | **73.63–73.94** | **3.50–3.82** *(均值 3.66)* | **10.43–10.45** *(6t)* | **1.33–1.34** | **93.48–97.05** *(wall 93.78–97.25)* | `31.51 GiB` / `20.77 GiB` | `0 NaN / 0 OOM`；与 32GB `sd-cli` 同 seed (`43`) **`MaxDiff=0`** |
+| PR #180 | **32GB 等效 `sd-cli` 冷启动** (`512×288`, `22f`, `--offload-to-cpu --vae-tiling`, 含冷读 33.02 GiB) | 156.84 *(冷读 145.38s)* | 169.61 *(冷读 83.93s + 20步 ~79.0s)* | **3.55–3.80** *(s10–20)* | 12.83 *(6t)* | 1.98 | **344.94** *(扣冷读 ~115.6s)* | **`17.30 GiB`** (`< 24G`) / `17.21 GiB` | `0 NaN / 0 OOM`；22f + 58,666 音频采样与 64GB 热启 **`MaxDiff=0`** |
+| PR #180 | **官方模板完整规格 `sd-cli`** (`864×480`, `56f @ 24fps`, `--offload-to-cpu --vae-tiling --temporal-tiling`) | 157.29 *(冷读 145.35s)* | **2,013.73** *(s1 213.42s + s2–20 1,800.3s)* | **94.63–94.87** *(均值 94.75, 零降频)* | **41.28** *(30t, 3×5×2)* | **2.13** | **2,217.85** *(wall `37.0m`, 扣冷读 `33.1m`)* | **`18.02 GiB`** (`< 24G`) / `17.27 GiB` | `0 NaN / 0 OOM`；`56f` 无黑帧、`32kHz` 立体声 `RMS 0.0349`（32GB 可直跑） |
 
-#### 条件 B：单芯 SoC 4 核 — `sd-server` 真热启动（64GB 全常驻 vs 32GB 模拟，换新 prompt 实算 50L TE，最多 5 条）
-| 版本 | 内存配置 | TE (s) | FL2VA DiT (s) | DiT 单步 (s/it) | Video VAE (s) | Audio VAE (s) | 热启动 E2E (s) | HTTP wall (s) | 峰值 ION / RSS | 备注 |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---|---|
-| PR #76 | **64GB 全常驻** (`50G ION`) | **0.220** | **27.71** | 3.38–3.53 | **7.82** (6t) | **0.915** | **36.70–37.23** | 37.25–37.76 | `40.46G / 404M` | 较 32GB 快 **`4.9×`**, `0 NaN` |
-| PR #76 | **32GB 模拟** (`24G+1G RAM+eMMC`) | — | — | 同 64GB | — | — | 180.40–181.24 | 181.08–181.57 | `oom_kill=0` | eMMC 重读 `~141.5 s` (78%) |
+> **部署注记**：在 64GB 原厂 `33.5 GiB` 可用 ION 布局下，若不加 `--params-backend te=cpu` 直接将四组件全放 ION，会在第 3 阶段 Video VAE 分配 `1,066 MB` 权重时触发 ION OOM；若仅设 `--max-vram` 则次轮可能触发 `sd.cpp` 将部分 DiT 权重回迁至 RAM 导致画面退化。采用 `--params-backend te=cpu --conditioning-cache-size 0 --vae-tiling --attn-type flash` 固定 DiT 与双 VAE 常驻 ION、50L TE 常驻 RAM 后，连续多轮换新 Prompt 均稳定正常且与 `--offload-to-cpu` 输出逐像素/逐采样完全一致。
 
-#### 条件 C：`1/2/4-Core` 动态切核（`512×288` 22 帧，最多 5 条）
+#### 条件 B：单芯 SoC 4 核 — 历史 8 步快速验证与演进对照（`512×288`, `22 帧`, **8 步快速验证口径**，非原版 20 步默认，最多 5 条）
+| 版本 | 模式与内存配置 | TE (s) | FL2VA DiT 8 步 (s) | DiT 单步 (s/it) | Video VAE (s) | Audio VAE (s) | E2E (s) | 峰值 ION / RSS | 精度 / 演进备注 |
+|---|---|---:|---:|---:|---:|---:|---:|---|---|
+| PR #71 | `sd-cli` 冷启动（首版，Audio 走 CPU） | 64.22 | — | 4.16 (`19.2×`) | 15.10 (`19.5×`) | 66.02 | 216.72 (`4.38×`) | `17.30 GiB` | 22f vs CPU `Cos 0.9937`, `RMS 0.2574`, 投毒 PASS |
+| PR #76 | `sd-cli` 冷启动（全 4c NPU + 块融合） | — | — | **3.65** (`-11.6%`) | **12.41–12.81** (`-21.9%`) | **1.30–1.33** (**`51.3×`**) | **145.40** *(DGL 103.4–118.8)* | `17.30 GiB` | 22f vs CPU `Cos 0.9933`, Audio `0.9987`, 投毒 PASS |
+| PR #76 | `sd-server` **64GB 全常驻** (`定制 50G ION`, 8 步) | **0.220** | **27.71** | 3.38–3.53 | **7.82** (6t) | **0.915** | **36.70–37.23** *(wall 37.25–37.76)* | `40.46G / 404M` | 定制 `50G ION` 8 步快速口径；较 32GB 快 **`4.9×`**, `0 NaN` |
+| PR #76 | `sd-server` **32GB 模拟** (`24G+1G RAM+eMMC`, 8 步) | — | — | 同 64GB | — | — | 180.40–181.24 *(wall 181.08–181.57)* | `oom_kill=0` | eMMC 重读 `~141.5 s` (78%) |
+
+#### 条件 C：`1/2/4-Core` 动态切核（`512×288` 22 帧，8 步切核基准，最多 5 条）
 | 版本 | 阶段 / 指标 | 1 核 | 2 核 | 4 核 | 4c/1c | 稳定性 |
 |---|---|---:|---:|---:|---:|---|
 | PR #71 | 首版 DiT 单步 (`s/it`) | 11.17 | 6.05 | 4.16 | `2.69×` | `0 OOM, post_ion=0 B` |
 | PR #76 | FL2VA DiT 单步 (`s/it`) | 10.90 | 5.84 | **3.65** | **`3.00×`** | `0 OOM, 0 NaN` |
 | PR #76 | 36L Video VAE (`s`) | 30.24 | 17.13 | **12.41–12.81** | **`3.39×`** (稳态) | `0 OOM, 0 NaN` |
 | PR #76 | Audio VAE (`s`) | 1.46 | 1.37 | **1.30–1.33** | `1.12×` | 4c 全 NPU |
-| PR #76 | DGL E2E（不含 TE 冷读盘，`s`） | 176.66 | 126.48 | **103.4–118.8** | `1.60×` | `post_ion=0 B` |
+| PR #76 | DGL E2E（8 步，不含 TE 冷读盘，`s`） | 176.66 | 126.48 | **103.4–118.8** | `1.60×` | `post_ion=0 B` |
 
 ---
 
@@ -1882,18 +1889,26 @@ llama-mtmd-cli -m Qwen3-ASR-1.7B-Q8_0.gguf --mmproj mmproj-Qwen3-ASR-1.7B-Q8_0.g
 python3 tools/convert_campplus_to_gguf.py --input campplus_cn_common.bin --output campplus_cn_common-F16.gguf --outtype f16
 
 # 5. Diffusion 文生图与联合音视频（stable-diffusion.cpp，ViT VAE 强烈建议加 --attn-type flash）
-# 5a. 默认 26–30 GiB ION 单次冷启动（32GB 低 RAM 设备请追加 --mmap 避免 OOM）
+# 5a. 默认 26–30 GiB ION 单次冷启动（32GB 低 RAM 设备请追加 --mmap 避免 OOM；MiniMax-H3 原版默认 20 步）
 sd-cli --diffusion-model minimax_h3_image_pruned-UD-Q4_K_XL.gguf --llm qwen3vl_32b_minimax_h3-Q4_K_M.gguf \
   --vae minimax_h3_image_vae_fp16.safetensors -W 1024 -H 1024 --steps 6 --seed 42 \
   --offload-to-cpu --mmap --vae-tiling --attn-type flash -p "a silver tabby kitten holding a sign that says sd.cpp" -o out.png
 sd-cli -M vid_gen --diffusion-model minimax_h3_fl2va_pruned-Q4_K.gguf --llm qwen3vl_32b_minimax_h3-Q4_K_M.gguf \
   --vae minimax_h3_video_vae_fp16.safetensors --audio-vae minimax_h3_audio_vae_fp32.safetensors \
-  -W 512 -H 288 --video-frames 22 --fps 24 --steps 8 --seed 42 \
+  -W 512 -H 288 --video-frames 22 --fps 24 --cfg-scale 1.0 --sampling-method euler --scheduler discrete --steps 20 --seed 43 \
   --offload-to-cpu --mmap --vae-tiling --attn-type flash -p "a silver tabby cat surfing an ocean wave" -o out.avi
+# 官方模板完整规格（864×480, 56 帧 @ 24 fps, 20 步, 峰值 NPU ION 18.02 GiB, 32GB 机型可直跑；追加 --temporal-tiling）
+sd-cli -M vid_gen --diffusion-model minimax_h3_fl2va_pruned-Q4_K.gguf --llm qwen3vl_32b_minimax_h3-Q4_K_M.gguf \
+  --vae minimax_h3_video_vae_fp16.safetensors --audio-vae minimax_h3_audio_vae_fp32.safetensors \
+  -W 864 -H 480 --video-frames 56 --fps 24 --cfg-scale 1.0 --sampling-method euler --scheduler discrete --steps 20 --seed 43 \
+  --offload-to-cpu --mmap --vae-tiling --temporal-tiling --attn-type flash -p "a silver tabby cat surfing an ocean wave" -o out_864x480.avi
 
-# 5b. 64GB EVB（50 GiB ION）全常驻 sd-server 真热启动（关闭 --offload-to-cpu，512² ~8s / 1024² ~24s / T2VA ~37s）
+# 5b. 64GB EVB 常驻 sd-server 真热启动（Image 512² ~8s / 1024² ~24s；T2VA 原厂零改分区 --params-backend te=cpu 20 步 ~93–97s）
 sd-server --diffusion-model minimax_h3_image_pruned-UD-Q4_K_XL.gguf --llm qwen3vl_32b_minimax_h3-Q4_K_M.gguf \
   --vae minimax_h3_image_vae_fp16.safetensors --vae-tiling --attn-type flash --conditioning-cache-size 0 --listen-port 18085
+sd-server --diffusion-model minimax_h3_fl2va_pruned-Q4_K.gguf --llm qwen3vl_32b_minimax_h3-Q4_K_M.gguf \
+  --vae minimax_h3_video_vae_fp16.safetensors --audio-vae minimax_h3_audio_vae_fp32.safetensors \
+  --params-backend te=cpu --vae-tiling --attn-type flash --conditioning-cache-size 0 --listen-port 18090
 
 # 5c. Qwen-Image-2.1-Turbo（32GB 单芯全常驻热启 512² ~17.7s；16GB 机型追加 --offload-to-cpu 仅 4.91 GiB ION）
 sd-server --diffusion-model qwen-image-2.1-turbo-Q4_K_M.gguf --llm Qwen3VL-8B-Instruct-Q4_K_M.gguf \
