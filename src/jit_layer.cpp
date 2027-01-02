@@ -208,17 +208,21 @@ static void emit_layer_inputs(MultiCoreCmdBuffer& cmd, const TransformerLayerCon
         rrn.hidden = cfg.hidden_size;
         rrn.eps = cfg.rms_eps;
         rrn.tag_a = kTagActNeuron;
-        rrn.tag_b = kTagActNeuron;
+        const bool b_l2 = cfg.input_res_b_in_l2 && !cfg.has_prev_ffn_post_norm;
+        rrn.tag_b = b_l2 ? 0u : kTagActNeuron;
         rrn.tag_weight = kTagLayerWeights;
         rrn.tag_hidden_out = kTagActNeuron;
         rrn.tag_norm_out = kTagActNeuron;
         rrn.offset_a = cfg.neuron.hidden;
-        rrn.offset_b = cfg.neuron.proj_tmp;
+        rrn.offset_b = b_l2 ? kL2SramBaseAddr : cfg.neuron.proj_tmp;
         rrn.offset_weight = cfg.weights.attn_norm_w;
         rrn.offset_hidden_out = cfg.neuron.hidden;
         rrn.offset_norm_out = cfg.neuron.norm;
         rrn.weight_role = PatchRole::Weight;
         rrn.patch_slot_id = kSlotAttnNormW;
+        if (b_l2 && cfg.M == 1u) {
+            rrn.single_row_core = kCoreNum - 1u;
+        }
         rrn.emit_end_barrier = true;
         rrn.barrier_msg_id = next_msg();
         emit_residual_rmsnorm_4core(cmd, rrn);
@@ -761,17 +765,21 @@ static void emit_layer_output(MultiCoreCmdBuffer& cmd, const TransformerLayerCon
         rrn.hidden = cfg.hidden_size;
         rrn.eps = cfg.rms_eps;
         rrn.tag_a = kTagActNeuron;
-        rrn.tag_b = kTagActNeuron;
+        const bool b_l2 = cfg.ffn_res_b_in_l2 && !cfg.has_attn_post_norm;
+        rrn.tag_b = b_l2 ? 0u : kTagActNeuron;
         rrn.tag_weight = kTagLayerWeights;
         rrn.tag_hidden_out = kTagActNeuron;
         rrn.tag_norm_out = kTagActNeuron;
         rrn.offset_a = cfg.neuron.hidden;
-        rrn.offset_b = cfg.neuron.proj_tmp;
+        rrn.offset_b = b_l2 ? kL2SramBaseAddr : cfg.neuron.proj_tmp;
         rrn.offset_weight = cfg.weights.ffn_norm_w;
         rrn.offset_hidden_out = cfg.neuron.hidden;
         rrn.offset_norm_out = cfg.neuron.norm;
         rrn.weight_role = PatchRole::Weight;
         rrn.patch_slot_id = kSlotFfnNormW;
+        if (b_l2 && cfg.M == 1u) {
+            rrn.single_row_core = kCoreNum - 1u;
+        }
         rrn.emit_end_barrier = true;
         rrn.barrier_msg_id = next_msg();
         emit_residual_rmsnorm_4core(cmd, rrn);
@@ -873,17 +881,21 @@ void emit_transformer_ffn_4core(MultiCoreCmdBuffer& cmd,
         rrn.hidden = cfg.hidden_size;
         rrn.eps = cfg.rms_eps;
         rrn.tag_a = kTagActNeuron;
-        rrn.tag_b = kTagActNeuron;
+        const bool b_l2 = cfg.ffn_res_b_in_l2 && !cfg.has_attn_post_norm;
+        rrn.tag_b = b_l2 ? 0u : kTagActNeuron;
         rrn.tag_weight = kTagLayerWeights;
         rrn.tag_hidden_out = kTagActNeuron;
         rrn.tag_norm_out = kTagActNeuron;
         rrn.offset_a = cfg.neuron.hidden;
-        rrn.offset_b = cfg.neuron.proj_tmp;
+        rrn.offset_b = b_l2 ? kL2SramBaseAddr : cfg.neuron.proj_tmp;
         rrn.offset_weight = cfg.weights.ffn_norm_w;
         rrn.offset_hidden_out = cfg.neuron.hidden;
         rrn.offset_norm_out = cfg.neuron.norm;
         rrn.weight_role = PatchRole::Weight;
         rrn.patch_slot_id = kSlotFfnNormW;
+        if (b_l2 && cfg.M == 1u) {
+            rrn.single_row_core = kCoreNum - 1u;
+        }
         rrn.emit_end_barrier = true;
         rrn.barrier_msg_id = next_msg();
         emit_residual_rmsnorm_4core(cmd, rrn);
@@ -1261,16 +1273,20 @@ void emit_output_head_4core(MultiCoreCmdBuffer& cmd, const OutputHeadConfig& cfg
         rrn.hidden = cfg.hidden_size;
         rrn.eps = cfg.rms_eps;
         rrn.tag_a = cfg.tag_input;
-        rrn.tag_b = cfg.tag_input;
+        const bool b_l2 = cfg.res_b_in_l2 && !cfg.has_prev_ffn_post_norm;
+        rrn.tag_b = b_l2 ? 0u : cfg.tag_input;
         rrn.tag_weight = cfg.tag_head_weights;
         rrn.tag_hidden_out = cfg.tag_input;
         rrn.tag_norm_out = cfg.tag_norm_tmp;
         rrn.offset_a = cfg.offset_input;
-        rrn.offset_b = cfg.offset_res_b;
+        rrn.offset_b = b_l2 ? kL2SramBaseAddr : cfg.offset_res_b;
         rrn.offset_weight = cfg.offset_output_norm_w;
         rrn.offset_hidden_out = cfg.offset_input;
         rrn.offset_norm_out = cfg.offset_norm_tmp;
         rrn.weight_role = PatchRole::None;
+        if (b_l2 && cfg.M == 1u) {
+            rrn.single_row_core = kCoreNum - 1u;
+        }
         rrn.emit_end_barrier = true;
         rrn.barrier_msg_id = next_msg();
         emit_residual_rmsnorm_4core(cmd, rrn);

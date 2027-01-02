@@ -226,27 +226,34 @@ void build_tp_moe_decode_rank_plan(TpMoeExecContext& exec,
             } else {
                 tcfg.skip_post_attn_res_norm = true;
                 emit_transformer_attn_and_resnorm_4core(cmd, tcfg, msg);
+                bool attn_kept_l2 = false;
                 emit_c2c_allreduce_bf16_nchip(cmd, n_ranks, static_cast<uint32_t>(r),
                                               group.c2c_status().topology_kind, kTagActNeuron,
                                               pl.neuron_layout.proj_tmp,
                                               pl.neuron_layout.proj_tmp,
                                               ar_elems, msg, c2c_seq,
-                                              /*skip_start_barrier=*/true);
+                                              /*skip_start_barrier=*/true,
+                                              /*keep_in_l2=*/(ar_elems <= 8192u),
+                                              &attn_kept_l2,
+                                              /*keep_in_l2_sync_all_gdma=*/(g.M > 1u));
 
                 ResidualRmsNormConfig rrn;
                 rrn.M = g.M;
                 rrn.hidden = rg.hidden_size;
                 rrn.eps = rg.layers[i].ffn_norm_eps;
                 rrn.tag_a = kTagActNeuron;
-                rrn.tag_b = kTagActNeuron;
+                rrn.tag_b = attn_kept_l2 ? 0u : kTagActNeuron;
                 rrn.tag_weight = kTagLayerWeights;
                 rrn.tag_hidden_out = kTagActNeuron;
                 rrn.tag_norm_out = kTagActNeuron;
                 rrn.offset_a = pl.neuron_layout.hidden;
-                rrn.offset_b = pl.neuron_layout.proj_tmp;
+                rrn.offset_b = attn_kept_l2 ? kL2SramBaseAddr : pl.neuron_layout.proj_tmp;
                 rrn.offset_weight = st.wbuf->offset_of(rg.layers[i].ffn_norm_w);
                 rrn.offset_hidden_out = pl.neuron_layout.hidden;
                 rrn.offset_norm_out = pl.neuron_layout.norm;
+                if (attn_kept_l2 && g.M == 1u) {
+                    rrn.single_row_core = kCoreNum - 1u;
+                }
                 rrn.emit_end_barrier = true;
                 rrn.barrier_msg_id = msg++;
                 emit_residual_rmsnorm_4core(cmd, rrn);

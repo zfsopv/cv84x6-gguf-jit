@@ -3673,6 +3673,195 @@ TEST_CASE(c2c_allgather_arbitrary_length_and_pingpong_bit_exact) {
     }
 }
 
+// ============================================================================
+// Small-Packet C2C AllReduce L2-Resident Direct Fusion into ResidualRmsNorm / ResidualAdd
+// ============================================================================
+TEST_CASE(c2c_l2_direct_fuse_resnorm_and_resadd_bit_exact) {
+    struct EnvGuard {
+        const char* k;
+        explicit EnvGuard(const char* name, bool enable) : k(name) {
+            if (enable) ::setenv(k, "1", 1);
+            else ::unsetenv(k);
+        }
+        ~EnvGuard() { ::unsetenv(k); }
+    };
+
+    // 1. 2-Chip Decode M=1 (zero-barrier Core 3 L2 direct read) & M=4 (GDMA-synced 4-core L2 direct read)
+    for (uint32_t M : {1u, 4u}) {
+        const uint32_t H = (M == 1u) ? 2560u : 1024u;
+        const uint32_t n_elems = M * H;
+        const size_t n_bytes = static_cast<size_t>(n_elems) * sizeof(uint16_t);
+        const uint64_t off_hid = 4096ULL;
+        const uint64_t off_proj = align_up_sz(off_hid + n_bytes, 4096ULL);
+        const uint64_t off_norm = align_up_sz(off_proj + n_bytes, 4096ULL);
+
+        std::vector<uint16_t> hid(n_elems), p0(n_elems), p1(n_elems);
+        std::vector<float> gamma(H);
+        for (uint32_t j = 0; j < H; ++j) gamma[j] = 0.85f + 0.0005f * static_cast<float>(j % 256u);
+        for (uint32_t i = 0; i < n_elems; ++i) {
+            hid[i] = f32_to_bf16(-0.75f + 0.003f * static_cast<float>(i % 251u));
+            p0[i] = f32_to_bf16(0.35f - 0.002f * static_cast<float>((i * 5u) % 199u));
+            p1[i] = f32_to_bf16(-0.20f + 0.0025f * static_cast<float>((i * 11u) % 173u));
+        }
+
+        auto run_case = [&](bool disable_l2_fuse, std::vector<uint16_t>& out_h, std::vector<uint16_t>& out_n) {
+            EnvGuard g("CV84X6_NO_C2C_L2_FUSE", disable_l2_fuse);
+            MultiCoreCmdBuffer cmd(4, 0);
+            uint16_t msg = 0x18u;
+            uint32_t seq = 0u;
+            bool kept_l2 = false;
+            emit_c2c_allreduce_bf16_2chip(cmd, kTagActNeuron, off_proj, off_proj, n_elems, msg, seq,
+                                          /*skip_start_barrier=*/true,
+                                          /*keep_in_l2=*/true, &kept_l2,
+                                          /*keep_in_l2_sync_all_gdma=*/(M > 1u));
+            ASSERT_EQ(kept_l2, !disable_l2_fuse);
+            if (!disable_l2_fuse && M == 1u) {
+                // Zero commands emitted on Cores 0..2 before ResidualRmsNorm!
+                for (uint32_t c = 0; c < 3u; ++c) {
+                    ASSERT_EQ(cmd.core(c).gdma_cmd_count(), 0u);
+                    ASSERT_EQ(cmd.core(c).bdc_cmd_count(), 0u);
+                }
+            }
+            ResidualRmsNormConfig rrn;
+            rrn.M = M;
+            rrn.hidden = H;
+            rrn.eps = 1e-6f;
+            rrn.tag_a = kTagActNeuron;
+            rrn.tag_b = kept_l2 ? 0u : kTagActNeuron;
+            rrn.tag_weight = kTagLayerWeights;
+            rrn.tag_hidden_out = kTagActNeuron;
+            rrn.tag_norm_out = kTagActNeuron;
+            rrn.offset_a = off_hid;
+            rrn.offset_b = kept_l2 ? kL2SramBaseAddr : off_proj;
+            rrn.offset_weight = 0ULL;
+            rrn.offset_hidden_out = off_hid;
+            rrn.offset_norm_out = off_norm;
+            if (kept_l2 && M == 1u) rrn.single_row_core = kCoreNum - 1u;
+            rrn.emit_end_barrier = true;
+            rrn.barrier_msg_id = msg++;
+            emit_residual_rmsnorm_4core(cmd, rrn);
+            cmd.finalize();
+
+            std::vector<TensorBinding> binds = {
+                {0x100000000ULL, make_tagged_addr(kTagActNeuron, 0), 0},
+                {0x200000000ULL, make_tagged_addr(kTagLayerWeights, 0), 0},
+            };
+            VerifyOptions vopts;
+            vopts.strict_bindings = true;
+            ASSERT_TRUE(verify_cmd_buffer(cmd, binds, vopts).ok);
+
+            IsaEmulator e0, e1;
+            for (auto* e : {&e0, &e1}) {
+                e->alloc_region(kTagActNeuron, off_norm + n_bytes + 4096ULL, true, true);
+                e->alloc_region(kTagLayerWeights, H * sizeof(float) + 4096ULL, false, false);
+                e->write_region(kTagActNeuron, off_hid, hid.data(), n_bytes);
+                e->write_region(kTagLayerWeights, 0ULL, gamma.data(), H * sizeof(float));
+            }
+            e0.write_region(kTagActNeuron, off_proj, p0.data(), n_bytes);
+            e1.write_region(kTagActNeuron, off_proj, p1.data(), n_bytes);
+            ASSERT_TRUE(IsaEmulator::execute_dual_rank_c2c(e0, e1, cmd, cmd, true).ok);
+
+            out_h.resize(n_elems);
+            out_n.resize(n_elems);
+            std::vector<uint16_t> h1(n_elems), n1(n_elems);
+            e0.read_region(kTagActNeuron, off_hid, out_h.data(), n_bytes);
+            e0.read_region(kTagActNeuron, off_norm, out_n.data(), n_bytes);
+            e1.read_region(kTagActNeuron, off_hid, h1.data(), n_bytes);
+            e1.read_region(kTagActNeuron, off_norm, n1.data(), n_bytes);
+            ASSERT_EQ(std::memcmp(out_h.data(), h1.data(), n_bytes), 0);
+            ASSERT_EQ(std::memcmp(out_n.data(), n1.data(), n_bytes), 0);
+        };
+
+        std::vector<uint16_t> h_l2, n_l2, h_ddr, n_ddr;
+        run_case(false, h_l2, n_l2);
+        run_case(true, h_ddr, n_ddr);
+        ASSERT_EQ(std::memcmp(h_l2.data(), h_ddr.data(), n_bytes), 0);
+        ASSERT_EQ(std::memcmp(n_l2.data(), n_ddr.data(), n_bytes), 0);
+    }
+
+    // 2. ResidualAdd single_core_id=3 L2 direct read bit-exact parity vs 4-core DDR ResidualAdd
+    {
+        const uint32_t H = 2560u;
+        const size_t n_bytes = H * sizeof(uint16_t);
+        const uint64_t off_hid = 4096ULL;
+        const uint64_t off_proj = align_up_sz(off_hid + n_bytes, 4096ULL);
+        std::vector<uint16_t> hid(H), p0(H), p1(H);
+        for (uint32_t i = 0; i < H; ++i) {
+            hid[i] = f32_to_bf16(0.25f * static_cast<float>(static_cast<int>(i % 29u) - 14));
+            p0[i] = f32_to_bf16(0.125f * static_cast<float>(static_cast<int>((i * 3u) % 23u) - 11));
+            p1[i] = f32_to_bf16(-0.125f * static_cast<float>(static_cast<int>((i * 7u) % 19u) - 9));
+        }
+        auto run_ra = [&](bool l2_fuse) {
+            EnvGuard g("CV84X6_NO_C2C_L2_FUSE", !l2_fuse);
+            MultiCoreCmdBuffer cmd(4, 0);
+            uint16_t msg = 0x18u;
+            uint32_t seq = 0u;
+            bool kept = false;
+            emit_c2c_allreduce_bf16_2chip(cmd, kTagActNeuron, off_proj, off_proj, H, msg, seq, true,
+                                          true, &kept, false);
+            ASSERT_EQ(kept, l2_fuse);
+            ResidualAddConfig ra;
+            ra.M = 1u;
+            ra.hidden = H;
+            ra.tag_a = kTagActNeuron;
+            ra.tag_b = kept ? 0u : kTagActNeuron;
+            ra.tag_output = kTagActNeuron;
+            ra.offset_a = off_hid;
+            ra.offset_b = kept ? kL2SramBaseAddr : off_proj;
+            ra.offset_output = off_hid;
+            if (kept) ra.single_core_id = kCoreNum - 1u;
+            ra.emit_end_barrier = true;
+            ra.barrier_msg_id = msg++;
+            emit_residual_add_4core(cmd, ra);
+            cmd.finalize();
+            ASSERT_TRUE(verify_cmd_buffer(cmd).ok);
+            IsaEmulator e0, e1;
+            for (auto* e : {&e0, &e1}) {
+                e->alloc_region(kTagActNeuron, off_proj + n_bytes + 4096ULL, true, true);
+                e->write_region(kTagActNeuron, off_hid, hid.data(), n_bytes);
+            }
+            e0.write_region(kTagActNeuron, off_proj, p0.data(), n_bytes);
+            e1.write_region(kTagActNeuron, off_proj, p1.data(), n_bytes);
+            ASSERT_TRUE(IsaEmulator::execute_dual_rank_c2c(e0, e1, cmd, cmd, true).ok);
+            std::vector<uint16_t> out(H);
+            e0.read_region(kTagActNeuron, off_hid, out.data(), n_bytes);
+            return out;
+        };
+        const auto ra_l2 = run_ra(true);
+        const auto ra_ddr = run_ra(false);
+        ASSERT_EQ(std::memcmp(ra_l2.data(), ra_ddr.data(), n_bytes), 0);
+    }
+
+    // 3. 4-Chip Switch Butterfly activates keep_in_l2; QuadCascade safely falls back to DDR
+    for (uint32_t r = 0; r < 4u; ++r) {
+        MultiCoreCmdBuffer cmd_sw(4, 0), cmd_cas(4, 0);
+        uint16_t ms = 0x18u, mc = 0x18u;
+        uint32_t ss = 0u, sc = 0u;
+        bool kept_sw = false, kept_cas = false;
+        emit_c2c_allreduce_bf16_nchip(cmd_sw, 4u, r, C2cTopologyKind::QuadSwitch,
+                                      kTagActNeuron, 4096ULL, 4096ULL, 2560u, ms, ss,
+                                      true, true, &kept_sw, false);
+        emit_c2c_allreduce_bf16_nchip(cmd_cas, 4u, r, C2cTopologyKind::QuadCascade,
+                                      kTagActNeuron, 4096ULL, 4096ULL, 2560u, mc, sc,
+                                      true, true, &kept_cas, false);
+        ASSERT_TRUE(kept_sw);
+        ASSERT_TRUE(!kept_cas);
+        ResidualRmsNormConfig rrn;
+        rrn.M = 1u; rrn.hidden = 2560u; rrn.eps = 1e-6f;
+        rrn.tag_a = kTagActNeuron; rrn.tag_b = 0u; rrn.tag_weight = kTagLayerWeights;
+        rrn.tag_hidden_out = kTagActNeuron; rrn.tag_norm_out = kTagActNeuron;
+        rrn.offset_a = 16384ULL; rrn.offset_b = kL2SramBaseAddr; rrn.offset_weight = 0ULL;
+        rrn.offset_hidden_out = 16384ULL; rrn.offset_norm_out = 32768ULL;
+        rrn.single_row_core = kCoreNum - 1u;
+        rrn.emit_end_barrier = true; rrn.barrier_msg_id = ms++;
+        emit_residual_rmsnorm_4core(cmd_sw, rrn);
+        cmd_sw.finalize();
+        cmd_cas.finalize();
+        ASSERT_TRUE(verify_cmd_buffer(cmd_sw).ok);
+        ASSERT_TRUE(verify_cmd_buffer(cmd_cas).ok);
+    }
+}
+
 int main() {
     return test_fw::run_all("c2c allreduce");
 }

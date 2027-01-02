@@ -447,14 +447,17 @@ TpDenseRankPlan build_tp_dense_rank_plan(BackendContext& sc,
 
         auto get_or_build_half = [&](bool is_ffn,
                                      bool skip_ar,
+                                     bool keep_ar_in_l2,
                                      const TransformerLayerConfig& unbound,
                                      uint16_t start_msg,
                                      uint32_t seq_parity) -> const TpDecodeHalfTpl& {
             const LayerPart part = is_ffn ? LayerPart::Ffn
                                           : (unbound.is_gdn ? LayerPart::Recurrent : LayerPart::Whole);
+            const bool res_b_l2 = is_ffn ? unbound.ffn_res_b_in_l2 : unbound.input_res_b_in_l2;
             for (const auto& t : half_pool) {
-                if (t.is_ffn != is_ffn || t.skip_ar != skip_ar || t.M != pcfg.M ||
-                    t.layout_sig != layout_sig || t.start_msg != start_msg ||
+                if (t.is_ffn != is_ffn || t.skip_ar != skip_ar ||
+                    t.keep_ar_in_l2 != keep_ar_in_l2 || t.res_b_in_l2 != res_b_l2 ||
+                    t.M != pcfg.M || t.layout_sig != layout_sig || t.start_msg != start_msg ||
                     t.seq_parity != seq_parity) {
                     continue;
                 }
@@ -498,6 +501,8 @@ TpDenseRankPlan build_tp_dense_rank_plan(BackendContext& sc,
             tpl.is_ffn = is_ffn;
             tpl.is_gdn = !is_ffn && unbound.is_gdn;
             tpl.skip_ar = skip_ar;
+            tpl.keep_ar_in_l2 = keep_ar_in_l2;
+            tpl.res_b_in_l2 = res_b_l2;
             tpl.shape.cfg = unbound;
             if (!is_ffn && !unbound.is_gdn) {
                 tpl.shape.cfg.quant.gate_bits = tpl.shape.cfg.quant.up_bits = tpl.shape.cfg.quant.down_bits = 0;
@@ -530,6 +535,7 @@ TpDenseRankPlan build_tp_dense_rank_plan(BackendContext& sc,
             }
             uint16_t tmsg = start_msg;
             uint32_t tseq = seq_parity;
+            bool kept_l2 = false;
             if (!is_ffn) {
                 TransformerLayerConfig acfg = unbound;
                 acfg.skip_post_attn_res_norm = true;
@@ -537,7 +543,11 @@ TpDenseRankPlan build_tp_dense_rank_plan(BackendContext& sc,
                 emit_c2c_allreduce_bf16_nchip(tpl.raw, n_ranks, rank, c2c_topo, kTagActNeuron,
                                               plan.neuron_layout.proj_tmp,
                                               plan.neuron_layout.proj_tmp,
-                                              ar_elems, tmsg, tseq);
+                                              ar_elems, tmsg, tseq,
+                                              /*skip_start_barrier=*/true,
+                                              /*keep_in_l2=*/keep_ar_in_l2,
+                                              &kept_l2,
+                                              /*keep_in_l2_sync_all_gdma=*/(pcfg.M > 1u));
             } else {
                 TransformerLayerConfig fcfg = unbound;
                 fcfg.skip_start_barrier = true;
@@ -549,9 +559,14 @@ TpDenseRankPlan build_tp_dense_rank_plan(BackendContext& sc,
                     emit_c2c_allreduce_bf16_nchip(tpl.raw, n_ranks, rank, c2c_topo, kTagActNeuron,
                                                   plan.neuron_layout.proj_tmp,
                                                   plan.neuron_layout.proj_tmp,
-                                                  ar_elems, tmsg, tseq);
+                                                  ar_elems, tmsg, tseq,
+                                                  /*skip_start_barrier=*/true,
+                                                  /*keep_in_l2=*/keep_ar_in_l2,
+                                                  &kept_l2,
+                                                  /*keep_in_l2_sync_all_gdma=*/(pcfg.M > 1u));
                 }
             }
+            tpl.kept_in_l2 = kept_l2;
             tpl.end_msg = tmsg;
             tpl.seq_delta = tseq - seq_parity;
             for (uint32_t c = 0; c < rt.num_cores(); ++c) {
@@ -564,8 +579,12 @@ TpDenseRankPlan build_tp_dense_rank_plan(BackendContext& sc,
         auto emit_single_layer_into = [&](MultiCoreCmdBuffer& dst,
                                           const TransformerLayerConfig& tcfg,
                                           bool ffn_rep,
+                                          bool allow_attn_l2,
+                                          bool allow_ffn_l2,
                                           uint16_t& cur_msg,
-                                          uint32_t& cur_seq) {
+                                          uint32_t& cur_seq,
+                                          bool& out_ffn_kept_l2) {
+            out_ffn_kept_l2 = false;
             if (ffn_only) {
                 TransformerLayerConfig fcfg = tcfg;
                 fcfg.skip_post_attn_res_norm = false;
@@ -578,23 +597,33 @@ TpDenseRankPlan build_tp_dense_rank_plan(BackendContext& sc,
                     emit_c2c_allreduce_bf16_nchip(dst, n_ranks, rank, c2c_topo, kTagActNeuron,
                                                   plan.neuron_layout.proj_tmp,
                                                   plan.neuron_layout.proj_tmp,
-                                                  ar_elems, cur_msg, cur_seq);
+                                                  ar_elems, cur_msg, cur_seq,
+                                                  /*skip_start_barrier=*/true,
+                                                  /*keep_in_l2=*/(allow_ffn_l2 && !fcfg.has_ffn_post_norm),
+                                                  &out_ffn_kept_l2,
+                                                  /*keep_in_l2_sync_all_gdma=*/(pcfg.M > 1u));
                 }
                 emit_post_ar_ffn_norm(dst, fcfg, cur_msg);
             } else if (overlap && !ffn_rep) {
                 append_tp_pair_layer(dst, tcfg, cur_msg, cur_seq, overlap);
             } else {
+                bool attn_kept_l2 = false;
                 TransformerLayerConfig acfg = tcfg;
                 acfg.skip_post_attn_res_norm = true;
                 emit_transformer_attn_and_resnorm_4core(dst, acfg, cur_msg);
                 emit_c2c_allreduce_bf16_nchip(dst, n_ranks, rank, c2c_topo, kTagActNeuron,
                                               plan.neuron_layout.proj_tmp,
                                               plan.neuron_layout.proj_tmp,
-                                              ar_elems, cur_msg, cur_seq);
+                                              ar_elems, cur_msg, cur_seq,
+                                              /*skip_start_barrier=*/true,
+                                              /*keep_in_l2=*/(allow_attn_l2 && !tcfg.has_attn_post_norm),
+                                              &attn_kept_l2,
+                                              /*keep_in_l2_sync_all_gdma=*/(pcfg.M > 1u));
 
                 TransformerLayerConfig fcfg = tcfg;
                 fcfg.skip_start_barrier = true;
                 fcfg.ffn_starts_with_res_norm = true;
+                fcfg.ffn_res_b_in_l2 = attn_kept_l2;
                 fcfg.skip_end_residual = true;
                 fcfg.defer_ffn_post_norm = fcfg.has_ffn_post_norm;
                 emit_transformer_ffn_4core(dst, fcfg, cur_msg);
@@ -602,12 +631,18 @@ TpDenseRankPlan build_tp_dense_rank_plan(BackendContext& sc,
                     emit_c2c_allreduce_bf16_nchip(dst, n_ranks, rank, c2c_topo, kTagActNeuron,
                                                   plan.neuron_layout.proj_tmp,
                                                   plan.neuron_layout.proj_tmp,
-                                                  ar_elems, cur_msg, cur_seq);
+                                                  ar_elems, cur_msg, cur_seq,
+                                                  /*skip_start_barrier=*/true,
+                                                  /*keep_in_l2=*/(allow_ffn_l2 && !fcfg.has_ffn_post_norm),
+                                                  &out_ffn_kept_l2,
+                                                  /*keep_in_l2_sync_all_gdma=*/(pcfg.M > 1u));
                 }
                 emit_post_ar_ffn_norm(dst, fcfg, cur_msg);
             }
         };
 
+        const bool can_l2_fuse = (ar_elems <= 8192u) && (chunk_policy.max_layers_per_seg == 0u);
+        bool prev_ffn_kept_l2 = false;
         for (size_t i = 0; i < n_layers; ++i) {
             const bool ffn_rep = (i < ffn_replicated.size() && ffn_replicated[i] != 0u);
             TransformerLayerConfig tcfg;
@@ -622,11 +657,16 @@ TpDenseRankPlan build_tp_dense_rank_plan(BackendContext& sc,
             const bool is_first_in_seg = (seg_layers == 0u);
             tcfg.skip_start_barrier = !is_first_in_seg || (i == 0u && plan.c2c_bcast_inputs);
             tcfg.fuse_input_res_norm = (i > 0u);
+            tcfg.input_res_b_in_l2 = (i > 0u) && !is_first_in_seg && prev_ffn_kept_l2;
+            const bool next_consumes_res = (i + 1u < n_layers) || plan.includes_head;
+            const bool allow_attn_l2 = can_l2_fuse && !tcfg.has_attn_post_norm;
+            const bool allow_ffn_l2 = can_l2_fuse && next_consumes_res && !tcfg.has_ffn_post_norm;
             if (use_decode_tpl) {
                 TransformerLayerConfig unbound = tcfg;
                 const auto binding = unbind_tp_prefill_layer(unbound);
                 // 1) Attn/GDN + C2C AllReduce half
-                const auto& attn_tpl = get_or_build_half(/*is_ffn=*/false, /*skip_ar=*/false, unbound,
+                const auto& attn_tpl = get_or_build_half(/*is_ffn=*/false, /*skip_ar=*/false,
+                                                         /*keep_ar_in_l2=*/allow_attn_l2, unbound,
                                                          pick_start_msg(msg), c2c_seq & 1u);
                 for (uint32_t c = 0; c < rt.num_cores(); ++c) {
                     uint8_t* gp = cmd.core(c).append_appendable_template(attn_tpl.cores[c]);
@@ -640,9 +680,11 @@ TpDenseRankPlan build_tp_dense_rank_plan(BackendContext& sc,
                 TransformerLayerConfig ffn_unbound = unbound;
                 ffn_unbound.skip_start_barrier = true;
                 ffn_unbound.ffn_starts_with_res_norm = true;
+                ffn_unbound.ffn_res_b_in_l2 = attn_tpl.kept_in_l2;
                 ffn_unbound.skip_end_residual = true;
                 ffn_unbound.defer_ffn_post_norm = false;
-                const auto& ffn_tpl = get_or_build_half(/*is_ffn=*/true, /*skip_ar=*/ffn_rep, ffn_unbound,
+                const auto& ffn_tpl = get_or_build_half(/*is_ffn=*/true, /*skip_ar=*/ffn_rep,
+                                                        /*keep_ar_in_l2=*/(allow_ffn_l2 && !ffn_rep), ffn_unbound,
                                                         pick_start_msg(msg), c2c_seq & 1u);
                 for (uint32_t c = 0; c < rt.num_cores(); ++c) {
                     uint8_t* gp = cmd.core(c).append_appendable_template(ffn_tpl.cores[c]);
@@ -651,17 +693,21 @@ TpDenseRankPlan build_tp_dense_rank_plan(BackendContext& sc,
                 cmd.cdma().append_raw(ffn_tpl.raw.cdma());
                 msg = ffn_tpl.end_msg;
                 c2c_seq += ffn_tpl.seq_delta;
+                prev_ffn_kept_l2 = ffn_tpl.kept_in_l2;
             } else {
-                emit_single_layer_into(cmd, tcfg, ffn_rep, msg, c2c_seq);
+                emit_single_layer_into(cmd, tcfg, ffn_rep, allow_attn_l2, allow_ffn_l2,
+                                       msg, c2c_seq, prev_ffn_kept_l2);
             }
             ++seg_layers;
             if (i + 1u < n_layers && should_flush_c2c_prefill_segment(cmd, seg_layers, chunk_policy)) {
                 flush_seg();
+                prev_ffn_kept_l2 = false;
             }
         }
         if (plan.includes_head) {
             OutputHeadConfig hc = make_head_cfg(/*apply_prev_ffn_post_norm=*/false);
             hc.skip_start_barrier = (seg_layers > 0u);
+            hc.res_b_in_l2 = (seg_layers > 0u) && prev_ffn_kept_l2;
             emit_output_head_4core(cmd, hc, msg);
         }
         if (seg_layers > 0u || plan.includes_head || plan.c2c_fused_segs.empty()) {

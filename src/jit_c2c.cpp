@@ -15,7 +15,11 @@ void emit_c2c_allreduce_bf16_2chip(MultiCoreCmdBuffer& cmd,
                                    uint32_t n_elems,
                                    uint16_t& msg,
                                    uint32_t& c2c_seq,
-                                   bool skip_start_barrier) {
+                                   bool skip_start_barrier,
+                                   bool keep_in_l2,
+                                   bool* out_kept_in_l2,
+                                   bool keep_in_l2_sync_all_gdma) {
+    if (out_kept_in_l2) *out_kept_in_l2 = false;
     if (n_elems == 0u) return;
     if (cmd.num_cores() != kCoreNum || cmd.core_start() != 0u) {
         throw std::invalid_argument(
@@ -53,6 +57,9 @@ void emit_c2c_allreduce_bf16_2chip(MultiCoreCmdBuffer& cmd,
     const uint32_t n_chunks = div_up(n_elems, kMaxChunkElems);
     const char* no_pp = std::getenv("CV84X6_NO_C2C_PINGPONG");
     const bool use_pingpong = (n_chunks >= 2u) && (!no_pp || no_pp[0] == '\0' || no_pp[0] == '0');
+    const char* no_l2_fuse = std::getenv("CV84X6_NO_C2C_L2_FUSE");
+    const bool allow_l2_fuse = keep_in_l2 && (n_elems <= kSingleCoreCopyMaxElems) &&
+                               (!no_l2_fuse || no_l2_fuse[0] == '\0' || no_l2_fuse[0] == '0');
 
     auto emit_4core_stage = [&](uint32_t chunk_idx, uint64_t l2_addr) {
         const uint32_t elem_off = chunk_idx * kMaxChunkElems;
@@ -269,7 +276,16 @@ void emit_c2c_allreduce_bf16_2chip(MultiCoreCmdBuffer& cmd,
         cdma.emit_nop();
         cmd.core(kCoreNum - 1u).emit_gdma_msg_sync(ccl_post, 2u);
 
-        // 6-7. L2 SRAM -> DDR write-back via DMA_general.
+        // 6-7. L2 SRAM -> DDR write-back via DMA_general (or keep resident in L2 SRAM
+        //      for direct consumption by the immediately following ResidualRmsNorm / ResidualAdd).
+        if (allow_l2_fuse && single_core_copy && n_chunks == 1u) {
+            if (keep_in_l2_sync_all_gdma) {
+                cmd.emit_gdma_only_barrier(gdma_post);
+            }
+            ++c2c_seq;
+            if (out_kept_in_l2) *out_kept_in_l2 = true;
+            return;
+        }
         if (single_core_copy) {
             DmaGeneralDesc dg;
             dg.src_data_format = DmaFormat::Bf16;
@@ -1041,7 +1057,11 @@ void emit_c2c_allreduce_4chip(MultiCoreCmdBuffer& cmd,
                               uint32_t n_elems,
                               uint16_t& msg,
                               uint32_t& c2c_seq,
-                              bool skip_start_barrier) {
+                              bool skip_start_barrier,
+                              bool keep_in_l2,
+                              bool* out_kept_in_l2,
+                              bool keep_in_l2_sync_all_gdma) {
+    if (out_kept_in_l2) *out_kept_in_l2 = false;
     if (n_elems == 0u) return;
     if (rank >= 4u) {
         throw std::invalid_argument("emit_c2c_allreduce_4chip requires rank in [0..3]");
@@ -1082,6 +1102,7 @@ void emit_c2c_allreduce_4chip(MultiCoreCmdBuffer& cmd,
     const bool allow_pp = !c2c_env_disabled("CV84X6_NO_C2C_PINGPONG");
     const bool allow_bf = !c2c_env_disabled("CV84X6_NO_C2C_BUTTERFLY");
     const bool allow_cas_pipe = allow_pp && !c2c_env_disabled("CV84X6_NO_C2C_CASCADE_PIPE");
+    const bool allow_l2_fuse = keep_in_l2 && !c2c_env_disabled("CV84X6_NO_C2C_L2_FUSE");
 
     auto emit_4core_stage_l2 = [&](uint64_t ddr_byte_off, uint32_t cnt, uint64_t l2_addr) {
         const uint32_t q = cnt / kCoreNum;
@@ -1207,6 +1228,13 @@ void emit_c2c_allreduce_4chip(MultiCoreCmdBuffer& cmd,
         emit_cdma_pre();
         emit_cdma_xfer(dst_off, n_elems, 1u, n_elems, kL2SramBaseAddr, CdmaReduceOp::Add);
         emit_cdma_post();
+        if (allow_l2_fuse && single_core) {
+            if (keep_in_l2_sync_all_gdma) {
+                emit_gdma_bar();
+            }
+            if (out_kept_in_l2) *out_kept_in_l2 = true;
+            return;
+        }
         if (single_core) {
             emit_single_drain_l2(dst_off, n_elems, kL2SramBaseAddr);
         } else {
@@ -1537,10 +1565,15 @@ void emit_c2c_allreduce_bf16_nchip(MultiCoreCmdBuffer& cmd,
                                    uint32_t n_elems,
                                    uint16_t& msg,
                                    uint32_t& c2c_seq,
-                                   bool skip_start_barrier) {
+                                   bool skip_start_barrier,
+                                   bool keep_in_l2,
+                                   bool* out_kept_in_l2,
+                                   bool keep_in_l2_sync_all_gdma) {
+    if (out_kept_in_l2) *out_kept_in_l2 = false;
     if (n_ranks == 2u) {
         emit_c2c_allreduce_bf16_2chip(cmd, ddr_tag, src_off, dst_off, n_elems,
-                                      msg, c2c_seq, skip_start_barrier);
+                                      msg, c2c_seq, skip_start_barrier,
+                                      keep_in_l2, out_kept_in_l2, keep_in_l2_sync_all_gdma);
         return;
     }
     if (n_ranks == 4u) {
@@ -1548,7 +1581,8 @@ void emit_c2c_allreduce_bf16_nchip(MultiCoreCmdBuffer& cmd,
                                           ? C2cAllReduceAlgo::Cascade
                                           : C2cAllReduceAlgo::Ring;
         emit_c2c_allreduce_4chip(cmd, rank, algo, ddr_tag, src_off, dst_off, n_elems,
-                                 msg, c2c_seq, skip_start_barrier);
+                                 msg, c2c_seq, skip_start_barrier,
+                                 keep_in_l2, out_kept_in_l2, keep_in_l2_sync_all_gdma);
         return;
     }
     throw std::invalid_argument("emit_c2c_allreduce_bf16_nchip unsupported n_ranks: " +

@@ -366,6 +366,9 @@ struct TransformerLayerConfig {
     bool defer_ffn_post_norm = false;
     bool has_prev_ffn_post_norm = false;
     float prev_ffn_post_norm_eps = 0.0f;
+    // Direct L2 SRAM residual-B read (when preceding small-packet C2C AllReduce kept result in kL2SramBaseAddr)
+    bool input_res_b_in_l2 = false;
+    bool ffn_res_b_in_l2 = false;
 
     LayerQuantSpec quant;
     NeuronLayout neuron;
@@ -397,6 +400,7 @@ struct OutputHeadConfig {
     bool fuse_input_res_norm = false;
     bool has_prev_ffn_post_norm = false;
     float prev_ffn_post_norm_eps = 0.0f;
+    bool res_b_in_l2 = false; // Read residual B directly from kL2SramBaseAddr (C2C keep_in_l2)
     uint64_t offset_res_b = 0; // Points to last layer's proj_tmp [M, hidden_size] BF16
     uint64_t offset_prev_ffn_post_norm_w = 0; // Optional F32 [hidden_size] (deferred TP post-AR norm)
 

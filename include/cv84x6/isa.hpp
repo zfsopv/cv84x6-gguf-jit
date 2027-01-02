@@ -1171,6 +1171,11 @@ private:
 // Emit an in-graph 2-chip hardware C2C BF16 AllReduce (Sum) directly into a 4-core
 // MultiCoreCmdBuffer + its CDMA stream. Automatically tiles tensors > 512 KiB through
 // CV84X6's 1 MiB on-chip L2 SRAM (0x26d20000). Requires num_cores == 4, core_start == 0.
+// When keep_in_l2 is true and the payload fits the single-core fast path (<= 16 KiB),
+// the reduced result remains in kL2SramBaseAddr, skipping the L2->DDR drain and trailing
+// 8-engine barrier (*out_kept_in_l2 = true). If keep_in_l2_sync_all_gdma is true, emits a
+// lightweight 4-core GDMA barrier so all 4 cores may read kL2SramBaseAddr; otherwise only
+// Core 3 may consume kL2SramBaseAddr directly before the consumer's end barrier.
 void emit_c2c_allreduce_bf16_2chip(MultiCoreCmdBuffer& cmd,
                                    uint8_t ddr_tag,
                                    uint64_t src_off,
@@ -1178,7 +1183,10 @@ void emit_c2c_allreduce_bf16_2chip(MultiCoreCmdBuffer& cmd,
                                    uint32_t n_elems,
                                    uint16_t& msg,
                                    uint32_t& c2c_seq,
-                                   bool skip_start_barrier = false);
+                                   bool skip_start_barrier = false,
+                                   bool keep_in_l2 = false,
+                                   bool* out_kept_in_l2 = nullptr,
+                                   bool keep_in_l2_sync_all_gdma = false);
 
 // Emit a bit-exact 2-chip hardware C2C broadcast (Rank 0 DDR -> Rank 1 DDR, n_bytes must be even).
 // Uses CDMA Nop transfer into L2 SRAM + Core 3 (or 4-core) L2->DDR copy on Rank 1 only.

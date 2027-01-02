@@ -45,7 +45,10 @@ void emit_c2c_allreduce_4chip(MultiCoreCmdBuffer& cmd,
                               uint32_t n_elems,
                               uint16_t& msg,
                               uint32_t& c2c_seq,
-                              bool skip_start_barrier = false);
+                              bool skip_start_barrier = false,
+                              bool keep_in_l2 = false,
+                              bool* out_kept_in_l2 = nullptr,
+                              bool keep_in_l2_sync_all_gdma = false);
 
 // Return the exact number of CDMA commands emitted by emit_c2c_allreduce_4chip for (algo, rank, n_elems).
 // Allows multi-rank C2C Prefill segment chunkers to align Cascade edge vs inner flush boundaries identically.
@@ -65,7 +68,10 @@ void emit_c2c_allreduce_bf16_nchip(MultiCoreCmdBuffer& cmd,
                                    uint32_t n_elems,
                                    uint16_t& msg,
                                    uint32_t& c2c_seq,
-                                   bool skip_start_barrier = false);
+                                   bool skip_start_barrier = false,
+                                   bool keep_in_l2 = false,
+                                   bool* out_kept_in_l2 = nullptr,
+                                   bool keep_in_l2_sync_all_gdma = false);
 
 // Generic N-chip (N=2 or N=4) bit-exact hardware C2C Broadcast (Rank 0 DDR -> Ranks 1..N-1 DDR).
 // N=2 delegates verbatim to emit_c2c_broadcast_2chip.

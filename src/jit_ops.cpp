@@ -1572,6 +1572,11 @@ uint32_t emit_residual_rmsnorm_4core(MultiCoreCmdBuffer& cmd_buf, const Residual
         const uint32_t w_lane = cfg.hidden / kNpuNum;
         uint32_t m_start[kCoreNum] = {0}, m_len[kCoreNum] = {0};
         partition_rows_cores(cfg.M, num_cores, m_start, m_len);
+        if (cfg.M == 1u && cfg.single_row_core < num_cores) {
+            std::fill(m_start, m_start + kCoreNum, 0u);
+            std::fill(m_len, m_len + kCoreNum, 0u);
+            m_len[cfg.single_row_core] = 1u;
+        }
         const uint32_t max_m = *std::max_element(m_len, m_len + num_cores);
         const uint32_t row_bf_b = lmem_tensor_bytes(kNpuNum, w_lane, TiuPrec::Bf16);
         const uint32_t row_f_b  = lmem_tensor_bytes(kNpuNum, w_lane, TiuPrec::Fp32);
@@ -1718,6 +1723,11 @@ uint32_t emit_residual_rmsnorm_4core(MultiCoreCmdBuffer& cmd_buf, const Residual
 
     uint32_t m_start[kCoreNum] = {0}, m_len[kCoreNum] = {0};
     partition_rows_cores(cfg.M, num_cores, m_start, m_len);
+    if (cfg.M == 1u && cfg.single_row_core < num_cores) {
+        std::fill(m_start, m_start + kCoreNum, 0u);
+        std::fill(m_len, m_len + kCoreNum, 0u);
+        m_len[cfg.single_row_core] = 1u;
+    }
     uint32_t max_m = *std::max_element(m_len, m_len + num_cores);
 
     uint32_t tm_cap = std::min<uint32_t>(max_m, 64u);
@@ -2820,11 +2830,14 @@ uint32_t emit_swiglu_4core(MultiCoreCmdBuffer& cmd_buf, const SwiGluConfig& cfg)
 
 uint32_t emit_residual_add_4core(MultiCoreCmdBuffer& cmd_buf, const ResidualAddConfig& cfg) {
     const uint32_t num_cores = cmd_buf.num_cores();
-    if (cfg.M == 0 || cfg.hidden == 0 || (cfg.hidden % (num_cores * 16u)) != 0) {
+    const bool single_core_mode = (cfg.single_core_id < num_cores);
+    if (cfg.M == 0 || cfg.hidden == 0 ||
+        (!single_core_mode && (cfg.hidden % (num_cores * 16u)) != 0) ||
+        (single_core_mode && (cfg.hidden % 16u) != 0)) {
         throw std::invalid_argument("ResidualAddConfig: M > 0 and hidden must be multiple of (num_cores*16)");
     }
 
-    const uint32_t w_core = cfg.hidden / num_cores;
+    const uint32_t w_core = single_core_mode ? cfg.hidden : (cfg.hidden / num_cores);
     const uint32_t scale_lmem = cfg.has_out_scale ? (2u * align64(kEuBytes)) : 0u;
     auto calc_ra_lmem = [&](uint32_t tm, uint32_t wt) {
         return 2u * lmem_tensor_bytes(tm, wt, TiuPrec::Bf16) +
@@ -2854,6 +2867,7 @@ uint32_t emit_residual_add_4core(MultiCoreCmdBuffer& cmd_buf, const ResidualAddC
     }
 
     for (uint32_t c = 0; c < num_cores; ++c) {
+        if (single_core_mode && c != cfg.single_core_id) continue;
         auto& st = cmd_buf.core(c);
         if (cfg.has_out_scale) {
             st.emit_dma_tensor(
@@ -2862,7 +2876,7 @@ uint32_t emit_residual_add_4core(MultiCoreCmdBuffer& cmd_buf, const ResidualAddC
                 cfg.out_scale_role, PatchRole::None, cfg.out_scale_slot_id);
             emit_lane_bcast(st, TiuPrec::Fp32, 1, scale_bc_addr, scale0_addr);
         }
-        const uint32_t core_col_base = c * w_core;
+        const uint32_t core_col_base = single_core_mode ? 0u : (c * w_core);
         for (uint32_t local_w = 0; local_w < w_core; local_w += w_tile_cap) {
             const uint32_t wt = std::min(w_tile_cap, w_core - local_w);
             const uint32_t col_off = core_col_base + local_w;

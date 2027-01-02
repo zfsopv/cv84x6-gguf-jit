@@ -1122,6 +1122,27 @@ VerifyReport verify_cmd_buffer(const MultiCoreCmdBuffer& cmd_buf,
                                 std::to_string(tag));
                     }
                 };
+                auto check_l2_tensor_span = [&](const char* label, uint64_t addr45,
+                                                uint16_t n, uint16_t c_sz, uint16_t h, uint16_t w,
+                                                uint32_t ns, uint32_t cs, uint32_t hs, uint32_t ws,
+                                                bool stride_en, uint32_t bits) {
+                    const uint64_t total_elems = static_cast<uint64_t>(n) * c_sz * h * w;
+                    if (total_elems == 0ULL) return;
+                    uint64_t max_elem = 0ULL;
+                    if (!stride_en) {
+                        max_elem = total_elems - 1ULL;
+                    } else {
+                        max_elem = static_cast<uint64_t>(n - 1u) * ns +
+                                   static_cast<uint64_t>(c_sz - 1u) * cs +
+                                   static_cast<uint64_t>(h - 1u) * hs +
+                                   static_cast<uint64_t>(w - 1u) * ws;
+                    }
+                    const uint64_t span_bytes = bits_to_bytes_ceil(max_elem + 1ULL, bits);
+                    if (!is_l2_sram_span_valid(addr45, span_bytes)) {
+                        add_err("Gate2[L2SRAM] Core" + std::to_string(c) + " GDMA#" +
+                                std::to_string(g.cmd_id) + " " + label + " outside 1 MiB L2 SRAM");
+                    }
+                };
                 if (g.kind == GdmaKind::Tensor) {
                     const auto& d = g.tensor;
                     const uint32_t bits = dma_format_bits(d.src_data_format);
@@ -1135,6 +1156,11 @@ VerifyReport verify_cmd_buffer(const MultiCoreCmdBuffer& cmd_buf,
                                 add_err("Gate2[LMEM] Core" + std::to_string(c) + " GDMA#" +
                                         std::to_string(g.cmd_id) + " Tensor.src: " + why);
                             }
+                        } else if (extract_tag(d.src_addr) == 0u) {
+                            check_l2_tensor_span("Tensor.src", d.src_addr,
+                                                 d.src_nsize, d.src_csize, d.src_hsize, d.src_wsize,
+                                                 d.src_nstride, d.src_cstride, d.src_hstride, d.src_wstride,
+                                                 d.stride_enable != 0u, bits);
                         } else {
                             check_dma_ddr_tag("Tensor.src", d.src_addr);
                         }
@@ -1148,6 +1174,11 @@ VerifyReport verify_cmd_buffer(const MultiCoreCmdBuffer& cmd_buf,
                             add_err("Gate2[LMEM] Core" + std::to_string(c) + " GDMA#" +
                                     std::to_string(g.cmd_id) + " Tensor.dst: " + why);
                         }
+                    } else if (extract_tag(d.dst_addr) == 0u) {
+                        check_l2_tensor_span("Tensor.dst", d.dst_addr,
+                                             d.dst_nsize, d.dst_csize, d.dst_hsize, d.dst_wsize,
+                                             d.dst_nstride, d.dst_cstride, d.dst_hstride, d.dst_wstride,
+                                             d.stride_enable != 0u, bits);
                     } else {
                         check_dma_ddr_tag("Tensor.dst", d.dst_addr);
                     }
